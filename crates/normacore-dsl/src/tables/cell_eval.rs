@@ -23,6 +23,28 @@ const fn check_expected_unit(from_q: Pq, unit: UnitOfMeasure, exp_q: Pq) -> Resu
     }
 }
 
+/// Проверяет физическую величину `(value, quantity, unit)` на СИ, битность и ожидаемую `exp_q`.
+fn check_qty_val(v: &ExactRational, q: Pq, u: UnitOfMeasure, exp_q: Pq) -> Result<(), E> {
+    check_qty_unit(q, u)?;
+    check_rational_bits(v)?;
+    check_expected_unit(q, u, exp_q)
+}
+
+/// Проверяет код `Enum` в `allowed_values` со списанием пропорционального `EvalBudget`.
+fn check_enum_allowed(
+    s: &str,
+    allowed: &[String],
+    op: &'static str,
+    budget: &mut EvalBudget,
+) -> Result<Rv, E> {
+    budget.consume_units(allowed.len() / 64)?;
+    if allowed.iter().any(|v| v == s) {
+        Ok(Rv::Enum(s.to_owned()))
+    } else {
+        Err(type_err(op, "значение Enum вне output_type.allowed_values"))
+    }
+}
+
 impl TableCtx<'_> {
     /// Вычисляет алгебраическое значение ячейки `CellValue` в `TableEvalOutcome` (Fail-Closed СИ).
     pub(super) fn eval_cell(
@@ -33,7 +55,7 @@ impl TableCtx<'_> {
     ) -> V<Out> {
         let eff_unit = self.effective_output_unit();
         match cell {
-            Cell::Value(lit) => self.eval_literal_cell(lit, eff_unit),
+            Cell::Value(lit) => self.eval_literal_cell(lit, eff_unit, budget),
             Cell::Range { min, max, unit } => {
                 if !matches!(self.t.output_type, Pt::Range { .. }) {
                     return V::Err(type_err(
@@ -83,7 +105,7 @@ impl TableCtx<'_> {
                     });
                 }
                 match eval_expr(expr, self.depth + 1, budget) {
-                    V::Ok(rv) => match self.validate_runtime_output(rv) {
+                    V::Ok(rv) => match self.validate_runtime_output(rv, budget) {
                         Ok(valid) => V::Ok(Out::Value(valid)),
                         Err(e) => V::Err(e),
                     },
@@ -95,36 +117,34 @@ impl TableCtx<'_> {
     }
 
     /// Проверяет и упаковывает литеральную ячейку `Cell::Value` под строгий сорт `output_type`.
-    fn eval_literal_cell(&self, lit: &Lit, eff_unit: Option<UnitOfMeasure>) -> V<Out> {
+    fn eval_literal_cell(
+        &self,
+        lit: &Lit,
+        eff_unit: Option<UnitOfMeasure>,
+        budget: &mut EvalBudget,
+    ) -> V<Out> {
         let res = match (&self.t.output_type, lit) {
             (
                 Pt::ScalarQuantity {
                     quantity,
                     canonical_unit,
                 },
-                Lit::Rational(v),
+                Lit::Rational(_) | Lit::Int(_),
             ) => {
                 let unit = eff_unit.unwrap_or(*canonical_unit);
-                check_qty_unit(*quantity, unit)
-                    .and_then(|()| check_rational_bits(v))
-                    .map(|()| Rv::Quantity {
-                        value: v.clone(),
+                let val = if let Lit::Rational(v) = lit {
+                    check_rational_bits(v).map(|()| v.clone())
+                } else if let Lit::Int(n) = lit {
+                    Ok(ExactRational::from_i64(*n))
+                } else {
+                    Ok(ExactRational::zero())
+                };
+                check_qty_unit(*quantity, unit).and_then(|()| {
+                    val.map(|value| Rv::Quantity {
+                        value,
                         quantity: *quantity,
                         unit,
                     })
-            }
-            (
-                Pt::ScalarQuantity {
-                    quantity,
-                    canonical_unit,
-                },
-                Lit::Int(n),
-            ) => {
-                let unit = eff_unit.unwrap_or(*canonical_unit);
-                check_qty_unit(*quantity, unit).map(|()| Rv::Quantity {
-                    value: ExactRational::from_i64(*n),
-                    quantity: *quantity,
-                    unit,
                 })
             }
             (
@@ -136,24 +156,14 @@ impl TableCtx<'_> {
                     quantity,
                     unit,
                 },
-            ) => check_qty_unit(*quantity, *unit)
-                .and_then(|()| check_rational_bits(value))
-                .and_then(|()| check_expected_unit(*quantity, *unit, *exp_q))
-                .map(|()| Rv::from_literal(lit)),
+            ) => check_qty_val(value, *quantity, *unit, *exp_q).map(|()| Rv::from_literal(lit)),
             (Pt::ScalarInt, Lit::Int(_))
             | (Pt::ScalarBool, Lit::Bool(_))
             | (Pt::ScalarString, Lit::String(_))
             | (Pt::ScalarDate, Lit::Date(_))
             | (Pt::FireRating, Lit::FireRating(_)) => Ok(Rv::from_literal(lit)),
             (Pt::ScalarEnum { allowed_values }, Lit::Enum(s) | Lit::String(s)) => {
-                if allowed_values.iter().any(|v| v == s) {
-                    Ok(Rv::Enum(s.clone()))
-                } else {
-                    Err(type_err(
-                        "table_cell_value",
-                        "значение Enum ячейки вне output_type.allowed_values",
-                    ))
-                }
+                check_enum_allowed(s, allowed_values, "table_cell_value", budget)
             }
             _ => Err(type_err(
                 "table_cell_value",
@@ -164,7 +174,7 @@ impl TableCtx<'_> {
     }
 
     /// Выполняет полную Fail-Closed проверку и канонизацию сорта результата `Cell::Formula`.
-    fn validate_runtime_output(&self, rv: Rv) -> Result<Rv, E> {
+    fn validate_runtime_output(&self, rv: Rv, budget: &mut EvalBudget) -> Result<Rv, E> {
         match (&self.t.output_type, rv) {
             (
                 Pt::ScalarQuantity {
@@ -176,9 +186,7 @@ impl TableCtx<'_> {
                     unit,
                 },
             ) => {
-                check_qty_unit(quantity, unit)?;
-                check_rational_bits(&value)?;
-                check_expected_unit(quantity, unit, *exp_q)?;
+                check_qty_val(&value, quantity, unit, *exp_q)?;
                 Ok(Rv::Quantity {
                     value,
                     quantity,
@@ -190,19 +198,12 @@ impl TableCtx<'_> {
                     quantity,
                     canonical_unit,
                 },
-                Rv::Rational(v),
+                rv @ (Rv::Rational(_) | Rv::Int(_)),
             ) if is_dimless_or_count(*quantity) => {
-                check_rational_bits(&v)?;
-                self.convert_dimless_to_qty(&Rv::Rational(v), *quantity, *canonical_unit)
-            }
-            (
-                Pt::ScalarQuantity {
-                    quantity,
-                    canonical_unit,
-                },
-                Rv::Int(n),
-            ) if is_dimless_or_count(*quantity) => {
-                self.convert_dimless_to_qty(&Rv::Int(n), *quantity, *canonical_unit)
+                if let Rv::Rational(v) = &rv {
+                    check_rational_bits(v)?;
+                }
+                self.convert_dimless_to_qty(&rv, *quantity, *canonical_unit)
             }
             (Pt::ScalarInt, Rv::Int(n)) => Ok(Rv::Int(n)),
             (Pt::ScalarInt, Rv::Rational(r)) => {
@@ -217,22 +218,15 @@ impl TableCtx<'_> {
                     unit,
                 },
             ) => {
-                check_qty_unit(Pq::Count, unit)?;
-                check_rational_bits(&value)?;
-                Ok(Rv::Quantity {
-                    value,
-                    quantity: Pq::Count,
-                    unit,
-                })
+                check_qty_val(&value, Pq::Count, unit, Pq::Count)?;
+                Ok(self.wrap_num(value, true))
             }
             (Pt::ScalarBool, v @ Rv::Bool(_))
             | (Pt::ScalarString, v @ Rv::String(_))
             | (Pt::ScalarDate, v @ Rv::Date(_))
             | (Pt::FireRating, v @ Rv::FireRating(_)) => Ok(v),
-            (Pt::ScalarEnum { allowed_values }, Rv::Enum(s) | Rv::String(s))
-                if allowed_values.iter().any(|v| v == &s) =>
-            {
-                Ok(Rv::Enum(s))
+            (Pt::ScalarEnum { allowed_values }, Rv::Enum(s) | Rv::String(s)) => {
+                check_enum_allowed(&s, allowed_values, "table_formula_output", budget)
             }
             (_, other) => Err(type_err(
                 "table_formula_output",

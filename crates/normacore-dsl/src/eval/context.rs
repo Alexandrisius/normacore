@@ -1,11 +1,11 @@
 //! Трейт-контекст `EvalContext` для независимой оценки `Core IR` без привязки к `normacore-engine`.
 
 use normacore_core::{
-    ClassId, EntityId, OntologyClosure, OntologyScope, ProjectContextData, PropId, RelationId,
-    RoleId, SiteContextData,
+    ClassId, ComplianceStatus, EntityId, OntologyClosure, OntologyScope, ProjectContextData,
+    PropId, RelationId, RoleId, SiteContextData,
 };
 
-use crate::eval::value::{EvalVal, RuntimeValue};
+use crate::eval::value::{EvalBudget, EvalVal, RuntimeValue};
 use crate::ir::{AggregationScope, SmartTable, SpatialLocality, SpatialPredicateKind};
 
 /// Интерфейс доступа к данным объекта, онтологии, связям, таблицам и 3D-оракулу.
@@ -59,8 +59,14 @@ pub trait EvalContext {
     /// Возвращает опциональное замыкание T-Box `OntologyClosure` для `Ontology`-осей таблиц.
     fn ontology_closure(&self) -> Option<&OntologyClosure>;
 
-    /// Оценивает перекрёстную ссылку `CellValue::CrossRef(clause_id)` с контролем глубины `depth`.
-    fn eval_cross_ref(&self, entity: EntityId, clause_id: &str, depth: usize) -> EvalVal<bool>;
+    /// Оценивает перекрёстную ссылку `CellValue::CrossRef(clause_id)` с контролем `depth` и `budget`.
+    fn eval_cross_ref(
+        &self,
+        entity: EntityId,
+        clause_id: &str,
+        depth: usize,
+        budget: &mut EvalBudget,
+    ) -> EvalVal<ComplianceStatus>;
 
     /// Возвращает нормативный контекст проекта строительства.
     fn project_context(&self) -> &ProjectContextData;

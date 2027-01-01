@@ -90,7 +90,7 @@ pub fn evaluate_table_with_budget(
         closure,
         depth,
     };
-    let (norm_buf, norm_len) = match ctx.normalize_args(args) {
+    let (norm_buf, norm_len) = match ctx.normalize_args(args, budget) {
         Ok(Some(v)) => v,
         Ok(None) => return V::Ok(Out::OutOfDomain),
         Err(e) => return V::Err(e),
@@ -111,7 +111,11 @@ impl TableCtx<'_> {
     }
 
     /// Проверяет типы и `TableDomain` всех осей на стеке (`0` heap-аллокаций `Vec`); `Ok(None)` = `OutOfDomain`.
-    fn normalize_args<'a>(&self, args: &'a [Rv]) -> Result<Option<StackNormArgs<'a>>, E> {
+    fn normalize_args<'a>(
+        &self,
+        args: &'a [Rv],
+        budget: &mut EvalBudget,
+    ) -> Result<Option<StackNormArgs<'a>>, E> {
         let mut out: [Option<NormArg<'a>>; MAX_TABLE_AXES] = std::array::from_fn(|_| None);
         let mut outside = false;
         for (idx, (axis, arg)) in self.t.axes.iter().zip(args).enumerate() {
@@ -131,10 +135,13 @@ impl TableCtx<'_> {
                 (Dom::IntRange { min, max }, _) => axis_arg_to_int(arg, axis)?
                     .filter(|&n| n >= *min && n <= *max)
                     .map(|n| NormArg::Num(ExactRational::from_i64(n))),
-                (Dom::EnumSet { values }, Rv::Enum(s) | Rv::String(s)) => values
-                    .iter()
-                    .any(|v| v == s)
-                    .then_some(NormArg::Enum(s.as_str())),
+                (Dom::EnumSet { values }, Rv::Enum(s) | Rv::String(s)) => {
+                    budget.consume_units(values.len() / 64)?;
+                    values
+                        .iter()
+                        .any(|v| v == s)
+                        .then_some(NormArg::Enum(s.as_str()))
+                }
                 (Dom::BoolDomain, Rv::Bool(b)) => Some(NormArg::Bool(*b)),
                 (Dom::Ontology(sc), Rv::Class(c)) => {
                     if !sc.required_roles.is_empty() || !sc.excluded_roles.is_empty() {
@@ -222,6 +229,21 @@ impl TableCtx<'_> {
         }
     }
 
+    /// Преобразует `GridHit` (точный узел или интерполированное число) в итоговый `TableEvalOutcome`.
+    fn finish_grid_hit(
+        &self,
+        hit: V<GridHit<&TableEntry>>,
+        eval_expr: ExprEval<'_>,
+        budget: &mut EvalBudget,
+    ) -> V<Out> {
+        match hit {
+            V::Ok(GridHit::Exact(entry)) => self.eval_cell(&entry.cell, eval_expr, budget),
+            V::Ok(GridHit::Interpolated(v)) => V::Ok(Out::Value(self.wrap_num(v, false))),
+            V::Missing => V::Missing,
+            V::Err(e) => V::Err(e),
+        }
+    }
+
     /// 1D-интерполяция по срезу с пропорциональным `EvalBudget` и детектом перекрытия срезов.
     fn eval_1d(
         &self,
@@ -237,10 +259,7 @@ impl TableCtx<'_> {
             return V::Err(E::TableGap(self.id()));
         };
         let Some(Some(NormArg::Num(target))) = norm.get(ax) else {
-            return V::Err(type_err(
-                "interp_1d",
-                "нечисловой аргумент интерполируемой оси",
-            ));
+            return V::Err(type_err("interp_1d", "нечисловой аргумент оси"));
         };
         let skip = [ax];
         let mut anchor: Option<SliceAnchor<'_>> = None;
@@ -248,22 +267,16 @@ impl TableCtx<'_> {
             match self.entry_matches_slice(entry, norm, &skip) {
                 Ok(false) => None,
                 Err(e) => Some(Err(e)),
-                Ok(true) => {
-                    if let Err(e) = self.check_slice_consistency(&mut anchor, entry, &skip) {
-                        return Some(Err(e));
-                    }
-                    Some(entry_axis_coord(entry, ax, axis).map(|c| (c, entry)))
-                }
+                Ok(true) => Some(
+                    self.check_slice_consistency(&mut anchor, entry, &skip)
+                        .and_then(|()| entry_axis_coord(entry, ax, axis).map(|c| (c, entry))),
+                ),
             }
         });
-        match eval_1d_slice(&self.t.id, target, iter, |entry| {
+        let hit = eval_1d_slice(&self.t.id, target, iter, |entry| {
             self.eval_cell_num(&entry.cell, eval_expr, budget)
-        }) {
-            V::Ok(GridHit::Exact(entry)) => self.eval_cell(&entry.cell, eval_expr, budget),
-            V::Ok(GridHit::Interpolated(v)) => V::Ok(Out::Value(self.wrap_num(v, false))),
-            V::Missing => V::Missing,
-            V::Err(e) => V::Err(e),
-        }
+        });
+        self.finish_grid_hit(hit, eval_expr, budget)
     }
 
     /// 2D-интерполяция по срезу с пропорциональным `EvalBudget` и детектом перекрытия срезов.
@@ -287,10 +300,7 @@ impl TableCtx<'_> {
         let (Some(Some(NormArg::Num(tx))), Some(Some(NormArg::Num(ty)))) =
             (norm.get(ax), norm.get(ay))
         else {
-            return V::Err(type_err(
-                "interp_2d",
-                "нечисловые аргументы 2D-интерполяции",
-            ));
+            return V::Err(type_err("interp_2d", "нечисловые аргументы 2D"));
         };
         let skip = [ax, ay];
         let mut anchor: Option<SliceAnchor<'_>> = None;
@@ -298,25 +308,19 @@ impl TableCtx<'_> {
             match self.entry_matches_slice(entry, norm, &skip) {
                 Ok(false) => None,
                 Err(e) => Some(Err(e)),
-                Ok(true) => {
-                    if let Err(e) = self.check_slice_consistency(&mut anchor, entry, &skip) {
-                        return Some(Err(e));
-                    }
-                    let res = entry_axis_coord(entry, ax, axis_x).and_then(|cx| {
-                        entry_axis_coord(entry, ay, axis_y).map(|cy| ((cx, cy), entry))
-                    });
-                    Some(res)
-                }
+                Ok(true) => Some(
+                    self.check_slice_consistency(&mut anchor, entry, &skip)
+                        .and_then(|()| entry_axis_coord(entry, ax, axis_x))
+                        .and_then(|cx| {
+                            entry_axis_coord(entry, ay, axis_y).map(|cy| ((cx, cy), entry))
+                        }),
+                ),
             }
         });
-        match eval_2d_slice(&self.t.id, (tx, ty), mode, iter, |entry| {
+        let hit = eval_2d_slice(&self.t.id, (tx, ty), mode, iter, |entry| {
             self.eval_cell_num(&entry.cell, eval_expr, budget)
-        }) {
-            V::Ok(GridHit::Exact(entry)) => self.eval_cell(&entry.cell, eval_expr, budget),
-            V::Ok(GridHit::Interpolated(v)) => V::Ok(Out::Value(self.wrap_num(v, false))),
-            V::Missing => V::Missing,
-            V::Err(e) => V::Err(e),
-        }
+        });
+        self.finish_grid_hit(hit, eval_expr, budget)
     }
 
     /// Проверяет согласованность ключей не-интерполируемых осей по преднормализованному якорю.

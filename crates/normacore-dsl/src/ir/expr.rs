@@ -397,33 +397,24 @@ impl Expr {
 
 /// Переносит не-листовых детей `Expr` в стек, оставляя на месте листья/пустые контейнеры.
 fn drain_expr_children(node: &mut Expr, stack: &mut Vec<Expr>) {
-    let mut take_box = |b: &mut Box<Expr>| {
-        if !b.is_leaf() {
-            stack.push(std::mem::replace(b.as_mut(), Expr::SelfClass));
+    let mut take_boxes = |boxes: &mut [&mut Box<Expr>]| {
+        for b in boxes {
+            if !b.is_leaf() {
+                stack.push(std::mem::replace(b.as_mut(), Expr::SelfClass));
+            }
         }
     };
     match node {
         Expr::Unary { expr, .. } | Expr::Round { expr, .. } | Expr::InSet { expr, .. } => {
-            take_box(expr);
+            take_boxes(&mut [expr]);
         }
-        Expr::Binary { left, right, .. } => {
-            take_box(left);
-            take_box(right);
-        }
+        Expr::Binary { left, right, .. } => take_boxes(&mut [left, right]),
         Expr::If {
             cond,
             then_branch,
             else_branch,
-        } => {
-            take_box(cond);
-            take_box(then_branch);
-            take_box(else_branch);
-        }
-        Expr::InRange { expr, min, max, .. } => {
-            take_box(expr);
-            take_box(min);
-            take_box(max);
-        }
+        } => take_boxes(&mut [cond, then_branch, else_branch]),
+        Expr::InRange { expr, min, max, .. } => take_boxes(&mut [expr, min, max]),
         Expr::TableLookup { args, .. } => stack.extend(std::mem::take(args)),
         Expr::Aggregate { filter, body, .. } => {
             stack.extend(filter.take().into_iter().chain(body.take()).map(|b| *b));

@@ -179,33 +179,24 @@ impl RawExpr {
 
 /// Переносит не-листовых детей `RawExpr` в стек, оставляя на месте листья/пустые контейнеры.
 fn drain_raw_children(node: &mut RawExpr, stack: &mut Vec<RawExpr>) {
-    let mut take_box = |b: &mut Box<RawExpr>| {
-        if !b.is_leaf() {
-            stack.push(std::mem::replace(b.as_mut(), RawExpr::SelfClass));
+    let mut take_boxes = |boxes: &mut [&mut Box<RawExpr>]| {
+        for b in boxes {
+            if !b.is_leaf() {
+                stack.push(std::mem::replace(b.as_mut(), RawExpr::SelfClass));
+            }
         }
     };
     match node {
         RawExpr::Unary { expr, .. } | RawExpr::Round { expr, .. } | RawExpr::InSet { expr, .. } => {
-            take_box(expr);
+            take_boxes(&mut [expr]);
         }
-        RawExpr::Binary { left, right, .. } => {
-            take_box(left);
-            take_box(right);
-        }
+        RawExpr::Binary { left, right, .. } => take_boxes(&mut [left, right]),
         RawExpr::If {
             cond,
             then_branch,
             else_branch,
-        } => {
-            take_box(cond);
-            take_box(then_branch);
-            take_box(else_branch);
-        }
-        RawExpr::InRange { expr, min, max, .. } => {
-            take_box(expr);
-            take_box(min);
-            take_box(max);
-        }
+        } => take_boxes(&mut [cond, then_branch, else_branch]),
+        RawExpr::InRange { expr, min, max, .. } => take_boxes(&mut [expr, min, max]),
         RawExpr::TableLookup { args, .. } => stack.extend(std::mem::take(args)),
         RawExpr::Aggregate { filter, body, .. } => {
             stack.extend(filter.take().into_iter().chain(body.take()).map(|b| *b));

@@ -1,5 +1,7 @@
 //! Вспомогательные проверки осей, ключей, ячеек и модификаторов `SmartTable`.
 
+use std::collections::HashSet;
+
 use normacore_core::{PhysicalQuantity, PropertyType, UnitOfMeasure, convert_exact};
 
 use crate::ir::table::{AxisKey, AxisMatchMode, CellValue, ModifierOp, TableAxis, TableDomain};
@@ -102,10 +104,10 @@ pub(crate) fn validate_axis_key_for_axis(
             }
             None if !matches!(
                 quantity,
-                PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope | PhysicalQuantity::Count
+                PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope
             ) =>
             {
-                Err(bad("размерный ключ на безразмерной оси"))
+                Err(bad("размерный или штучный ключ требует явной axis.unit"))
             }
             _ => Ok(()),
         },
@@ -118,19 +120,14 @@ pub(crate) fn validate_axis_key_for_axis(
             TableDomain::IntRange { .. },
             AxisKey::Exact(LiteralValue::Quantity {
                 value,
-                quantity,
+                quantity: PhysicalQuantity::Count,
                 unit,
             }),
-        ) if matches!(
-            quantity,
-            PhysicalQuantity::Dimensionless | PhysicalQuantity::Count
-        ) && axis
+        ) if axis
             .unit
             .is_none_or(|u| unit.is_compatible_with(u.quantity())) =>
         {
-            let target = axis
-                .unit
-                .unwrap_or_else(|| unit.quantity().canonical_unit());
+            let target = axis.unit.unwrap_or(UnitOfMeasure::Piece);
             let conv = convert_exact(value, *unit, target)
                 .map_err(|_| bad("несовместимая единица ключа IntRange"))?;
             if conv.is_integer() {
@@ -143,11 +140,12 @@ pub(crate) fn validate_axis_key_for_axis(
     }
 }
 
-/// Проверяет `CellValue` на локальные инварианты и полную совместимость с `output_type`.
+/// Проверяет `CellValue` за $O(1)$ по предсобранному `allowed_enum` и совместимость с `output_type`.
 pub(crate) fn validate_cell_for_output(
     table_id: &str,
     cell: &CellValue,
     output_type: &PropertyType,
+    allowed_enum: Option<&HashSet<&str>>,
     validate_exprs: bool,
 ) -> Result<(), IrValidationError> {
     match cell {
@@ -177,7 +175,13 @@ pub(crate) fn validate_cell_for_output(
                 (
                     PropertyType::ScalarEnum { allowed_values },
                     LiteralValue::Enum(s) | LiteralValue::String(s),
-                ) if allowed_values.iter().any(|v| v == s) => Ok(()),
+                ) if allowed_enum.map_or_else(
+                    || allowed_values.iter().any(|v| v == s),
+                    |set| set.contains(s.as_str()),
+                ) =>
+                {
+                    Ok(())
+                }
                 (PropertyType::Range { .. }, _) => Err(bad_tbl(
                     table_id,
                     "ячейка Value недопустима при output_type = Range",
@@ -233,6 +237,7 @@ pub(crate) fn validate_modifier_op(
     op: &ModifierOp,
     output_type: &PropertyType,
     output_unit: Option<UnitOfMeasure>,
+    allowed_enum: Option<&HashSet<&str>>,
     validate_exprs: bool,
 ) -> Result<(), IrValidationError> {
     let is_numeric_out =
@@ -268,7 +273,7 @@ pub(crate) fn validate_modifier_op(
         }
         ModifierOp::Add(_) => Ok(()),
         ModifierOp::OverrideCell(cell) => {
-            validate_cell_for_output(table_id, cell, output_type, validate_exprs)
+            validate_cell_for_output(table_id, cell, output_type, allowed_enum, validate_exprs)
         }
         ModifierOp::Clamp { .. } => op.validate(),
     }

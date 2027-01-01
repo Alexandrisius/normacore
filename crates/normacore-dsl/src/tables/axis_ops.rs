@@ -57,27 +57,35 @@ pub(crate) fn to_i64_if_fits(r: &ExactRational) -> Option<i64> {
         .and_then(|(n, d)| (d == 1).then(|| i64::try_from(n).ok()).flatten())
 }
 
-/// Конвертирует аргумент числовой `RationalRange`-оси в `ExactRational` в единице `axis.unit`.
+/// Конвертирует аргумент числовой `RationalRange`-оси в `ExactRational` с контролем битности.
 pub(crate) fn axis_arg_to_rational(arg: &Rv, axis: &TableAxis) -> Result<ExactRational, E> {
-    if let Some(unit) = axis.unit {
-        return arg.convert_to_unit(unit);
+    if let Rv::Rational(v) | Rv::Quantity { value: v, .. } = arg {
+        check_rational_bits(v)?;
     }
-    match arg {
-        Rv::Rational(v) => Ok(v.clone()),
-        Rv::Int(n) => Ok(ExactRational::from_i64(*n)),
-        Rv::Quantity {
-            value,
-            quantity,
-            unit,
-        } if is_dimless_or_count(*quantity) => {
-            check_qty_unit(*quantity, *unit)?;
-            Ok(unit.to_canonical_affine().to_canonical(value))
+    let out = if let Some(unit) = axis.unit {
+        arg.convert_to_unit(unit)?
+    } else {
+        match arg {
+            Rv::Rational(v) => v.clone(),
+            Rv::Int(n) => ExactRational::from_i64(*n),
+            Rv::Quantity {
+                value,
+                quantity: Pq::Dimensionless | Pq::Slope,
+                unit,
+            } => {
+                check_qty_unit(unit.quantity(), *unit)?;
+                unit.to_canonical_affine().to_canonical(value)
+            }
+            other => {
+                return Err(type_err(
+                    "axis_rational",
+                    format!("ось `{}` не принимает {}", axis.name, other.kind_name()),
+                ));
+            }
         }
-        other => Err(type_err(
-            "axis_rational",
-            format!("ось `{}` не принимает {}", axis.name, other.kind_name()),
-        )),
-    }
+    };
+    check_rational_bits(&out)?;
+    Ok(out)
 }
 
 /// Конвертирует аргумент `IntRange`-оси в `Option<i64>` (`None` — целое за пределами `i64` → `OutOfDomain`).
@@ -93,27 +101,29 @@ pub(crate) fn axis_arg_to_int(arg: &Rv, axis: &TableAxis) -> Result<Option<i64>,
             ),
         ));
     }
+    let as_int = |r: &ExactRational| -> Result<Option<i64>, E> {
+        check_rational_bits(r)?;
+        if r.is_integer() {
+            Ok(to_i64_if_fits(r))
+        } else {
+            Err(type_err(
+                "axis_int",
+                format!("нецелое число на оси `{}`", axis.name),
+            ))
+        }
+    };
     match arg {
         Rv::Int(n) => Ok(Some(*n)),
-        Rv::Rational(r) if r.is_integer() => Ok(to_i64_if_fits(r)),
+        Rv::Rational(r) => as_int(r),
         Rv::Quantity {
             value,
-            quantity,
+            quantity: Pq::Count,
             unit,
-        } if is_dimless_or_count(*quantity) => {
-            check_qty_unit(*quantity, *unit)?;
-            let target = axis
-                .unit
-                .unwrap_or_else(|| unit.quantity().canonical_unit());
-            let canon = convert_exact(value, *unit, target)?;
-            if canon.is_integer() {
-                Ok(to_i64_if_fits(&canon))
-            } else {
-                Err(type_err(
-                    "axis_int",
-                    format!("нецелое число на оси `{}`", axis.name),
-                ))
-            }
+        } => {
+            check_qty_unit(Pq::Count, *unit)?;
+            check_rational_bits(value)?;
+            let canon = convert_exact(value, *unit, axis.unit.unwrap_or(UnitOfMeasure::Piece))?;
+            as_int(&canon)
         }
         other => Err(type_err(
             "axis_int",
@@ -126,33 +136,43 @@ pub(crate) fn axis_arg_to_int(arg: &Rv, axis: &TableAxis) -> Result<Option<i64>,
     }
 }
 
-/// Конвертирует литеральный ключ `AxisKey::Exact` в `ExactRational` в единице `axis.unit`.
+/// Конвертирует литеральный ключ `AxisKey::Exact` в `ExactRational` с контролем битности.
 pub(crate) fn key_lit_to_rational(lit: &Lit, axis: &TableAxis) -> Result<ExactRational, E> {
-    match lit {
-        Lit::Rational(v) => Ok(v.clone()),
-        Lit::Int(n) => Ok(ExactRational::from_i64(*n)),
+    let out = match lit {
+        Lit::Rational(v) => v.clone(),
+        Lit::Int(n) => ExactRational::from_i64(*n),
         Lit::Quantity {
             value,
             quantity,
             unit,
         } => {
             check_qty_unit(*quantity, *unit)?;
+            check_rational_bits(value)?;
             match axis.unit {
-                Some(target) => Ok(convert_exact(value, *unit, target)?),
-                None if is_dimless_or_count(*quantity) => {
-                    Ok(unit.to_canonical_affine().to_canonical(value))
+                Some(target) => convert_exact(value, *unit, target)?,
+                None if matches!(quantity, Pq::Dimensionless | Pq::Slope) => {
+                    unit.to_canonical_affine().to_canonical(value)
                 }
-                None => Err(type_err(
-                    "axis_key",
-                    format!("размерный ключ на безразмерной оси `{}`", axis.name),
-                )),
+                None if *quantity == Pq::Count && matches!(axis.domain, Dom::IntRange { .. }) => {
+                    convert_exact(value, *unit, UnitOfMeasure::Piece)?
+                }
+                None => {
+                    return Err(type_err(
+                        "axis_key",
+                        format!("размерный ключ на безразмерной оси `{}`", axis.name),
+                    ));
+                }
             }
         }
-        _ => Err(type_err(
-            "axis_key",
-            format!("нечисловой ключ на оси `{}`", axis.name),
-        )),
-    }
+        _ => {
+            return Err(type_err(
+                "axis_key",
+                format!("нечисловой ключ на оси `{}`", axis.name),
+            ));
+        }
+    };
+    check_rational_bits(&out)?;
+    Ok(out)
 }
 
 /// Извлекает координату записи по интерполируемой оси `axis_idx`.
@@ -208,15 +228,8 @@ pub(crate) fn apply_rational_modifier(
             {
                 return Err(E::EmptyClampedRange(table_id.to_owned()));
             }
-            let after_lo = match min {
-                Some(lo) if v < lo => lo,
-                _ => v,
-            };
-            let after_hi = match max {
-                Some(hi) if after_lo > hi => hi,
-                _ => after_lo,
-            };
-            after_hi.clone()
+            let v1 = min.as_ref().filter(|lo| v < *lo).unwrap_or(v);
+            max.as_ref().filter(|hi| v1 > *hi).unwrap_or(v1).clone()
         }
         Op::OverrideCell(_) => v.clone(),
     };
@@ -248,20 +261,10 @@ pub(crate) fn apply_range_modifier(
             check_rational_bits(d)?;
             (&min + d, &max + d)
         }
-        Op::Clamp {
-            min: c_min,
-            max: c_max,
-        } => {
-            let new_lo = match c_min {
-                Some(c) if min < *c => c.clone(),
-                _ => min,
-            };
-            let new_hi = match c_max {
-                Some(c) if max > *c => c.clone(),
-                _ => max,
-            };
-            (new_lo, new_hi)
-        }
+        Op::Clamp { min: lo, max: hi } => (
+            lo.as_ref().filter(|c| min < **c).cloned().unwrap_or(min),
+            hi.as_ref().filter(|c| max > **c).cloned().unwrap_or(max),
+        ),
         Op::OverrideCell(_) => (min, max),
     };
     if lo > hi {

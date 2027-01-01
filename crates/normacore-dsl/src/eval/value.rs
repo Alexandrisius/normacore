@@ -322,7 +322,7 @@ impl RuntimeValue {
                 }
                 Ok(convert_exact(value, *unit, target)?)
             }
-            Self::Rational(v)
+            Self::Rational(r)
                 if matches!(
                     target.quantity(),
                     PhysicalQuantity::Dimensionless
@@ -330,12 +330,7 @@ impl RuntimeValue {
                         | PhysicalQuantity::Count
                 ) =>
             {
-                let from = if target.quantity() == PhysicalQuantity::Count {
-                    UnitOfMeasure::Piece
-                } else {
-                    UnitOfMeasure::Ratio
-                };
-                convert_exact(v, from, target).map_err(EvalError::Unit)
+                convert_bare_to_unit(r, target)
             }
             Self::Int(n)
                 if matches!(
@@ -345,13 +340,7 @@ impl RuntimeValue {
                         | PhysicalQuantity::Count
                 ) =>
             {
-                let r = ExactRational::from_i128(i128::from(*n));
-                let from = if target.quantity() == PhysicalQuantity::Count {
-                    UnitOfMeasure::Piece
-                } else {
-                    UnitOfMeasure::Ratio
-                };
-                convert_exact(&r, from, target).map_err(EvalError::Unit)
+                convert_bare_to_unit(&ExactRational::from_i128(i128::from(*n)), target)
             }
             other => Err(EvalError::TypeMismatch {
                 op: "convert_to_unit",
@@ -373,6 +362,19 @@ impl RuntimeValue {
             }),
         }
     }
+}
+
+/// Конвертирует голое число `ExactRational` в безразмерную/штучную единицу СИ `target`.
+fn convert_bare_to_unit(
+    val: &ExactRational,
+    target: UnitOfMeasure,
+) -> Result<ExactRational, EvalError> {
+    let from = if target.quantity() == PhysicalQuantity::Count {
+        UnitOfMeasure::Piece
+    } else {
+        UnitOfMeasure::Ratio
+    };
+    convert_exact(val, from, target).map_err(EvalError::Unit)
 }
 
 /// Логическое отрицание в алгебре `K_3 + Err`.

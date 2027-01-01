@@ -2220,4 +2220,39 @@ fn scalar_int_piece_rational_chain_best_of_transitivity_and_formula_sort_checks(
             max_bits: MAX_MODIFIER_RATIONAL_BITS,
         })
     );
+
+    // 6. `Count` (`Piece`) не смешивается с безразмерной `RationalRange`-осью (`unit = None`),
+    //    а `Formula(Quantity(5, Count, Piece))` на `ScalarInt` канонизуется в `RuntimeValue::Int(5)`.
+    assert!(matches!(
+        evaluate_table(
+            &pct_tbl,
+            &[RuntimeValue::Quantity {
+                value: rat(5),
+                quantity: PhysicalQuantity::Count,
+                unit: UnitOfMeasure::Piece,
+            }],
+            None,
+            &mut eval_lit,
+        ),
+        EvalVal::Err(EvalError::TypeMismatch { .. })
+    ));
+    let mut scalar_int_formula = piece_tbl;
+    scalar_int_formula.modifiers.clear();
+    scalar_int_formula.entries[0].cell = CellValue::Formula(Expr::Literal(LiteralValue::Int(1)));
+    let mut eval_5_pieces = |_: &Expr, _: usize| {
+        EvalVal::Ok(RuntimeValue::Quantity {
+            value: rat(5),
+            quantity: PhysicalQuantity::Count,
+            unit: UnitOfMeasure::Piece,
+        })
+    };
+    assert_eq!(
+        evaluate_table(
+            &scalar_int_formula,
+            &[RuntimeValue::Int(1)],
+            None,
+            &mut eval_5_pieces,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(5)))
+    );
 }

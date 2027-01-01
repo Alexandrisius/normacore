@@ -92,6 +92,12 @@ impl SmartTable {
             validate_axis_mode_and_unit(&self.id, axis)?;
         }
         self.validate_interpolation()?;
+        let allowed_enum: Option<HashSet<&str>> = match &self.output_type {
+            PropertyType::ScalarEnum { allowed_values } => {
+                Some(allowed_values.iter().map(String::as_str).collect())
+            }
+            _ => None,
+        };
         for entry in &self.entries {
             if entry.keys.len() != self.axes.len() {
                 return Err(bad_tbl(
@@ -107,7 +113,13 @@ impl SmartTable {
                 key.validate()?;
                 validate_axis_key_for_axis(&self.id, axis, key)?;
             }
-            validate_cell_for_output(&self.id, &entry.cell, &self.output_type, validate_exprs)?;
+            validate_cell_for_output(
+                &self.id,
+                &entry.cell,
+                &self.output_type,
+                allowed_enum.as_ref(),
+                validate_exprs,
+            )?;
         }
         let mut mod_ids = HashSet::with_capacity(self.modifiers.len());
         for modifier in &self.modifiers {
@@ -127,6 +139,7 @@ impl SmartTable {
                 &modifier.op,
                 &self.output_type,
                 self.output_unit,
+                allowed_enum.as_ref(),
                 validate_exprs,
             )?;
         }
@@ -235,33 +248,23 @@ fn validate_output_type_and_unit(
             )),
         },
         PropertyType::ScalarEnum { allowed_values } => {
-            if allowed_values.is_empty() {
-                return Err(bad_tbl(
-                    table_id,
-                    "output_type ScalarEnum не может быть пустым",
-                ));
-            }
-            check_limit("output_enum_values", allowed_values.len(), MAX_IN_SET_ITEMS)?;
-            for v in allowed_values {
-                validate_ident("output_enum.value", v)?;
-            }
             if output_unit.is_some() {
                 return Err(bad_tbl(table_id, "output_unit запрещён для ScalarEnum"));
             }
-            Ok(())
+            if allowed_values.is_empty() {
+                return Err(bad_tbl(table_id, "ScalarEnum не может быть пустым"));
+            }
+            check_limit("output_enum_values", allowed_values.len(), MAX_IN_SET_ITEMS)?;
+            allowed_values
+                .iter()
+                .try_for_each(|v| validate_ident("output_enum.value", v))
         }
         PropertyType::ScalarBool
         | PropertyType::ScalarString
         | PropertyType::ScalarDate
-        | PropertyType::FireRating => {
-            if output_unit.is_some() {
-                return Err(bad_tbl(
-                    table_id,
-                    "output_unit запрещён для неразмерного output_type",
-                ));
-            }
-            Ok(())
-        }
+        | PropertyType::FireRating => output_unit.map_or(Ok(()), |_| {
+            Err(bad_tbl(table_id, "output_unit запрещён для output_type"))
+        }),
     }
 }
 

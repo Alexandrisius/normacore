@@ -532,6 +532,30 @@ fn wave3_hardening_schemas_aggregate_duplicates_text_limits_and_table_contracts(
         range_best_of.validate(),
         Err(IrValidationError::InvalidTable { .. })
     ));
+
+    // 6. Линейная $O((E + V) \cdot L)$ валидация `ScalarEnum` на 1 024 × 5 000 записях с общим префиксом.
+    let prefix = "p".repeat(240);
+    let allowed: Vec<String> = (0..MAX_IN_SET_ITEMS)
+        .map(|i| format!("{prefix}_{i:04}"))
+        .collect();
+    let last_code = allowed[MAX_IN_SET_ITEMS - 1].clone();
+    let mut big_enum = sample_table();
+    big_enum.axes[0].domain = TableDomain::IntRange { min: 0, max: 5_000 };
+    big_enum.output_type = PropertyType::ScalarEnum {
+        allowed_values: allowed,
+    };
+    big_enum.entries = (0i64..5_000)
+        .map(|i| TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(i))],
+            cell: CellValue::Value(LiteralValue::Enum(last_code.clone())),
+        })
+        .collect();
+    assert!(big_enum.validate().is_ok());
+    big_enum.entries[4_999].cell = CellValue::Value(LiteralValue::Enum("unknown_code".to_owned()));
+    assert!(matches!(
+        big_enum.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
 }
 
 #[test]

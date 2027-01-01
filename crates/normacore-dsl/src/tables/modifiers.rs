@@ -220,15 +220,16 @@ impl TableCtx<'_> {
         }
     }
 
+    /// Проверяет, относится ли `(q, u)` к аффинной температуре (`Scale` запрещён).
+    const fn is_temp_pair(q: Option<Pq>, u: Option<UnitOfMeasure>) -> bool {
+        matches!(q, Some(Pq::Temperature))
+            || matches!(u, Some(unit) if matches!(unit.quantity(), Pq::Temperature))
+    }
+
     /// Проверяет операторные Fail-Closed ошибки числового модификатора при `cur == Missing`.
     fn validate_numeric_op_on_missing(&self, m: &TableModifier) -> Result<(), E> {
-        let is_temp = self
-            .output_qty_unit()
-            .is_some_and(|(q, _)| q == Pq::Temperature)
-            || self
-                .t
-                .output_unit
-                .is_some_and(|u| u.quantity() == Pq::Temperature);
+        let is_temp =
+            Self::is_temp_pair(self.output_qty_unit().map(|(q, _)| q), self.t.output_unit);
         match &m.op {
             Op::Scale(k) if !k.is_positive() => Err(E::NonPositiveScale),
             Op::Scale(_) if is_temp => Err(E::InvalidTemperatureOp("table_modifier_scale")),
@@ -250,9 +251,7 @@ impl TableCtx<'_> {
                 unit,
             }) => {
                 check_qty_unit(quantity, unit)?;
-                if (quantity == Pq::Temperature || unit.quantity() == Pq::Temperature)
-                    && matches!(m.op, Op::Scale(_))
-                {
+                if Self::is_temp_pair(Some(quantity), Some(unit)) && matches!(m.op, Op::Scale(_)) {
                     return Err(E::InvalidTemperatureOp("table_modifier_scale"));
                 }
                 let work = work_opt.unwrap_or_else(|| quantity.canonical_unit());
@@ -272,16 +271,20 @@ impl TableCtx<'_> {
                     Some(u) => Rv::Int(n).convert_to_unit(u)?,
                     None => ExactRational::from_i64(n),
                 };
-                let v = apply_rational_modifier(&self.t.id, &base_num, &m.op)?;
-                Ok(Out::Value(self.wrap_num(v, true)))
+                Ok(Out::Value(self.wrap_num(
+                    apply_rational_modifier(&self.t.id, &base_num, &m.op)?,
+                    true,
+                )))
             }
             Out::Value(Rv::Rational(r)) => {
                 let base_num = match work_opt {
                     Some(u) => Rv::Rational(r).convert_to_unit(u)?,
                     None => r,
                 };
-                let v = apply_rational_modifier(&self.t.id, &base_num, &m.op)?;
-                Ok(Out::Value(self.wrap_num(v, false)))
+                Ok(Out::Value(self.wrap_num(
+                    apply_rational_modifier(&self.t.id, &base_num, &m.op)?,
+                    false,
+                )))
             }
             Out::Range {
                 min,
@@ -292,9 +295,7 @@ impl TableCtx<'_> {
                 if let (Some(q), Some(u)) = (quantity, unit) {
                     check_qty_unit(q, u)?;
                 }
-                let is_temp = quantity == Some(Pq::Temperature)
-                    || unit.is_some_and(|u| u.quantity() == Pq::Temperature);
-                if is_temp && matches!(m.op, Op::Scale(_)) {
+                if Self::is_temp_pair(quantity, unit) && matches!(m.op, Op::Scale(_)) {
                     return Err(E::InvalidTemperatureOp("table_modifier_scale"));
                 }
                 let (min_w, max_w, out_unit, out_qty) = if let Some(cur) = unit {

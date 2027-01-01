@@ -217,20 +217,21 @@ where
         match fetch_z(*corner) {
             V::Err(e) => return V::Err(e),
             V::Missing => has_missing = true,
-            V::Ok(z) if !has_missing => {
+            V::Ok(z) => {
                 if let Err(e) = check_rational_bits(&z) {
                     return V::Err(e);
                 }
-                let term = weight * &z;
-                if let Err(e) = check_rational_bits(&term) {
-                    return V::Err(e);
-                }
-                acc = &acc + &term;
-                if let Err(e) = check_rational_bits(&acc) {
-                    return V::Err(e);
+                if !has_missing {
+                    let term = weight * &z;
+                    if let Err(e) = check_rational_bits(&term) {
+                        return V::Err(e);
+                    }
+                    acc = &acc + &term;
+                    if let Err(e) = check_rational_bits(&acc) {
+                        return V::Err(e);
+                    }
                 }
             }
-            V::Ok(_) => {}
         }
     }
     if has_missing { V::Missing } else { V::Ok(acc) }
