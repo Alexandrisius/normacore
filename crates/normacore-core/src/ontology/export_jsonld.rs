@@ -6,23 +6,25 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use rustc_hash::FxHashSet;
 use serde_json::Value;
 
-/// Максимально допустимое число узлов в массиве `@graph` при импорте `JSON-LD` (защита от OOM `DoS`).
+/// Максимально допустимое число узлов в массиве `@graph` при импорте `JSON-LD` (защита от `OOM` `DoS`).
 const MAX_IMPORT_NODES: usize = 250_000;
+
+/// Максимально допустимое суммарное число ссылок и рёбер в `@graph` (защита от `DoS`).
+const MAX_IMPORT_EDGES: usize = 2_000_000;
 
 pub use super::jsonld_schema::ExportError;
 use super::jsonld_schema::{
-    IdTable, JsonBody, JsonLdDoc, JsonNode, JsonPropBinding, JsonScope, Res,
+    IdTable, JsonBody, JsonLdDoc, JsonNode, JsonPropBinding, JsonScope, Res, truncate_snippet,
 };
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 use crate::ontology::export_turtle::normalize_base_iri;
 use crate::ontology::graph::OntologyGraph;
 use crate::ontology::roots::{StandardProps, UpperRoleKind};
 use crate::ontology::types::{
-    ClassDefinition, ClassPropertyBinding, OntologyScope, ParentEdge, PropertyDefinition,
-    RelationDefinition, RoleDefinition,
+    ClassDefinition, OntologyScope, ParentEdge, PropertyDefinition, RelationDefinition,
+    RoleDefinition,
 };
 
 /// Кортеж таблиц резолвинга `@id -> Id` для четырёх категорий `T-Box`.
@@ -158,43 +160,39 @@ pub fn import_owl_jsonld(value: &Value) -> Result<OntologyGraph, ExportError> {
             max: MAX_IMPORT_NODES,
         });
     }
-    let mut t = Tables::default();
-    let (mut seen_iris, mut parsed) = (
-        HashSet::with_capacity(arr.len()),
-        Vec::with_capacity(arr.len()),
-    );
+    let mut seen_iris = HashSet::with_capacity(arr.len());
+    let mut parsed = Vec::with_capacity(arr.len());
+    let mut total_edges = 0usize;
 
-    // Проход 1: десериализация узлов, проверка `@id`/`@type`/`nc:code` и регистрация числовых ID.
+    // Проход 1: десериализация узлов, проверка `@id`/`@type`/`nc:code` и лимита суммарного числа рёбер.
     for (index, item) in arr.iter().enumerate() {
         let rec: JsonNode =
             serde_json::from_value(item.clone()).map_err(|e| ExportError::InvalidNode {
                 index,
                 message: e.to_string(),
             })?;
-        if rec.id.trim().is_empty() {
-            return Err(ExportError::InvalidField {
-                node_id: rec.id,
-                field: "@id",
-                message: "пустой `@id`".to_owned(),
-            });
-        }
-        if rec.code.trim().is_empty() {
-            return Err(ExportError::InvalidField {
-                node_id: rec.id,
-                field: "nc:code",
-                message: "пустой `nc:code`".to_owned(),
-            });
-        }
+        require_non_empty(&rec.id, "@id", &rec.id)?;
+        require_non_empty(&rec.id, "nc:code", &rec.code)?;
         if !seen_iris.insert(rec.id.clone()) {
-            return Err(ExportError::DuplicateId(rec.id));
+            return Err(ExportError::DuplicateId(truncate_snippet(&rec.id)));
         }
-        match &rec.body {
-            JsonBody::Class { .. } => t.0.reg(&rec.id, rec.raw_id, ClassId)?,
-            JsonBody::Role { .. } => t.1.reg(&rec.id, rec.raw_id, RoleId)?,
-            JsonBody::Property { .. } => t.2.reg(&rec.id, rec.raw_id, PropId)?,
-            JsonBody::Relation { .. } => t.3.reg(&rec.id, rec.raw_id, RelationId)?,
+        total_edges = total_edges.saturating_add(node_edge_count(&rec));
+        if total_edges > MAX_IMPORT_EDGES {
+            return Err(ExportError::TooManyEdges {
+                count: total_edges,
+                max: MAX_IMPORT_EDGES,
+            });
         }
         parsed.push(rec);
+    }
+
+    // Проход 1а/1б: сначала регистрируем явные `nc:id`, затем автогенерируем опущенные.
+    let mut t = Tables::default();
+    for rec in parsed.iter().filter(|r| r.raw_id.is_some()) {
+        register_node_id(&mut t, rec)?;
+    }
+    for rec in parsed.iter().filter(|r| r.raw_id.is_none()) {
+        register_node_id(&mut t, rec)?;
     }
 
     // Проход 2: строгий резолвинг ссылок, проверка уникальности `nc:code` и сборка графа.
@@ -206,6 +204,64 @@ pub fn import_owl_jsonld(value: &Value) -> Result<OntologyGraph, ExportError> {
     Ok(graph)
 }
 
+/// Проверяет, что обязательное строковое поле узла непустое.
+fn require_non_empty(node_id: &str, field: &'static str, val: &str) -> Res<()> {
+    if val.trim().is_empty() {
+        return Err(ExportError::InvalidField {
+            node_id: truncate_snippet(node_id),
+            field,
+            message: format!("пустой `{field}`"),
+        });
+    }
+    Ok(())
+}
+
+/// Регистрирует числовой `nc:id` узла в таблице соответствующей категории `T-Box`.
+fn register_node_id(t: &mut Tables, rec: &JsonNode) -> Res<()> {
+    match &rec.body {
+        JsonBody::Class { .. } => t.0.reg("class", &rec.id, rec.raw_id, ClassId),
+        JsonBody::Role { .. } => t.1.reg("role", &rec.id, rec.raw_id, RoleId),
+        JsonBody::Property { .. } => t.2.reg("property", &rec.id, rec.raw_id, PropId),
+        JsonBody::Relation { .. } => t.3.reg("relation", &rec.id, rec.raw_id, RelationId),
+    }
+}
+
+/// Подсчитывает число ссылок на классы и роли внутри `JsonScope`.
+fn scope_len(s: &JsonScope) -> usize {
+    s.include_classes
+        .len()
+        .saturating_add(s.exclude_classes.len())
+        .saturating_add(s.required_roles.len())
+        .saturating_add(s.excluded_roles.len())
+}
+
+/// Подсчитывает суммарное число ссылок, рёбер и привязок в одном узле `JsonNode`.
+fn node_edge_count(rec: &JsonNode) -> usize {
+    let body = match &rec.body {
+        JsonBody::Class {
+            parents,
+            disjoint_with,
+            equivalent_to,
+            own_properties,
+            ..
+        } => parents.len() + disjoint_with.len() + equivalent_to.len() + own_properties.len(),
+        JsonBody::Role {
+            parents,
+            disjoint_with,
+            applicable_to,
+            ..
+        } => parents.len() + disjoint_with.len() + scope_len(applicable_to),
+        JsonBody::Property { .. } => 0,
+        JsonBody::Relation {
+            domain_scope,
+            range_scope,
+            edge_properties,
+            ..
+        } => edge_properties.len() + scope_len(domain_scope) + scope_len(range_scope),
+    };
+    rec.external_uris.len().saturating_add(body)
+}
+
 /// Возвращает ошибку `ExportError::DuplicateCode`, если код уже занят в данной категории.
 fn check_dup(bad: bool, kind: &'static str, code: &str) -> Res<()> {
     if !bad {
@@ -213,7 +269,7 @@ fn check_dup(bad: bool, kind: &'static str, code: &str) -> Res<()> {
     }
     Err(ExportError::DuplicateCode {
         kind,
-        code: code.to_owned(),
+        code: truncate_snippet(code),
     })
 }
 
@@ -260,14 +316,7 @@ fn insert_node(
             }
             let own_props = own_properties
                 .into_iter()
-                .map(|b| {
-                    Ok(ClassPropertyBinding {
-                        prop_id: pt.get(n, "nc:ownProperties", &b.property)?,
-                        required: b.required,
-                        default_value: b.default_value,
-                        override_type_constraint: b.override_type_constraint,
-                    })
-                })
+                .map(|b| b.into_binding(n, pt))
                 .collect::<Res<Vec<_>>>()?;
             graph.add_class_unchecked(ClassDefinition {
                 id: ct.get(n, "@id", n)?,
@@ -356,14 +405,14 @@ fn restore_upper_indices(graph: &mut OntologyGraph) {
     let cls_roots: Vec<_> = graph
         .classes()
         .iter()
-        .filter(|c| c.is_frozen() && c.code == c.root.code())
+        .filter(|c| c.is_frozen() && !c.is_deleted() && c.code == c.root.code())
         .map(|c| (c.root, c.id))
         .collect();
     graph.root_classes.extend(cls_roots);
     let role_roots: Vec<_> = graph
         .roles()
         .iter()
-        .filter(|r| r.is_frozen())
+        .filter(|r| r.is_frozen() && !r.is_deleted())
         .filter_map(|r| {
             UpperRoleKind::all()
                 .iter()
@@ -394,7 +443,7 @@ fn collect_standard_props(graph: &OntologyGraph) -> Option<StandardProps> {
 }
 
 /// Конвертирует `OntologyScope` в `JsonScope` с фильтрацией неактивных идентификаторов.
-fn scope_to_json(s: &OntologyScope, cs: &FxHashSet<ClassId>, rs: &FxHashSet<RoleId>) -> JsonScope {
+fn scope_to_json(s: &OntologyScope, cs: &HashSet<ClassId>, rs: &HashSet<RoleId>) -> JsonScope {
     JsonScope {
         include_classes: sorted_iris(s.include_classes.iter().copied(), cs),
         exclude_classes: sorted_iris(s.exclude_classes.iter().copied(), cs),
@@ -404,11 +453,11 @@ fn scope_to_json(s: &OntologyScope, cs: &FxHashSet<ClassId>, rs: &FxHashSet<Role
     }
 }
 
-/// Сортирует сущности по ID и строит `FxHashSet` их идентификаторов.
+/// Сортирует сущности по `ID` и строит `HashSet` (`SipHash`) их идентификаторов.
 fn sorted_set<'a, T, Id: Copy + Ord + Hash>(
     iter: impl Iterator<Item = &'a T>,
     id_of: fn(&T) -> Id,
-) -> (Vec<&'a T>, FxHashSet<Id>) {
+) -> (Vec<&'a T>, HashSet<Id>) {
     let mut items: Vec<&'a T> = iter.collect();
     items.sort_unstable_by_key(|x| id_of(x));
     let set = items.iter().map(|x| id_of(x)).collect();
@@ -416,7 +465,7 @@ fn sorted_set<'a, T, Id: Copy + Ord + Hash>(
 }
 
 /// Собирает отсортированный дедуплицированный список `@id` из допустимого множества.
-fn sorted_iris<Id: OntologyId>(ids: impl Iterator<Item = Id>, ok: &FxHashSet<Id>) -> Vec<String> {
+fn sorted_iris<Id: OntologyId>(ids: impl Iterator<Item = Id>, ok: &HashSet<Id>) -> Vec<String> {
     let mut sorted: Vec<Id> = ids.filter(|id| ok.contains(id)).collect();
     sorted.sort_unstable();
     sorted.dedup();
@@ -424,6 +473,6 @@ fn sorted_iris<Id: OntologyId>(ids: impl Iterator<Item = Id>, ok: &FxHashSet<Id>
 }
 
 /// Преобразует опциональный идентификатор в `@id`, если он входит в допустимое множество.
-fn opt_iri<Id: OntologyId>(id: Option<Id>, ok: &FxHashSet<Id>) -> Option<String> {
+fn opt_iri<Id: OntologyId>(id: Option<Id>, ok: &HashSet<Id>) -> Option<String> {
     id.filter(|x| ok.contains(x)).map(OntologyId::iri)
 }

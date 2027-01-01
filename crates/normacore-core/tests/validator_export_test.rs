@@ -4141,3 +4141,501 @@ fn import_owl_jsonld_handles_u32_max_with_autogen_and_rejects_empty_code() {
     assert!(imported.class_by_code("AutoWall").is_some());
     assert!(TBoxValidator::validate(&imported).is_valid);
 }
+
+// ============================================================================
+// 9. Регрессионные тесты Волны 2 (эквивалентность, diamond, OWL 2 / JSON-LD, DoS)
+// ============================================================================
+
+/// Проверяет, что при двух эквивалентных родителях (`A ≡ B`) избыточным помечается
+/// ровно одно ребро (приоритет `is_primary`, затем минимальный `ClassId`), а не оба.
+#[test]
+fn redundant_parent_edges_with_equivalent_parents_keeps_canonical_edge() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+
+    let eq_a = support::add_semantic_class(
+        &mut graph,
+        "EqParA",
+        "Эквив A",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    let eq_b = support::add_semantic_class(
+        &mut graph,
+        "EqParB",
+        "Эквив B",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    graph.add_equivalent_classes(eq_a, eq_b).unwrap();
+
+    // Кейс 1: `eq_b` основной (`is_primary = true`), `eq_a` дополнительный -> избыточен только `(child_pri, eq_a)`.
+    let child_pri = support::add_semantic_class(
+        &mut graph,
+        "ChildPriB",
+        "Потомок с primary B",
+        UpperRootKind::Wall,
+        eq_b,
+    );
+    graph.add_parent_edge(child_pri, eq_a, false).unwrap();
+
+    // Кейс 2: оба не-primary (`eq_a.0 < eq_b.0`) + отдельный primary-родитель -> избыточен только `(child_nonpri, eq_b)`.
+    let facet = support::add_semantic_class(
+        &mut graph,
+        "IndepFacet",
+        "Фасет",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    let child_nonpri = support::add_semantic_class(
+        &mut graph,
+        "ChildNonPri",
+        "Потомок с двумя non-primary",
+        UpperRootKind::Wall,
+        facet,
+    );
+    graph.add_parent_edge(child_nonpri, eq_a, false).unwrap();
+    graph.add_parent_edge(child_nonpri, eq_b, false).unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    let closure = report.closure.as_ref().unwrap();
+    let redundant = TBoxValidator::redundant_parent_edges(&graph, closure);
+
+    assert!(report.is_valid);
+    assert_eq!(redundant, vec![(child_pri, eq_a), (child_nonpri, eq_b)]);
+    assert_eq!(report.stats.redundant_edges, 2);
+}
+
+/// Проверяет, что при асимметричном `equivalent_to` (`A.equivalent_to = [B]`) трасс `DisjointExplanation`
+/// использует обратный индекс `incoming_equivalents`, не создавая фиктивного прямого ребра `[B, Wall]`,
+/// а алиас потомка конфликта (`SubWD ≡ AliasSubWD`) не дублируется как второй корень конфликта.
+#[test]
+fn disjoint_explanation_handles_asymmetric_equiv_and_descendant_alias() {
+    // Часть 1: односторонний `A.equivalent_to = [B]`, `A -> Wall`, `B -> Door`.
+    let mut asym = OntologyGraph::with_upper_ontology();
+    let wall_id = asym.root_class_id(UpperRootKind::Wall).unwrap();
+    let door_id = asym.root_class_id(UpperRootKind::Door).unwrap();
+    let cls_a =
+        support::add_semantic_class(&mut asym, "AsymEqA", "Асим А", UpperRootKind::Wall, wall_id);
+    let cls_b =
+        support::add_semantic_class(&mut asym, "AsymEqB", "Асим Б", UpperRootKind::Door, door_id);
+    let mut def_a = asym.class(cls_a).unwrap().clone();
+    def_a.equivalent_to.push(cls_b);
+    asym.add_class_unchecked(def_a);
+
+    let asym_report = TBoxValidator::validate(&asym);
+    let asym_expls = support::extract_disjoint_explanations(&asym_report.issues);
+    let b_expl = asym_expls
+        .iter()
+        .find(|e| e.class_id == cls_b)
+        .expect("для cls_b обязано быть объяснение конфликта");
+    // Путь от `cls_b` к `wall_id` обязан идти через `cls_a` (`[cls_b, cls_a, wall_id]`), а не фиктивно `[cls_b, wall_id]`.
+    assert_eq!(b_expl.path_to_a, vec![cls_b, cls_a, wall_id]);
+    assert_eq!(b_expl.path_to_b, vec![cls_b, door_id]);
+
+    // Часть 2: `WallDoor` -> `SubWD` ≡ `AliasSubWD` (у `AliasSubWD` прямой родитель только `Wall`).
+    let mut alias_g = OntologyGraph::with_upper_ontology();
+    let w = alias_g.root_class_id(UpperRootKind::Wall).unwrap();
+    let d = alias_g.root_class_id(UpperRootKind::Door).unwrap();
+    let wd =
+        support::add_semantic_class(&mut alias_g, "WD_Root", "Корень WD", UpperRootKind::Wall, w);
+    alias_g.add_parent_edge(wd, d, false).unwrap();
+    let sub_wd =
+        support::add_semantic_class(&mut alias_g, "SubWD", "Потомок WD", UpperRootKind::Wall, wd);
+    let alias_sub = support::add_semantic_class(
+        &mut alias_g,
+        "AliasSubWD",
+        "Алиас потомка",
+        UpperRootKind::Wall,
+        w,
+    );
+    alias_g.add_equivalent_classes(sub_wd, alias_sub).unwrap();
+
+    let alias_report = TBoxValidator::validate(&alias_g);
+    let alias_expls = support::extract_disjoint_explanations(&alias_report.issues);
+    assert_eq!(alias_report.stats.unsatisfiable_classes, 1);
+    assert_eq!(alias_expls.len(), 1);
+    assert_eq!(alias_expls[0].class_id, wd);
+}
+
+/// Проверяет, что обычный цикл `A -> B -> A` при наличии посторонней пары `X ≡ Y`
+/// не дублируется ложной ошибкой `EquivalenceInheritanceCycle`.
+#[test]
+fn plain_inheritance_cycle_not_duplicated_as_equivalence_cycle() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+
+    let eq_x = support::add_semantic_class(
+        &mut graph,
+        "UnrelEqX",
+        "Несвязанный X",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    let eq_y = support::add_semantic_class(
+        &mut graph,
+        "UnrelEqY",
+        "Несвязанный Y",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    graph.add_equivalent_classes(eq_x, eq_y).unwrap();
+
+    let cyc_a = support::add_semantic_class(
+        &mut graph,
+        "PlainCycA",
+        "Цикл A",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    let cyc_b = support::add_semantic_class(
+        &mut graph,
+        "PlainCycB",
+        "Цикл B",
+        UpperRootKind::Wall,
+        cyc_a,
+    );
+    graph
+        .add_parent_edge_unchecked(
+            cyc_a,
+            ParentEdge {
+                parent: cyc_b,
+                is_primary: false,
+            },
+        )
+        .unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    assert!(!report.is_valid);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, TBoxIssueKind::InheritanceCycle(_)))
+    );
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, TBoxIssueKind::EquivalenceInheritanceCycle(_)))
+    );
+}
+
+/// Проверяет обнаружение `DiamondPropertyConflict`, висячих ссылок (`role.parents`, `owner_class`,
+/// `disjoint_with`), несовместимости типов `default_value`/`override_type_constraint` и новой модальности.
+#[test]
+fn pitfall_gate_detects_diamond_dangling_refs_type_mismatch_and_extra_modality() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let thickness = graph.standard_props().unwrap().thickness;
+
+    // 1. Diamond-конфликт значений по умолчанию на двух несравнимых предках.
+    let left_w = support::add_semantic_class(
+        &mut graph,
+        "DiamLeft",
+        "Левая ветка",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    let right_w = support::add_semantic_class(
+        &mut graph,
+        "DiamRight",
+        "Правая ветка",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    graph
+        .bind_class_property(
+            left_w,
+            ClassPropertyBinding {
+                prop_id: thickness,
+                required: false,
+                default_value: Some(PropertyValue::Rational(support::rat(120, 1000))),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    graph
+        .bind_class_property(
+            right_w,
+            ClassPropertyBinding {
+                prop_id: thickness,
+                required: false,
+                default_value: Some(PropertyValue::Rational(support::rat(250, 1000))),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    let diam_child =
+        support::add_semantic_class(&mut graph, "DiamJoin", "Ромб", UpperRootKind::Wall, left_w);
+    graph.add_parent_edge(diam_child, right_w, false).unwrap();
+
+    // 2. Висячие ссылки: `owner_class`, `class.disjoint_with`, `role.parents`, `role.disjoint_with`.
+    let ghost_cls = ClassId(900_001);
+    let ghost_role = RoleId(900_002);
+    let bad_owner_prop = PropId(900_003);
+    graph.add_property_unchecked(normacore_core::PropertyDefinition {
+        id: bad_owner_prop,
+        code: "min_allowed_gap".to_owned(),
+        label_ru: "Предельно допустимый зазор".to_owned(),
+        value_type: PropertyType::ScalarEnum {
+            allowed_values: vec!["A".to_owned(), "B".to_owned()],
+        },
+        measurement_method: None,
+        jurisdiction_profile: JurisdictionProfile::Global,
+        owner_class: Some(ghost_cls),
+        is_derived: false,
+        external_uris: Vec::new(),
+        deprecated: false,
+    });
+    let mut bad_cls_def = graph.class(left_w).unwrap().clone();
+    bad_cls_def.disjoint_with.push(ghost_cls);
+    graph.add_class_unchecked(bad_cls_def);
+
+    let bad_role_id = RoleId(900_004);
+    let mut bad_role = support::raw_role(
+        bad_role_id,
+        "RoleWithDangling",
+        "Роль с висячими ссылками",
+        vec![ghost_role],
+        OntologyScope::for_class(wall_id),
+    );
+    bad_role.disjoint_with.push(ghost_role);
+    graph.add_role_unchecked(bad_role);
+
+    // 3. Несовместимость `default_value` (Bool на Length, Enum вне allowed_values) и `override_type_constraint` (смена quantity).
+    let type_mismatch_cls = support::add_semantic_class(
+        &mut graph,
+        "TypeMismatchCls",
+        "Несовместимые типы",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    graph
+        .bind_class_property(
+            type_mismatch_cls,
+            ClassPropertyBinding {
+                prop_id: thickness,
+                required: false,
+                default_value: Some(PropertyValue::Bool(true)),
+                override_type_constraint: Some(PropertyType::ScalarQuantity {
+                    quantity: PhysicalQuantity::Time,
+                    canonical_unit: UnitOfMeasure::Second,
+                }),
+            },
+        )
+        .unwrap();
+    graph
+        .bind_class_property(
+            type_mismatch_cls,
+            ClassPropertyBinding {
+                prop_id: bad_owner_prop,
+                required: false,
+                default_value: Some(PropertyValue::Enum("Z_INVALID".to_owned())),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    assert!(!report.is_valid);
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::DiamondPropertyConflict {
+                class_id: diam_child,
+                prop_id: thickness,
+            }))
+    );
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::UnknownPropertyOwnerClass {
+            prop_id: bad_owner_prop,
+            missing_class: ghost_cls,
+        }
+    )));
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::ModalityInPropertyName(
+                bad_owner_prop
+            )))
+    );
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::UnknownDisjointClassReference {
+            class_id: left_w,
+            missing_target: ghost_cls,
+        }
+    )));
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::UnknownRoleParentReference {
+            role_id: bad_role_id,
+            missing_parent: ghost_role,
+        }
+    )));
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::UnknownDisjointRoleReference {
+            role_id: bad_role_id,
+            missing_target: ghost_role,
+        }
+    )));
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::InvalidPropertyDefaultValue {
+            class_id: type_mismatch_cls,
+            prop_id: thickness,
+        }
+    )));
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::InvalidPropertyDefaultValue {
+            class_id: type_mismatch_cls,
+            prop_id: bad_owner_prop,
+        }
+    )));
+}
+
+/// Проверяет семантику W3C OWL 2 (`owl:unionOf`) для множественных `domain`/`range`,
+/// строгую санитизацию `IRIREF` (`U+007F`, C1, сырой `%`, `#v1`, `"#"`, `"\x00"`),
+/// а также `@type: @id` в `@context` `JSON-LD`.
+#[test]
+fn export_owl_union_of_strict_iriref_and_jsonld_typed_context() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let slab_id = graph.root_class_id(UpperRootKind::Slab).unwrap();
+    let door_id = graph.root_class_id(UpperRootKind::Door).unwrap();
+    let window_id = graph.root_class_id(UpperRootKind::Window).unwrap();
+
+    // Связь с 2 непересекающимися классами в домене и 2 в кодомене.
+    let rel_id = graph
+        .add_relation(
+            "hosts_opening",
+            "Содержит проём",
+            OntologyScope::for_classes([wall_id, slab_id]),
+            OntologyScope::for_classes([door_id, window_id]),
+            Cardinality::new(0, None),
+            None,
+        )
+        .unwrap();
+    let mut rel_def = graph.relation(rel_id).unwrap().clone();
+    rel_def
+        .external_uris
+        .push("https://example.org/100%20ok/100%/bad%ZZ/ctrl\x7f\u{0085}end".to_owned());
+    graph.add_relation_unchecked(rel_def);
+
+    let turtle = export_owl_turtle(&graph, "https://example.org/onto#v1");
+    assert!(turtle.contains("@prefix nc: <https://example.org/onto#> ."));
+    assert!(!turtle.contains("#v1#"));
+    assert!(turtle.contains("rdfs:domain [ a owl:Class ; owl:unionOf ( nc:Wall nc:Slab ) ] ;"));
+    assert!(turtle.contains("rdfs:range [ a owl:Class ; owl:unionOf ( nc:Door nc:Window ) ] ;"));
+    assert!(turtle.contains(
+        "skos:exactMatch <https://example.org/100%20ok/100%25/bad%25ZZ/ctrl%7F%C2%85end> ."
+    ));
+
+    // Невалидные `base_iri` обязаны откатываться к `DEFAULT_BASE_IRI`.
+    for bad_iri in ["#", "\x00", "no-scheme", "123:bad"] {
+        let t = export_owl_turtle(&graph, bad_iri);
+        assert!(t.contains("@prefix nc: <https://normacore.org/ontology#> ."));
+    }
+
+    // Проверка `@type: @id` в `@context` JSON-LD.
+    let jld = export_owl_jsonld(&graph, "https://example.org/onto#");
+    let ctx = jld.get("@context").and_then(Value::as_object).unwrap();
+    for term in [
+        "rdfs:subClassOf",
+        "owl:disjointWith",
+        "owl:equivalentClass",
+        "owl:inverseOf",
+        "skos:exactMatch",
+        "nc:primaryParent",
+        "nc:ownerClass",
+        "nc:edgeProperties",
+    ] {
+        assert_eq!(
+            ctx.get(term),
+            Some(&json!({ "@type": "@id" })),
+            "терм {term}"
+        );
+    }
+}
+
+/// Проверяет 2-проходную регистрацию `nc:id` (смешанные явные/опущенные), защиту от
+/// атаки `RoaringBitmap` бакетами (`TooManySparseIdBuckets`), фильтрацию `Deleted` корней
+/// и усечение длинных строк в `ExportError`.
+#[test]
+fn import_owl_jsonld_mixed_ids_sparse_buckets_deleted_root_and_snippet_truncation() {
+    // 1. Узел без `nc:id` стоит РАНЬШЕ узла с явным `"nc:id": 0` — не должно быть ложного `DuplicateId`.
+    let mixed = json!({
+        "@graph": [
+            {
+                "@id": "nc:class/auto_first",
+                "@type": "owl:Class",
+                "nc:code": "AutoFirst",
+                "rdfs:label": "Первый авто",
+                "nc:root": "WALL",
+                "nc:hasAttachedRules": true,
+                "rdfs:subClassOf": ["nc:class/explicit_zero"],
+                "nc:primaryParent": "nc:class/explicit_zero"
+            },
+            {
+                "@id": "nc:class/explicit_zero",
+                "@type": "owl:Class",
+                "nc:id": 0,
+                "nc:code": "Wall",
+                "rdfs:label": "Стена",
+                "nc:root": "WALL",
+                "nc:mutability": "FROZEN_ROOT"
+            },
+            {
+                "@id": "nc:class/deleted_root",
+                "@type": "owl:Class",
+                "nc:id": 99,
+                "nc:code": "Door",
+                "rdfs:label": "Удалённый корень",
+                "nc:root": "DOOR",
+                "nc:mutability": "FROZEN_ROOT",
+                "nc:lifecycle": "DELETED"
+            }
+        ]
+    });
+    let g = import_owl_jsonld(&mixed).expect("смешанный порядок nc:id обязан импортироваться");
+    assert_eq!(g.class_by_code("Wall").unwrap().id, ClassId(0));
+    assert_ne!(g.class_by_code("AutoFirst").unwrap().id, ClassId(0));
+    assert_eq!(g.root_class_id(UpperRootKind::Wall), Some(ClassId(0)));
+    assert_eq!(g.root_class_id(UpperRootKind::Door), None);
+
+    // 2. Атака 65 различными 16-битными бакетами `i << 16` -> `TooManySparseIdBuckets`.
+    let sparse_nodes: Vec<Value> = (0u32..65u32)
+        .map(|i| {
+            json!({
+                "@id": format!("nc:class/sparse_{i}"),
+                "@type": "owl:Class",
+                "nc:id": i << 16,
+                "nc:code": format!("Sparse_{i}"),
+                "rdfs:label": "Разреженный",
+                "nc:root": "WALL"
+            })
+        })
+        .collect();
+    assert!(matches!(
+        import_owl_jsonld(&json!({ "@graph": sparse_nodes })),
+        Err(ExportError::TooManySparseIdBuckets { kind: "class", .. })
+    ));
+
+    // 3. Усечение и санитизация `\n` в длинном `@id` внутри `ExportError`.
+    let huge_id = format!("nc:bad\n{}", "x".repeat(200));
+    let err = import_owl_jsonld(&json!({
+        "@graph": [
+            { "@id": huge_id, "@type": "owl:Class", "nc:code": "A", "rdfs:label": "A", "nc:root": "WALL" },
+            { "@id": huge_id, "@type": "owl:Class", "nc:code": "B", "rdfs:label": "B", "nc:root": "WALL" }
+        ]
+    }))
+    .unwrap_err();
+    match err {
+        ExportError::DuplicateId(msg) => {
+            assert!(msg.len() <= 70, "сообщение должно быть усечено: {msg}");
+            assert!(
+                !msg.contains('\n'),
+                "управляющие символы должны быть заменены"
+            );
+        }
+        other => panic!("ожидался DuplicateId, получено: {other:?}"),
+    }
+}

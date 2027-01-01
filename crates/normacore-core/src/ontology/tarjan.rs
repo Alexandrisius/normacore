@@ -1,11 +1,24 @@
-//! Итеративный `Tarjan SCC` на `CSR`-графе, конденсация `equivalent_to` и проверка циклов
-//! иерархий классов и нормативных ролей для `TBoxValidator`.
+//! Итеративный `Tarjan SCC` на `CSR`-графе, плоская конденсация `equivalent_to`,
+//! проверка циклов иерархий и поиск корневых точек `DisjointWith` с `BFS` для `TBoxValidator`.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
+
+use roaring::RoaringBitmap;
 
 use crate::ids::{ClassId, RoleId};
+use crate::ontology::closure::OntologyClosure;
+use crate::ontology::graph::OntologyGraph;
 use crate::ontology::pitfalls::{TBoxIssue, TBoxIssueKind};
 use crate::ontology::types::{ClassDefinition, RoleDefinition};
+
+/// Лимит объяснений `DisjointWith` на один корневой класс/роль (защита от `OOM`).
+const MAX_DISJOINT_ISSUES_PER_ROOT: usize = 8;
+/// Суммарный лимит объяснений `DisjointWith` в одном отчёте (защита от `OOM`).
+const MAX_TOTAL_DISJOINT_ISSUES: usize = 4_096;
+
+/// Запись найденного корневого конфликта `DisjointWith`: `(root, a, b, path_to_a, path_to_b)`.
+pub(super) type DisjointHit<Id> = (Id, Id, Id, Vec<Id>, Vec<Id>);
 
 /// Сжатое представление ориентированного графа (`CSR`) из двух плоских векторов.
 pub(super) struct CsrGraph {
@@ -36,9 +49,9 @@ impl CsrGraph {
 /// Возвращает `true`, если обнаружен хотя бы один цикл (замыкание `OntologyClosure` строить нельзя).
 pub(super) fn check_hierarchy_cycles(
     cls: &[&ClassDefinition],
-    c_idx: &FxHashMap<ClassId, usize>,
+    c_idx: &HashMap<ClassId, usize>,
     roles: &[&RoleDefinition],
-    r_idx: &FxHashMap<RoleId, usize>,
+    r_idx: &HashMap<RoleId, usize>,
     issues: &mut Vec<TBoxIssue>,
 ) -> bool {
     use TBoxIssueKind as K;
@@ -81,7 +94,7 @@ fn emit_cycles<Id: Ord>(
     found
 }
 
-/// Итеративный `Tarjan SCC` на `CSR` (0 рекурсии, 0 аллокаций на валидных DAG).
+/// Итеративный `Tarjan SCC` на `CSR` (0 рекурсии, 0 аллокаций на валидных `DAG`).
 pub(super) fn tarjan_scc(csr: &CsrGraph) -> Vec<Vec<usize>> {
     let n = csr.offsets.len().saturating_sub(1);
     if n == 0 {
@@ -89,7 +102,7 @@ pub(super) fn tarjan_scc(csr: &CsrGraph) -> Vec<Vec<usize>> {
     }
     // Состояние обхода Тарьяна: номер входа, минимально достижимый индекс и флаг стека.
     let (mut idx, mut low, mut on) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
-    // Стек активных вершин SCC и явный стек кадров обхода `(вершина, позиция ребра)`.
+    // Стек активных вершин `SCC` и явный стек кадров обхода `(вершина, позиция ребра)`.
     let (mut t_stk, mut c_stk) = (
         Vec::with_capacity(n.min(4096)),
         Vec::with_capacity(n.min(4096)),
@@ -122,7 +135,7 @@ pub(super) fn tarjan_scc(csr: &CsrGraph) -> Vec<Vec<usize>> {
             } else {
                 c_stk.pop();
                 if low[u] == idx[u] {
-                    // Быстрый путь: SCC из 1 узла без петли `u -> u` не аллоцирует `Vec`.
+                    // Быстрый путь: `SCC` из 1 узла без петли `u -> u` не аллоцирует `Vec`.
                     if t_stk.last() == Some(&u) {
                         t_stk.pop();
                         on[u] = false;
@@ -160,10 +173,10 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// Проверяет симметрию `equivalent_to` и строгие рёбра/циклы наследования в компонентах.
+/// Проверяет симметрию `equivalent_to` за $O(E)$ и строгие рёбра/циклы в плоской конденсации.
 fn check_equiv_cycles(
     active: &[&ClassDefinition],
-    id_to_idx: &FxHashMap<ClassId, usize>,
+    id_to_idx: &HashMap<ClassId, usize>,
     cls_csr: &CsrGraph,
     issues: &mut Vec<TBoxIssue>,
 ) -> bool {
@@ -172,10 +185,28 @@ fn check_equiv_cycles(
         return false;
     }
     let n = active.len();
-    let mut dsu: Vec<usize> = (0..n).collect();
+    // 1. Индекс активных направленных пар `equivalent_to` для $O(1)$-проверки симметрии.
+    let mut directed_eq: HashSet<(usize, usize)> = HashSet::new();
     for (u, cls) in active.iter().enumerate() {
         for &eq_id in &cls.equivalent_to {
-            if eq_id == cls.id {
+            if eq_id != cls.id
+                && let Some(&v) = id_to_idx.get(&eq_id)
+            {
+                directed_eq.insert((u, v));
+            }
+        }
+    }
+
+    // 2. Объединение компонент `DSU` и дедуплицированная проверка симметрии `equivalent_to`.
+    let (mut dsu, mut seen_targets): (Vec<usize>, HashSet<ClassId>) =
+        ((0..n).collect(), HashSet::new());
+    for (u, cls) in active.iter().enumerate() {
+        if cls.equivalent_to.is_empty() {
+            continue;
+        }
+        seen_targets.clear();
+        for &eq_id in &cls.equivalent_to {
+            if eq_id == cls.id || !seen_targets.insert(eq_id) {
                 continue;
             }
             let sym = id_to_idx.get(&eq_id).is_some_and(|&v| {
@@ -183,7 +214,7 @@ fn check_equiv_cycles(
                 if ra != rb {
                     dsu[rb] = ra;
                 }
-                active[v].equivalent_to.contains(&cls.id)
+                directed_eq.contains(&(v, u))
             });
             if !sym {
                 issues.push(TBoxIssue::error(K::AsymmetricEquivalence {
@@ -194,21 +225,72 @@ fn check_equiv_cycles(
         }
     }
 
-    // Конденсация вершин в компоненты связности `equivalent_to`.
-    let (mut r2c, mut comp_of, mut members) = (
-        FxHashMap::default(),
-        vec![0usize; n],
-        Vec::<Vec<usize>>::new(),
-    );
+    // 3. Плоское назначение идентификаторов компонент и их размеров без `Vec<Vec<_>>`.
+    let (mut root_to_comp, mut comp_of, mut comp_size) =
+        (vec![usize::MAX; n], vec![0usize; n], Vec::<usize>::new());
     for (u, slot) in comp_of.iter_mut().enumerate() {
-        let c = *r2c.entry(dsu_find(&mut dsu, u)).or_insert_with(|| {
-            members.push(Vec::new());
-            members.len() - 1
-        });
+        let r = dsu_find(&mut dsu, u);
+        let c = if root_to_comp[r] == usize::MAX {
+            let next = comp_size.len();
+            comp_size.push(0);
+            root_to_comp[r] = next;
+            next
+        } else {
+            root_to_comp[r]
+        };
         *slot = c;
-        members[c].push(u);
+        comp_size[c] += 1;
     }
-    let (mut bad_int, mut adj) = (FxHashSet::default(), vec![Vec::new(); members.len()]);
+
+    // 4. Двухпроходное построение плоского `CSR` графа компонент и поиск внутренних строгих рёбер.
+    let (comp_csr, bad_int) = build_condensed_csr(&comp_of, comp_size.len(), cls_csr);
+    let equiv_sccs: Vec<Vec<usize>> = tarjan_scc(&comp_csr)
+        .into_iter()
+        .filter(|scc| scc.iter().any(|&c| comp_size[c] > 1))
+        .collect();
+    if bad_int.is_empty() && equiv_sccs.is_empty() {
+        return false;
+    }
+
+    // 5. Ленивый сбор `ClassId` только для компонент, участвующих в найденных дефектах.
+    let mut involved: HashMap<usize, Vec<ClassId>> = HashMap::new();
+    for &c in bad_int.iter().chain(equiv_sccs.iter().flatten()) {
+        involved.entry(c).or_default();
+    }
+    for (u, &c) in comp_of.iter().enumerate() {
+        if let Some(bucket) = involved.get_mut(&c) {
+            bucket.push(active[u].id);
+        }
+    }
+    let mut sorted_bad: Vec<usize> = bad_int.into_iter().collect();
+    sorted_bad.sort_unstable();
+    for c in sorted_bad {
+        if let Some(mut classes) = involved.get(&c).cloned() {
+            classes.sort_unstable();
+            issues.push(TBoxIssue::error(K::EquivalenceInheritanceCycle(classes)));
+        }
+    }
+    for scc in equiv_sccs {
+        let mut classes: Vec<ClassId> = scc
+            .iter()
+            .filter_map(|c| involved.get(c))
+            .flatten()
+            .copied()
+            .collect();
+        classes.sort_unstable();
+        issues.push(TBoxIssue::error(K::EquivalenceInheritanceCycle(classes)));
+    }
+    true
+}
+
+/// Двухпроходно строит плоский дедуплицированный `CSR`-граф компонент и собирает компоненты
+/// со строгим ребром наследования внутри (`cu == cp && u != p`).
+fn build_condensed_csr(
+    comp_of: &[usize],
+    num_comps: usize,
+    cls_csr: &CsrGraph,
+) -> (CsrGraph, HashSet<usize>) {
+    let (mut bad_int, mut counts) = (HashSet::new(), vec![0usize; num_comps]);
     for (u, &cu) in comp_of.iter().enumerate() {
         for &p in &cls_csr.edges[cls_csr.offsets[u]..cls_csr.offsets[u + 1]] {
             let cp = comp_of[p];
@@ -217,33 +299,154 @@ fn check_equiv_cycles(
                     bad_int.insert(cu);
                 }
             } else {
-                adj[cu].push(cp);
+                counts[cu] += 1;
+            }
+        }
+    }
+    let mut raw_offsets = Vec::with_capacity(num_comps + 1);
+    raw_offsets.push(0usize);
+    let mut total_edges = 0usize;
+    for &cnt in &counts {
+        total_edges += cnt;
+        raw_offsets.push(total_edges);
+    }
+    let (mut cursor, mut raw_edges) =
+        (raw_offsets[..num_comps].to_vec(), vec![0usize; total_edges]);
+    for (u, &cu) in comp_of.iter().enumerate() {
+        for &p in &cls_csr.edges[cls_csr.offsets[u]..cls_csr.offsets[u + 1]] {
+            let cp = comp_of[p];
+            if cu != cp {
+                let pos = cursor[cu];
+                raw_edges[pos] = cp;
+                cursor[cu] = pos + 1;
             }
         }
     }
 
-    let mut has_cycle = false;
-    let mut emit_comp = |comps: &[usize]| {
-        has_cycle = true;
-        let mut classes: Vec<ClassId> = comps
-            .iter()
-            .flat_map(|&c| members[c].iter().map(|&i| active[i].id))
-            .collect();
-        classes.sort_unstable();
-        issues.push(TBoxIssue::error(K::EquivalenceInheritanceCycle(classes)));
-    };
-    let mut sorted_bad: Vec<usize> = bad_int.into_iter().collect();
-    sorted_bad.sort_unstable();
-    for c in sorted_bad {
-        emit_comp(&[c]);
+    // Сортировка и уплотнение каждого среза смежности на месте без выделения временных буферов.
+    let mut write_pos = 0usize;
+    let mut offsets = Vec::with_capacity(num_comps + 1);
+    offsets.push(0usize);
+    for win in raw_offsets.windows(2) {
+        let (start, end) = (win[0], win[1]);
+        raw_edges[start..end].sort_unstable();
+        let (mut prev, mut read_pos) = (usize::MAX, start);
+        while read_pos < end {
+            let dst = raw_edges[read_pos];
+            if dst != prev {
+                raw_edges[write_pos] = dst;
+                write_pos += 1;
+                prev = dst;
+            }
+            read_pos += 1;
+        }
+        offsets.push(write_pos);
     }
-    let comp_csr = CsrGraph::build(members.len(), |c, edges| {
-        adj[c].sort_unstable();
-        adj[c].dedup();
-        edges.extend_from_slice(&adj[c]);
-    });
-    for comp_scc in tarjan_scc(&comp_csr) {
-        emit_comp(&comp_scc);
+    raw_edges.truncate(write_pos);
+    (
+        CsrGraph {
+            offsets,
+            edges: raw_edges,
+        },
+        bad_int,
+    )
+}
+
+/// Проверяет, является ли класс `cid` корневой точкой множества `set` с учётом `equivalent_to`.
+pub(super) fn is_class_root_in(
+    graph: &OntologyGraph,
+    closure: &OntologyClosure,
+    cid: ClassId,
+    set: &RoaringBitmap,
+) -> bool {
+    if let Some(eq_bm) = closure.equiv_group_of(cid) {
+        eq_bm.iter().all(|raw| {
+            graph.class(ClassId(raw)).is_some_and(|m| {
+                !m.parents
+                    .iter()
+                    .any(|e| !eq_bm.contains(e.parent.0) && set.contains(e.parent.0))
+            })
+        })
+    } else {
+        graph.class(cid).is_some_and(|c| {
+            !c.parents
+                .iter()
+                .any(|e| e.parent != cid && set.contains(e.parent.0))
+        })
     }
-    has_cycle
+}
+
+/// Обобщённый поиск корневых точек конфликта `DisjointWith` с лимитами `OOM` и направленным `BFS`.
+pub(super) fn find_disjoint_roots<'a, Id: Copy + Ord + Hash>(
+    pairs: &[(Id, Id)],
+    desc_of: impl Fn(Id) -> Option<&'a RoaringBitmap>,
+    from_raw: fn(u32) -> Id,
+    is_root: impl Fn(Id, &RoaringBitmap) -> bool,
+    neighbors: impl Fn(Id, Id, &mut Vec<Id>),
+) -> Vec<DisjointHit<Id>> {
+    let (mut per_root, mut hits) = (HashMap::<Id, usize>::new(), Vec::new());
+    for &(a, b) in pairs {
+        if hits.len() >= MAX_TOTAL_DISJOINT_ISSUES {
+            break;
+        }
+        let (Some(da), Some(db)) = (desc_of(a), desc_of(b)) else {
+            continue;
+        };
+        if da.is_disjoint(db) {
+            continue;
+        }
+        let conflict = da & db;
+        for root in conflict.iter().map(from_raw) {
+            if hits.len() >= MAX_TOTAL_DISJOINT_ISSUES {
+                break;
+            }
+            let cnt = per_root.get(&root).copied().unwrap_or(0);
+            if cnt >= MAX_DISJOINT_ISSUES_PER_ROOT || !is_root(root, &conflict) {
+                continue;
+            }
+            let pa = bfs_path_up(root, a, |u, out| neighbors(u, a, out));
+            let pb = bfs_path_up(root, b, |u, out| neighbors(u, b, out));
+            hits.push((root, a, b, pa, pb));
+            per_root.insert(root, cnt + 1);
+        }
+    }
+    hits
+}
+
+/// Обобщённый короткий направленный `BFS` вверх по иерархии от `start` к `target` (`SipHash`).
+fn bfs_path_up<Id: Copy + Ord + Hash>(
+    start: Id,
+    target: Id,
+    mut neighbors: impl FnMut(Id, &mut Vec<Id>),
+) -> Vec<Id> {
+    if start == target {
+        return vec![start];
+    }
+    let (mut q, mut prev, mut seen) = (VecDeque::from([start]), HashMap::new(), HashSet::new());
+    seen.insert(start);
+    let mut nexts = Vec::new();
+    while let Some(cur) = q.pop_front() {
+        nexts.clear();
+        neighbors(cur, &mut nexts);
+        nexts.sort_unstable();
+        nexts.dedup();
+        for &next in &nexts {
+            if !seen.insert(next) {
+                continue;
+            }
+            prev.insert(next, cur);
+            if next == target {
+                let (mut path, mut node) = (vec![target], target);
+                while node != start {
+                    let Some(&p) = prev.get(&node) else { break };
+                    path.push(p);
+                    node = p;
+                }
+                path.reverse();
+                return path;
+            }
+            q.push_back(next);
+        }
+    }
+    vec![start, target]
 }

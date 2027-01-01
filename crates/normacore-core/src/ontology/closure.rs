@@ -1,9 +1,9 @@
 //! Предвычисленное замыкание `OntologyClosure` на `RoaringBitmap` для классов и ролей T-Box.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashMap;
 
 use crate::ids::{ClassId, RoleId};
 use crate::ontology::graph::{OntologyError, OntologyGraph};
@@ -13,14 +13,14 @@ use crate::ontology::types::OntologyScope;
 /// Промежуточные плотно проиндексированные таблицы одного DAG (классов или ролей).
 struct IndexedDag<Id> {
     sorted: Vec<Id>,
-    id_to_idx: FxHashMap<Id, usize>,
+    id_to_idx: HashMap<Id, usize>,
     parents_of: Vec<Vec<usize>>,
     disjoint_pairs: Vec<(Id, Id)>,
 }
 
 impl<Id: Copy + Eq + Hash> IndexedDag<Id> {
     /// Строит `descendants` за один прямой проход по возрастанию ID (0 bitmap-мержей).
-    /// При плотных последовательных ID `0..n` использует прямую индексацию без `FxHashMap::get`.
+    /// При плотных последовательных ID `0..n` использует прямую индексацию без `HashMap::get`.
     fn descendants(
         &self,
         ancestors: &[RoaringBitmap],
@@ -58,13 +58,12 @@ impl<Id: Copy + Eq + Hash> IndexedDag<Id> {
 fn collect_dag<T, Id: Copy + Ord + Hash>(
     items: &[T],
     id_of: fn(&T) -> Option<Id>,
-    mut edges_of: impl FnMut(&T, &FxHashMap<Id, usize>, &mut Vec<usize>, &mut Vec<(Id, Id)>),
+    mut edges_of: impl FnMut(&T, &HashMap<Id, usize>, &mut Vec<usize>, &mut Vec<(Id, Id)>),
 ) -> IndexedDag<Id> {
     let mut sorted: Vec<Id> = items.iter().filter_map(id_of).collect();
     sorted.sort_unstable();
     sorted.dedup();
-    let id_to_idx: FxHashMap<Id, usize> =
-        sorted.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let id_to_idx: HashMap<Id, usize> = sorted.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let (mut parents_of, mut disjoint_pairs) = (vec![Vec::new(); sorted.len()], Vec::new());
     for item in items {
         if let Some(id) = id_of(item)
@@ -91,7 +90,7 @@ fn collect_dag<T, Id: Copy + Ord + Hash>(
 fn push_disjoint<Id: Copy + Ord + Hash>(
     id: Id,
     disjoint: &[Id],
-    map: &FxHashMap<Id, usize>,
+    map: &HashMap<Id, usize>,
     out: &mut Vec<(Id, Id)>,
 ) {
     for &o in disjoint {
@@ -105,8 +104,8 @@ fn push_disjoint<Id: Copy + Ord + Hash>(
 fn build_disjoint_index<Id: Copy>(
     pairs: &[(Id, Id)],
     raw_of: fn(Id) -> u32,
-) -> FxHashMap<u32, RoaringBitmap> {
-    let mut index: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
+) -> HashMap<u32, RoaringBitmap> {
+    let mut index: HashMap<u32, RoaringBitmap> = HashMap::new();
     for &(a, b) in pairs {
         let (ra, rb) = (raw_of(a), raw_of(b));
         index.entry(ra).or_default().insert(rb);
@@ -119,7 +118,7 @@ fn build_disjoint_index<Id: Copy>(
 fn ancestors_disjoint(
     aa: &RoaringBitmap,
     ab: &RoaringBitmap,
-    targets: &FxHashMap<u32, RoaringBitmap>,
+    targets: &HashMap<u32, RoaringBitmap>,
 ) -> bool {
     if targets.is_empty() {
         return false;
@@ -139,19 +138,19 @@ fn ancestors_disjoint(
 /// карту групп эквивалентности `equivalent_to` и индексы `DisjointWith` для проверок за $O(1)$/$O(|anc|)$.
 #[derive(Debug, Clone)]
 pub struct OntologyClosure {
-    class_id_to_idx: FxHashMap<ClassId, usize>,
+    class_id_to_idx: HashMap<ClassId, usize>,
     idx_to_class_id: Vec<ClassId>,
     ancestors: Vec<RoaringBitmap>,
     descendants: Vec<RoaringBitmap>,
-    equiv_groups: FxHashMap<ClassId, RoaringBitmap>,
-    role_id_to_idx: FxHashMap<RoleId, usize>,
+    equiv_groups: HashMap<ClassId, RoaringBitmap>,
+    role_id_to_idx: HashMap<RoleId, usize>,
     idx_to_role_id: Vec<RoleId>,
     role_ancestors: Vec<RoaringBitmap>,
     role_descendants: Vec<RoaringBitmap>,
     disjoint_pairs: Vec<(ClassId, ClassId)>,
     role_disjoint_pairs: Vec<(RoleId, RoleId)>,
-    disjoint_class_targets: FxHashMap<u32, RoaringBitmap>,
-    disjoint_role_targets: FxHashMap<u32, RoaringBitmap>,
+    disjoint_class_targets: HashMap<u32, RoaringBitmap>,
+    disjoint_role_targets: HashMap<u32, RoaringBitmap>,
 }
 
 impl OntologyClosure {
@@ -199,7 +198,7 @@ impl OntologyClosure {
         } else {
             (
                 build_plain_ancestors(&cls_dag.sorted, |id| id.0, &cls_dag.parents_of, &topo),
-                FxHashMap::default(),
+                HashMap::new(),
             )
         };
         let descendants = cls_dag.descendants(&ancestors, |id| id.0, ClassId);
@@ -253,6 +252,12 @@ impl OntologyClosure {
     #[must_use]
     pub fn descendants_of(&self, class_id: ClassId) -> Option<&RoaringBitmap> {
         self.descendants.get(*self.class_id_to_idx.get(&class_id)?)
+    }
+
+    /// Возвращает битмап класса эквивалентности `equivalent_to`, если класс входит в группу (> 1).
+    #[must_use]
+    pub(crate) fn equiv_group_of(&self, class_id: ClassId) -> Option<&RoaringBitmap> {
+        self.equiv_groups.get(&class_id)
     }
 
     /// Возвращает рефлексивное множество всех родительских ролей указанной роли.

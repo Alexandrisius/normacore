@@ -205,14 +205,33 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
     graph
 }
 
-/// Замеряет полную валидацию `TBoxValidator::validate` и построение `OntologyClosure` на 100 000 классах.
+/// Замеряет полную валидацию `TBoxValidator::validate` (чистый граф и граф с `equivalent_to`)
+/// и построение `OntologyClosure` на 100 000 классах.
 fn bench_tbox_validator_100k(criterion: &mut Criterion) {
     let graph = build_synthetic_tbox_100k();
+    let mut graph_with_equiv = graph.clone();
+    // Добавляем 20 валидных пар `equivalent_to` на 100K-графе для замера плоской CSR-конденсации.
+    let leaf_ids: Vec<ClassId> = graph_with_equiv
+        .classes()
+        .iter()
+        .rev()
+        .filter(|c| !c.is_frozen() && c.has_attached_rules)
+        .take(40)
+        .map(|c| c.id)
+        .collect();
+    for &[left, right] in leaf_ids.as_chunks::<2>().0 {
+        let _ = graph_with_equiv.add_equivalent_classes(left, right);
+    }
+
     let mut group = criterion.benchmark_group("tbox_validator");
     group.sample_size(10);
 
     group.bench_function("tbox_validate_100k_classes", |bencher| {
         bencher.iter(|| black_box(TBoxValidator::validate(black_box(&graph))));
+    });
+
+    group.bench_function("tbox_validate_100k_with_equivalents", |bencher| {
+        bencher.iter(|| black_box(TBoxValidator::validate(black_box(&graph_with_equiv))));
     });
 
     group.bench_function("tbox_closure_100k_classes", |bencher| {

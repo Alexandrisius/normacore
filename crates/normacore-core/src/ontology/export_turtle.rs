@@ -3,11 +3,9 @@
 //! Исключает мягко удалённые (`Deleted`) классы и роли, сортирует все сущности и предикаты по ID,
 //! валидирует и нормализует `base_iri` и строго экранирует строковые литералы и `IRIREF`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::Hash;
-
-use rustc_hash::FxHashMap;
 
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 use crate::ontology::graph::OntologyGraph;
@@ -15,7 +13,7 @@ use crate::ontology::types::{
     ClassDefinition, PropertyDefinition, PropertyType, RelationDefinition, RoleDefinition,
 };
 
-/// Базовый `IRI` по умолчанию, подставляемый при пустом `base_iri`.
+/// Базовый `IRI` по умолчанию, подставляемый при пустом или невалидном `base_iri`.
 const DEFAULT_BASE_IRI: &str = "https://normacore.org/ontology#";
 
 /// Локальный идентификатор концепт-схемы в экспорте `SKOS`.
@@ -23,14 +21,14 @@ const SKOS_SCHEME_LOCAL: &str = "NormaCoreScheme";
 
 /// Реестр детерминированных префиксных имён `nc:<local>` без коллизий в `Turtle 1.1`.
 struct NameRegistry {
-    /// Карта префиксных имён активных классов.
-    classes: FxHashMap<ClassId, String>,
+    /// Карта префиксных имён активных классов (`SipHash` для защиты от `HashDoS`).
+    classes: HashMap<ClassId, String>,
     /// Карта префиксных имён активных ролей.
-    roles: FxHashMap<RoleId, String>,
+    roles: HashMap<RoleId, String>,
     /// Карта префиксных имён свойств.
-    properties: FxHashMap<PropId, String>,
+    properties: HashMap<PropId, String>,
     /// Карта префиксных имён типизированных связей.
-    relations: FxHashMap<RelationId, String>,
+    relations: HashMap<RelationId, String>,
 }
 
 impl NameRegistry {
@@ -73,60 +71,38 @@ pub fn export_owl_turtle(graph: &OntologyGraph, base_iri: &str) -> String {
     let _ = writeln!(out, "@prefix nc: <{prefix_iri}> .\n");
     let _ = writeln!(out, "<{ontology_iri}> a owl:Ontology .");
 
+    let (cn, rn) = (&names.classes, &names.roles);
+
     // 1. Классы онтологии (`owl:Class`).
     for cls in &classes {
-        let Some(subj) = names.classes.get(&cls.id) else {
+        let Some(subj) = cn.get(&cls.id) else {
             continue;
         };
-        let mut stmts = vec![
-            "a owl:Class".to_owned(),
-            format!("rdfs:label \"{}\"@ru", escape_turtle_string(&cls.label_ru)),
-        ];
-        push_iri_list(
-            &mut stmts,
-            "rdfs:subClassOf",
-            cls.parents.iter().map(|e| e.parent),
-            &names.classes,
-        );
-        push_iri_list(
-            &mut stmts,
-            "owl:disjointWith",
-            cls.disjoint_with.iter().copied(),
-            &names.classes,
-        );
-        push_iri_list(
-            &mut stmts,
-            "owl:equivalentClass",
-            cls.equivalent_to.iter().copied(),
-            &names.classes,
-        );
-        push_exact_matches(&mut stmts, &cls.external_uris);
-        write_turtle_block(&mut out, subj, &stmts);
+        let mut stmts = init_stmts("owl:Class", &cls.label_ru);
+        let ps = cls.parents.iter().map(|e| e.parent);
+        push_iri_list(&mut stmts, "rdfs:subClassOf", ps, cn);
+        for (pred, ids) in [
+            ("owl:disjointWith", &cls.disjoint_with),
+            ("owl:equivalentClass", &cls.equivalent_to),
+        ] {
+            push_iri_list(&mut stmts, pred, ids.iter().copied(), cn);
+        }
+        finish_block(&mut out, subj, stmts, &cls.external_uris);
     }
 
     // 2. Нормативные роли (`owl:Class` с иерархией и несовместимостью).
     for role in &roles {
-        let Some(subj) = names.roles.get(&role.id) else {
+        let Some(subj) = rn.get(&role.id) else {
             continue;
         };
-        let mut stmts = vec![
-            "a owl:Class".to_owned(),
-            format!("rdfs:label \"{}\"@ru", escape_turtle_string(&role.label_ru)),
-        ];
-        push_iri_list(
-            &mut stmts,
-            "rdfs:subClassOf",
-            role.parents.iter().copied(),
-            &names.roles,
-        );
-        push_iri_list(
-            &mut stmts,
-            "owl:disjointWith",
-            role.disjoint_with.iter().copied(),
-            &names.roles,
-        );
-        push_exact_matches(&mut stmts, &role.external_uris);
-        write_turtle_block(&mut out, subj, &stmts);
+        let mut stmts = init_stmts("owl:Class", &role.label_ru);
+        for (pred, ids) in [
+            ("rdfs:subClassOf", &role.parents),
+            ("owl:disjointWith", &role.disjoint_with),
+        ] {
+            push_iri_list(&mut stmts, pred, ids.iter().copied(), rn);
+        }
+        finish_block(&mut out, subj, stmts, &role.external_uris);
     }
 
     // 3. Свойства (`owl:DatatypeProperty`).
@@ -134,18 +110,14 @@ pub fn export_owl_turtle(graph: &OntologyGraph, base_iri: &str) -> String {
         let Some(subj) = names.properties.get(&prop.id) else {
             continue;
         };
-        let mut stmts = vec![
-            "a owl:DatatypeProperty".to_owned(),
-            format!("rdfs:label \"{}\"@ru", escape_turtle_string(&prop.label_ru)),
-        ];
+        let mut stmts = init_stmts("owl:DatatypeProperty", &prop.label_ru);
         if let Some(owner) = prop.owner_class
-            && let Some(owner_name) = names.classes.get(&owner)
+            && let Some(owner_name) = cn.get(&owner)
         {
             stmts.push(format!("rdfs:domain {owner_name}"));
         }
         stmts.push(format!("rdfs:range {}", xsd_datatype(&prop.value_type)));
-        push_exact_matches(&mut stmts, &prop.external_uris);
-        write_turtle_block(&mut out, subj, &stmts);
+        finish_block(&mut out, subj, stmts, &prop.external_uris);
     }
 
     // 4. Типизированные связи (`owl:ObjectProperty`).
@@ -153,29 +125,20 @@ pub fn export_owl_turtle(graph: &OntologyGraph, base_iri: &str) -> String {
         let Some(subj) = names.relations.get(&rel.id) else {
             continue;
         };
-        let mut stmts = vec![
-            "a owl:ObjectProperty".to_owned(),
-            format!("rdfs:label \"{}\"@ru", escape_turtle_string(&rel.label_ru)),
-        ];
-        push_iri_list(
-            &mut stmts,
-            "rdfs:domain",
-            rel.domain_scope.include_classes.iter().copied(),
-            &names.classes,
-        );
-        push_iri_list(
-            &mut stmts,
-            "rdfs:range",
-            rel.range_scope.include_classes.iter().copied(),
-            &names.classes,
-        );
+        let mut stmts = init_stmts("owl:ObjectProperty", &rel.label_ru);
+        for (pred, sc) in [
+            ("rdfs:domain", &rel.domain_scope),
+            ("rdfs:range", &rel.range_scope),
+        ] {
+            let ids = sc.include_classes.iter().copied();
+            push_scope_classes(&mut stmts, pred, ids, cn);
+        }
         if let Some(inv_id) = rel.inverse
             && let Some(inv_name) = names.relations.get(&inv_id)
         {
             stmts.push(format!("owl:inverseOf {inv_name}"));
         }
-        push_exact_matches(&mut stmts, &rel.external_uris);
-        write_turtle_block(&mut out, subj, &stmts);
+        finish_block(&mut out, subj, stmts, &rel.external_uris);
     }
     out
 }
@@ -201,40 +164,55 @@ pub fn export_skos_turtle(graph: &OntologyGraph, base_iri: &str) -> String {
 
     for cls in &classes {
         if let Some(subj) = names.classes.get(&cls.id) {
-            emit_skos_concept(
-                &mut out,
-                subj,
-                &cls.code,
-                &cls.label_ru,
-                cls.parents.iter().map(|e| e.parent),
-                &names.classes,
-                &cls.external_uris,
+            let ps = cls.parents.iter().map(|e| e.parent);
+            let m = (
+                cls.code.as_str(),
+                cls.label_ru.as_str(),
+                cls.external_uris.as_slice(),
             );
+            emit_skos_concept(&mut out, subj, m, ps, &names.classes);
         }
     }
     for role in &roles {
         if let Some(subj) = names.roles.get(&role.id) {
-            emit_skos_concept(
-                &mut out,
-                subj,
-                &role.code,
-                &role.label_ru,
-                role.parents.iter().copied(),
-                &names.roles,
-                &role.external_uris,
+            let ps = role.parents.iter().copied();
+            let m = (
+                role.code.as_str(),
+                role.label_ru.as_str(),
+                role.external_uris.as_slice(),
             );
+            emit_skos_concept(&mut out, subj, m, ps, &names.roles);
         }
     }
     out
 }
 
-/// Нормализует `base_iri` в пару `(prefix_iri, ontology_iri)` с защитой синтаксиса `IRIREF`.
+/// Проверяет наличие валидной схемы `URI` по `RFC 3986` и непустого тела после `:`.
+fn has_valid_uri_scheme(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    let valid_scheme = bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    valid_scheme
+        && rest
+            .chars()
+            .any(|c| !c.is_control() && !c.is_whitespace() && c != '#')
+}
+
+/// Нормализует `base_iri` в пару `(prefix_iri, ontology_iri)` с проверкой схемы `RFC 3986`
+/// и защитой синтаксиса `IRIREF`.
 pub(crate) fn normalize_base_iri(base_iri: &str) -> (String, String) {
-    let trimmed = base_iri.trim();
-    let raw = if trimmed.is_empty() {
-        DEFAULT_BASE_IRI
+    let trimmed = base_iri.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    let candidate = trimmed
+        .find('#')
+        .and_then(|pos| trimmed.get(..=pos))
+        .unwrap_or(trimmed);
+    let raw = if has_valid_uri_scheme(candidate) {
+        candidate
     } else {
-        trimmed
+        DEFAULT_BASE_IRI
     };
     let mut prefix = percent_encode_iri(raw);
     if !prefix.ends_with('#') && !prefix.ends_with('/') {
@@ -254,8 +232,8 @@ fn map_names<T, Id: Copy + Eq + Hash>(
     extract: impl Fn(&T) -> (Id, &str, u32),
     fallback_prefix: &str,
     used: &mut HashSet<String>,
-) -> FxHashMap<Id, String> {
-    let mut map = FxHashMap::default();
+) -> HashMap<Id, String> {
+    let mut map = HashMap::with_capacity(items.len());
     for item in items {
         let (id, code, raw_id) = extract(item);
         let local = if is_valid_pn_local(code) && !used.contains(code) {
@@ -275,16 +253,23 @@ fn map_names<T, Id: Copy + Eq + Hash>(
     map
 }
 
+/// Формирует базовые предикаты `a <type>` и `rdfs:label` для `Turtle`-блока.
+fn init_stmts(rdf_type: &str, label_ru: &str) -> Vec<String> {
+    vec![
+        format!("a {rdf_type}"),
+        format!("rdfs:label \"{}\"@ru", escape_turtle_string(label_ru)),
+    ]
+}
+
 /// Записывает один концепт `skos:Concept` с родителями `skos:broader` или `skos:topConceptOf`.
 fn emit_skos_concept<Id: Copy + Ord + Hash>(
     out: &mut String,
     subject: &str,
-    code: &str,
-    label_ru: &str,
+    meta: (&str, &str, &[String]),
     parents: impl Iterator<Item = Id>,
-    names: &FxHashMap<Id, String>,
-    external_uris: &[String],
+    names: &HashMap<Id, String>,
 ) {
+    let (code, label_ru, external_uris) = meta;
     let mut stmts = vec![
         "a skos:Concept".to_owned(),
         format!("skos:inScheme nc:{SKOS_SCHEME_LOCAL}"),
@@ -296,8 +281,7 @@ fn emit_skos_concept<Id: Copy + Ord + Hash>(
     if stmts.len() == before {
         stmts.push(format!("skos:topConceptOf nc:{SKOS_SCHEME_LOCAL}"));
     }
-    push_exact_matches(&mut stmts, external_uris);
-    write_turtle_block(out, subject, &stmts);
+    finish_block(out, subject, stmts, external_uris);
 }
 
 /// Собирает отсортированные по ID списки активных классов/ролей и всех свойств/связей.
@@ -320,26 +304,54 @@ fn collect_sorted_entities(
     (classes, roles, properties, relations)
 }
 
+/// Собирает отсортированный дедуплицированный список префиксных имён из карты имён.
+fn resolve_sorted_names<Id: Copy + Ord + Hash>(
+    ids: impl Iterator<Item = Id>,
+    names: &HashMap<Id, String>,
+) -> Vec<&str> {
+    let mut sorted: Vec<Id> = ids.filter(|id| names.contains_key(id)).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+        .into_iter()
+        .filter_map(|id| names.get(&id).map(String::as_str))
+        .collect()
+}
+
 /// Добавляет отсортированный дедуплицированный предикат со списком `IRI` из карты имён.
 fn push_iri_list<Id: Copy + Ord + Hash>(
     stmts: &mut Vec<String>,
     predicate: &str,
     ids: impl Iterator<Item = Id>,
-    names: &FxHashMap<Id, String>,
+    names: &HashMap<Id, String>,
 ) {
-    let mut sorted: Vec<Id> = ids.filter(|id| names.contains_key(id)).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    if sorted.is_empty() {
-        return;
-    }
-    let joined: Vec<&str> = sorted
-        .iter()
-        .filter_map(|id| names.get(id).map(String::as_str))
-        .collect();
+    let joined = resolve_sorted_names(ids, names);
     if !joined.is_empty() {
         stmts.push(format!("{predicate} {}", joined.join(", ")));
     }
+}
+
+/// Добавляет `rdfs:domain` / `rdfs:range` как одиночный класс или `W3C` `OWL 2` `owl:unionOf`.
+fn push_scope_classes(
+    stmts: &mut Vec<String>,
+    predicate: &str,
+    ids: impl Iterator<Item = ClassId>,
+    names: &HashMap<ClassId, String>,
+) {
+    match resolve_sorted_names(ids, names).as_slice() {
+        [] => {}
+        [single] => stmts.push(format!("{predicate} {single}")),
+        many => stmts.push(format!(
+            "{predicate} [ a owl:Class ; owl:unionOf ( {} ) ]",
+            many.join(" ")
+        )),
+    }
+}
+
+/// Добавляет внешние ссылки `skos:exactMatch` и записывает `Turtle`-блок субъекта.
+fn finish_block(out: &mut String, subject: &str, mut stmts: Vec<String>, external_uris: &[String]) {
+    push_exact_matches(&mut stmts, external_uris);
+    write_turtle_block(out, subject, &stmts);
 }
 
 /// Добавляет отсортированный список внешних ссылок `skos:exactMatch`.
@@ -419,13 +431,26 @@ fn escape_turtle_string(input: &str) -> String {
     out
 }
 
-/// Выполняет percent-кодирование запрещённых в `Turtle 1.1` `IRIREF` символов.
+/// Выполняет percent-кодирование запрещённых в `Turtle 1.1` `IRIREF` символов
+/// (включая `U+007F` `DEL`, `C1`-управляющие символы и невалидные `%`-последовательности).
 fn percent_encode_iri(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut utf8_buf = [0u8; 4];
-    for ch in input.chars() {
-        let forbidden =
-            ch <= '\x20' || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\');
+    for (idx, ch) in input.char_indices() {
+        if ch == '%' {
+            let valid_pct = bytes.get(idx + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(idx + 2).is_some_and(u8::is_ascii_hexdigit);
+            if valid_pct {
+                out.push('%');
+            } else {
+                out.push_str("%25");
+            }
+            continue;
+        }
+        let forbidden = ch.is_control()
+            || ch == ' '
+            || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\');
         if forbidden {
             for &byte in ch.encode_utf8(&mut utf8_buf).as_bytes() {
                 let _ = write!(out, "%{byte:02X}");

@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::ids::{ClassId, RoleId};
+use crate::ids::{ClassId, PropId, RoleId};
 use crate::ontology::roots::UpperRootKind;
 use crate::ontology::types::{
-    Cardinality, ClassLifecycle, ClassMutability, JurisdictionProfile, MeasurementMethod,
-    OntologyScope, PropertyType, PropertyValue,
+    Cardinality, ClassLifecycle, ClassMutability, ClassPropertyBinding, JurisdictionProfile,
+    MeasurementMethod, OntologyScope, PropertyType, PropertyValue,
 };
 
 /// Внутренний псевдоним результата разбора/импорта `JSON-LD`.
@@ -64,7 +65,7 @@ pub enum ExportError {
         /// Повторяющийся машиночитаемый код.
         code: String,
     },
-    /// Массив `@graph` превышает допустимый лимит узлов при импорте (защита от OOM `DoS`).
+    /// Массив `@graph` превышает допустимый лимит узлов при импорте (защита от `OOM` `DoS`).
     #[error("превышен лимит узлов JSON-LD: получено {count}, максимум {max}")]
     GraphTooLarge {
         /// Фактическое число узлов в `@graph`.
@@ -72,6 +73,52 @@ pub enum ExportError {
         /// Максимально допустимое число узлов.
         max: usize,
     },
+    /// Суммарное число ссылок и рёбер в `@graph` превышает допустимый лимит (защита от `DoS`).
+    #[error("превышен лимит ссылок и рёбер JSON-LD: получено {count}, максимум {max}")]
+    TooManyEdges {
+        /// Фактическое число ссылок и рёбер.
+        count: usize,
+        /// Максимально допустимое число ссылок и рёбер.
+        max: usize,
+    },
+    /// Число разреженных 16-битных сегментов `nc:id` превышает допустимый лимит.
+    #[error(
+        "превышен лимит разреженных сегментов `nc:id` для категории `{kind}`: получено {count}, максимум {max}"
+    )]
+    TooManySparseIdBuckets {
+        /// Категория сущности (`class`, `role`, `property`, `relation`).
+        kind: &'static str,
+        /// Фактическое число задействованных сегментов `nc:id`.
+        count: usize,
+        /// Максимально допустимое число сегментов `nc:id`.
+        max: usize,
+    },
+}
+
+/// Максимальная длина фрагмента пользовательского ввода в сообщении об ошибке (в байтах `UTF-8`).
+const MAX_ERROR_SNIPPET_BYTES: usize = 64;
+
+/// Максимальное число разреженных 16-битных сегментов `nc:id` на категорию
+/// (защита от раздувания `RoaringBitmap` при разреженных `ID`).
+const MAX_SPARSE_ID_BUCKETS: usize = 64;
+
+/// Заменяет управляющие символы на пробел (защита от `log forging` и `ANSI` `ESC`) и усекает
+/// фрагмент до `MAX_ERROR_SNIPPET_BYTES` байт по границе `char` с добавлением `...`.
+pub(super) fn truncate_snippet(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_SNIPPET_BYTES + 3));
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let safe = if ch.is_control() { ' ' } else { ch };
+        if out.len() + safe.len_utf8() > MAX_ERROR_SNIPPET_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push(safe);
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Значение `ClassMutability` по умолчанию при импорте `JSON-LD`.
@@ -95,22 +142,33 @@ const fn def_true() -> bool {
 #[derive(Serialize)]
 pub(super) struct JsonLdDoc<'a> {
     #[serde(rename = "@context")]
-    context: BTreeMap<&'static str, &'a str>,
+    context: BTreeMap<&'static str, Value>,
     #[serde(rename = "@graph")]
     graph: &'a [JsonNode],
 }
 
 impl<'a> JsonLdDoc<'a> {
-    /// Создаёт документ со стандартными префиксами `OWL`/`RDF`/`RDFS`/`SKOS`/`XSD` и `nc`.
-    pub(super) fn new(nc: &'a str, graph: &'a [JsonNode]) -> Self {
+    /// Создаёт документ со стандартными префиксами `OWL`/`RDF`/`RDFS`/`SKOS`/`XSD`, `nc`
+    /// и `W3C` `JSON-LD` `1.1` `@type: @id` аннотациями ссылочных предикатов.
+    pub(super) fn new(nc: &str, graph: &'a [JsonNode]) -> Self {
+        let s = |v: &str| Value::String(v.to_owned());
+        let id_ref = || json!({ "@type": "@id" });
         Self {
             context: BTreeMap::from([
-                ("owl", "http://www.w3.org/2002/07/owl#"),
-                ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
-                ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
-                ("skos", "http://www.w3.org/2004/02/skos/core#"),
-                ("xsd", "http://www.w3.org/2001/XMLSchema#"),
-                ("nc", nc),
+                ("owl", s("http://www.w3.org/2002/07/owl#")),
+                ("rdf", s("http://www.w3.org/1999/02/22-rdf-syntax-ns#")),
+                ("rdfs", s("http://www.w3.org/2000/01/rdf-schema#")),
+                ("skos", s("http://www.w3.org/2004/02/skos/core#")),
+                ("xsd", s("http://www.w3.org/2001/XMLSchema#")),
+                ("nc", s(nc)),
+                ("rdfs:subClassOf", id_ref()),
+                ("owl:disjointWith", id_ref()),
+                ("owl:equivalentClass", id_ref()),
+                ("owl:inverseOf", id_ref()),
+                ("skos:exactMatch", id_ref()),
+                ("nc:primaryParent", id_ref()),
+                ("nc:ownerClass", id_ref()),
+                ("nc:edgeProperties", id_ref()),
             ]),
             graph,
         }
@@ -159,6 +217,18 @@ pub(super) struct JsonPropBinding {
     pub(super) default_value: Option<PropertyValue>,
     #[serde(default)]
     pub(super) override_type_constraint: Option<PropertyType>,
+}
+
+impl JsonPropBinding {
+    /// Восстанавливает `ClassPropertyBinding` со строгим резолвингом ссылки свойства.
+    pub(super) fn into_binding(self, n: &str, pt: &IdTable<PropId>) -> Res<ClassPropertyBinding> {
+        Ok(ClassPropertyBinding {
+            prop_id: pt.get(n, "nc:ownProperties", &self.property)?,
+            required: self.required,
+            default_value: self.default_value,
+            override_type_constraint: self.override_type_constraint,
+        })
+    }
 }
 
 /// Сериализуемая область применимости `OntologyScope` в `JSON-LD`.
@@ -307,11 +377,12 @@ impl JsonNode {
     }
 }
 
-/// Таблица соответствий `@id -> Id` одной категории с контролем уникальности `nc:id`
-/// и защитой от `HashDoS` (`SipHash`) и исчерпания диапазона `u32`.
+/// Таблица соответствий `@id -> Id` одной категории с контролем уникальности `nc:id`,
+/// лимитом разреженных сегментов и защитой от `HashDoS` (`SipHash`) и исчерпания `u32`.
 pub(super) struct IdTable<Id> {
     map: HashMap<String, Id>,
     used: HashSet<u32>,
+    buckets: HashSet<u16>,
     next: u64,
 }
 
@@ -320,6 +391,7 @@ impl<Id> Default for IdTable<Id> {
         Self {
             map: HashMap::new(),
             used: HashSet::new(),
+            buckets: HashSet::new(),
             next: 0,
         }
     }
@@ -327,10 +399,21 @@ impl<Id> Default for IdTable<Id> {
 
 impl<Id: Copy> IdTable<Id> {
     /// Регистрирует `@id` с явным `nc:id` или автогенерацией свободного `u32` без риска зацикливания.
-    pub(super) fn reg(&mut self, iri: &str, raw: Option<u32>, wrap: fn(u32) -> Id) -> Res<()> {
+    pub(super) fn reg(
+        &mut self,
+        kind: &'static str,
+        iri: &str,
+        raw: Option<u32>,
+        wrap: fn(u32) -> Id,
+    ) -> Res<()> {
         let num = match raw {
             Some(n) if self.used.insert(n) => n,
-            Some(n) => return Err(ExportError::DuplicateId(format!("{iri} (nc:id={n})"))),
+            Some(n) => {
+                return Err(ExportError::DuplicateId(format!(
+                    "{} (nc:id={n})",
+                    truncate_snippet(iri)
+                )));
+            }
             None => {
                 let mut chosen = None;
                 while let Ok(cand) = u32::try_from(self.next) {
@@ -341,12 +424,21 @@ impl<Id: Copy> IdTable<Id> {
                     }
                 }
                 chosen.ok_or_else(|| ExportError::InvalidField {
-                    node_id: iri.to_owned(),
+                    node_id: truncate_snippet(iri),
                     field: "nc:id",
                     message: "исчерпан диапазон идентификаторов u32".to_owned(),
                 })?
             }
         };
+        let bucket = u16::try_from(num >> 16).unwrap_or(u16::MAX);
+        self.buckets.insert(bucket);
+        if self.buckets.len() > MAX_SPARSE_ID_BUCKETS {
+            return Err(ExportError::TooManySparseIdBuckets {
+                kind,
+                count: self.buckets.len(),
+                max: MAX_SPARSE_ID_BUCKETS,
+            });
+        }
         self.map.insert(iri.to_owned(), wrap(num));
         Ok(())
     }
@@ -356,9 +448,9 @@ impl<Id: Copy> IdTable<Id> {
             .get(t)
             .copied()
             .ok_or_else(|| ExportError::InvalidReference {
-                node_id: n.to_owned(),
+                node_id: truncate_snippet(n),
                 field: f,
-                target: t.to_owned(),
+                target: truncate_snippet(t),
             })
     }
     /// Резолвит опциональную ссылку `@id`.

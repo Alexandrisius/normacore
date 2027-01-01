@@ -9,6 +9,7 @@ pub mod export_turtle;
 pub mod graph;
 mod inheritance;
 mod jsonld_schema;
+mod local_checks;
 pub mod pitfalls;
 pub mod roots;
 mod seed;
