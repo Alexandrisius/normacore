@@ -40,5 +40,5 @@
 
 - **AI-бюджет PR:** до **≤ 60 прод-файлов / ≤ 5 000 прод-строк** (тесты и бенчмарки без лимита), без дробления под «человеческий ревью».
 - **Параллельная разработка:** запускай `self`-субагентов (`model: inherit`) в параллель по непересекающимся файлам; валидацию веди всеми назначенными `nc-*` субагентами (`model: inherit`).
-- **Скорость гейтов:** `pnpm gate:verify` гоняет `cargo check --workspace` + scoped `clippy`/`test` и `cargo-deny`; `[profile.test.package."*"] opt-level = 2` и `clippy.toml` ускоряют и чистят тесты; docs-only пушатся напрямую в `main` (правки `scripts/` и `ci.yml` — только через PR).
+- **Скорость гейтов:** `pnpm gate:verify` гоняет `cargo check --workspace` + scoped `clippy`/`test` и `cargo-deny`; `[profile.dev.package."*"] opt-level = 2` и `clippy.toml` ускоряют и чистят тесты; docs-only пушатся напрямую в `main` (правки `scripts/` и `ci.yml` — только через PR).
 - **Принцип зеркала (`mirror-skill-evolution`):** после каждой волны фиксируй подтверждённые шишки в Gotchas/коде, сжимай/удаляй лишнее (правки инвариантов — через ADR + свежего `nc-code-reviewer`).
