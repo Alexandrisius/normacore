@@ -23,6 +23,9 @@ struct TableDepCache<'a> {
     idx: HashMap<&'a str, usize>,
     direct: Vec<Option<DirectDeps>>,
     memo: Vec<Option<MemoDeps>>,
+    /// Переиспользуемое состояние Tarjan SCC `(index, lowlink, on_stack)` (`O(T)` за весь проход).
+    tarjan_st: Vec<(u32, u32, bool)>,
+    tarjan_next: u32,
 }
 
 impl<'a> TableDepCache<'a> {
@@ -39,16 +42,23 @@ impl<'a> TableDepCache<'a> {
             idx,
             direct: vec![None; n],
             memo: vec![None; n],
+            tarjan_st: vec![(0, 0, false); n],
+            tarjan_next: 0,
         }
     }
-    /// Лениво сканирует таблицу `i` ровно 1 раз с потолком `MAX_META_LIST_ITEMS + 1` для `PropId`.
+    /// Лениво сканирует таблицу `i` ровно 1 раз с ранним выходом при достижении `257` `PropId`.
     fn ensure_direct(&mut self, i: usize) {
         if self.direct[i].is_some() {
             return;
         }
-        let (mut ps, mut cs, mut st) = (HashSet::new(), HashSet::new(), Vec::new());
-        for_each_table_expr(&self.tables[i], |x, _| st.push(x));
-        let ov = drain_expr_refs(&mut st, Some((&mut ps, MAX_META_LIST_ITEMS + 1)), &mut cs);
+        let (mut ps, mut cs, mut st, mut ov) = (HashSet::new(), HashSet::new(), Vec::new(), false);
+        for_each_table_expr(&self.tables[i], |x, _| {
+            if !ov {
+                st.clear();
+                st.push(x);
+                ov = drain_expr_refs(&mut st, Some((&mut ps, MAX_META_LIST_ITEMS + 1)), &mut cs);
+            }
+        });
         let entry = if ov {
             (Vec::new(), Vec::new(), true)
         } else {
@@ -78,10 +88,10 @@ impl<'a> TableDepCache<'a> {
             self.memo[start] = Some((std::mem::take(ps), *ov));
             return;
         }
-        // `(index, lowlink, on_stack)` для `<= MAX_TABLES_PER_PKG` таблиц без `HashMap`.
-        let mut st = vec![(0u32, 0u32, false); self.tables.len()];
-        st[start] = (1, 1, true);
-        let (mut tarjan, mut dfs, mut next_id) = (vec![start], vec![(start, 0usize)], 1u32);
+        self.tarjan_next = self.tarjan_next.saturating_add(1);
+        let root_id = self.tarjan_next;
+        self.tarjan_st[start] = (root_id, root_id, true);
+        let (mut tarjan, mut dfs) = (vec![start], vec![(start, 0usize)]);
         while let Some(&(u, ei)) = dfs.last() {
             if let Some(w) = self.direct[u].as_ref().and_then(|d| d.1.get(ei).copied()) {
                 if let Some(top) = dfs.last_mut() {
@@ -90,27 +100,28 @@ impl<'a> TableDepCache<'a> {
                 if self.memo[w].is_some() {
                     continue;
                 }
-                if st[w].0 != 0 {
-                    if st[w].2 {
-                        st[u].1 = st[u].1.min(st[w].0);
+                if self.tarjan_st[w].0 != 0 {
+                    if self.tarjan_st[w].2 {
+                        self.tarjan_st[u].1 = self.tarjan_st[u].1.min(self.tarjan_st[w].0);
                     }
                 } else {
                     self.ensure_direct(w);
-                    next_id = next_id.saturating_add(1);
-                    st[w] = (next_id, next_id, true);
+                    self.tarjan_next = self.tarjan_next.saturating_add(1);
+                    let id = self.tarjan_next;
+                    self.tarjan_st[w] = (id, id, true);
                     tarjan.push(w);
                     dfs.push((w, 0));
                 }
             } else {
                 dfs.pop();
-                let (u_idx, u_low, _) = st[u];
+                let (u_idx, u_low, _) = self.tarjan_st[u];
                 if let Some(&(p, _)) = dfs.last() {
-                    st[p].1 = st[p].1.min(u_low);
+                    self.tarjan_st[p].1 = self.tarjan_st[p].1.min(u_low);
                 }
                 if u_low == u_idx {
                     let mut comp = Vec::new();
                     while let Some(x) = tarjan.pop() {
-                        st[x].2 = false;
+                        self.tarjan_st[x].2 = false;
                         comp.push(x);
                         if x == u {
                             break;
@@ -276,17 +287,27 @@ pub(crate) fn drain_expr_refs<'a>(
 ) -> bool {
     use Expr as E;
     let mut overflow = props.as_ref().is_some_and(|(s, c)| s.len() >= *c);
-    let mut rec = |p: PropId| {
+    if overflow {
+        stack.clear();
+        return true;
+    }
+    let mut rec = |p: PropId| -> bool {
         if let Some((set, cap)) = props.as_mut() {
             if set.len() < *cap {
                 set.insert(p);
             }
             overflow |= set.len() >= *cap;
         }
+        overflow
     };
     while let Some(node) = stack.pop() {
         match node {
-            E::SelfProp(p) | E::VarProp { prop: p, .. } | E::RelatedProp { prop: p, .. } => rec(*p),
+            E::SelfProp(p) | E::VarProp { prop: p, .. } | E::RelatedProp { prop: p, .. } => {
+                if rec(*p) {
+                    stack.clear();
+                    return true;
+                }
+            }
             E::Unary { expr, .. } | E::Round { expr, .. } | E::InSet { expr, .. } => {
                 stack.push(expr);
             }
@@ -312,8 +333,11 @@ pub(crate) fn drain_expr_refs<'a>(
                 body,
                 ..
             } => {
-                if let Some(p) = *group_by {
-                    rec(p);
+                if let Some(p) = *group_by
+                    && rec(p)
+                {
+                    stack.clear();
+                    return true;
                 }
                 stack.extend(body.as_deref().into_iter().chain(filter.as_deref()));
             }

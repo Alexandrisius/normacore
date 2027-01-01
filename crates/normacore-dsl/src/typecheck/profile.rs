@@ -187,6 +187,9 @@ pub(crate) fn for_each_table_expr<'a>(t: &'a SmartTable, mut f: impl FnMut(&'a E
 
 /// Выводит `DecidabilityProfile` правила по решётке доминирования (обходит только достижимый граф):
 /// `SpatialOracle > NonlinearBestEffort > AggregateBounded > DecidableTable > DecidableLinear`.
+///
+/// Ограничение: перекрёстные ссылки `CellValue::CrossRef` на другие правила пакета разрешаются
+/// только на уровне `typecheck_package` (через `ProfileCache`), т.к. список остальных правил сюда не передаётся.
 #[must_use]
 pub fn infer_rule_profile<S1: BuildHasher, S2: BuildHasher>(
     rule: &RuleIr,

@@ -179,13 +179,22 @@ impl<'a> Checker<'a> {
     }
     /// Проверяет все выражения внутри `SmartTable`: ячейки `Formula` и условия/формулы сносок.
     fn check_table_exprs(&mut self, table: &'a SmartTable) {
+        if self.errors.len() >= MAX_TYPECHECK_ERRORS {
+            return;
+        }
         let (cell_ctx, mut vars) = (format!("table:{}.cell", table.id), HashSet::new());
         for entry in &table.entries {
+            if self.errors.len() >= MAX_TYPECHECK_ERRORS {
+                break;
+            }
             if let CellValue::Formula(expr) = &entry.cell {
                 self.check_formula(table, expr, &mut vars, &cell_ctx);
             }
         }
         for m in &table.modifiers {
+            if self.errors.len() >= MAX_TYPECHECK_ERRORS {
+                break;
+            }
             let mctx = format!("table:{}.mod:{}", table.id, m.id);
             self.expect_bool(&m.when, &mut vars, &mctx, 0);
             if let ModifierOp::OverrideCell(CellValue::Formula(expr)) = &m.op {
@@ -222,7 +231,11 @@ impl<'a> Checker<'a> {
         }
     }
     /// Проверяет ссылки, совместимость ролей и непустоту области `scope` в `OntologyClosure`.
-    fn check_non_empty_scope(&mut self, sc: &OntologyScope, on_e: impl FnOnce() -> TypeError) {
+    pub(super) fn check_non_empty_scope(
+        &mut self,
+        sc: &OntologyScope,
+        on_e: impl FnOnce() -> TypeError,
+    ) {
         self.check_scope_refs(sc);
         if scope_is_empty(sc, self.closure) {
             self.push_err(on_e());

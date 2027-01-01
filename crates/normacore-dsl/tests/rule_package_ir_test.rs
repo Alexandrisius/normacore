@@ -1255,4 +1255,41 @@ fn derived_cycle_display_truncation_and_stratify_tarjan_scc_chain_and_overflow()
             max: MAX_META_LIST_ITEMS,
         })
     );
+
+    // `result_unit: Some(...)` запрещён для агрегатов, отличных от `Sum`, и > `MAX_SELECTOR_PREDICATES` отвергается.
+    let bad_min_unit = Expr::Aggregate {
+        op: AggregateOp::Min,
+        var: "e".to_owned(),
+        target_scope: OntologyScope::for_class(wall),
+        via_relation: None,
+        agg_scope: AggregationScope::PerFederation,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(Expr::SelfProp(d_leaf))),
+        result_unit: Some(UnitOfMeasure::Meter),
+    };
+    assert!(matches!(
+        bad_min_unit.validate(),
+        Err(IrValidationError::InvalidExpr(_))
+    ));
+
+    let too_many_sel = RuleSelector {
+        facility_scope: None,
+        subject_scope: OntologyScope::for_class(wall),
+        regulatory_scope: RegulatoryScope {
+            jurisdiction: Jurisdiction::By,
+            mandatory_level: MandatoryLevel::Mandatory,
+            lifecycle_scope: vec![],
+            effective_from: None,
+            effective_until: None,
+        },
+        context_predicates: vec![
+            SelectorPredicate::PropBool {
+                prop: d_leaf,
+                expected: true,
+            };
+            normacore_dsl::MAX_SELECTOR_PREDICATES + 1
+        ],
+    };
+    assert!(!too_many_sel.is_pushdown_safe(&graph, &[]));
 }

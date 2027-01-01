@@ -197,13 +197,14 @@ impl RuleSelector {
         g: &OntologyGraph,
         der: &HashSet<PropId, S>,
     ) -> bool {
-        self.context_predicates.iter().all(|p| {
-            let id = p.prop_id();
-            let ok = |d: &normacore_core::PropertyDefinition| {
-                !d.is_derived && p.is_sound_for_type(&d.value_type)
-            };
-            !der.contains(&id) && g.property(id).is_some_and(ok)
-        })
+        self.context_predicates.len() <= MAX_SELECTOR_PREDICATES
+            && self.context_predicates.iter().all(|p| {
+                let id = p.prop_id();
+                let ok = |d: &normacore_core::PropertyDefinition| {
+                    !d.is_derived && p.is_sound_for_type(&d.value_type)
+                };
+                !der.contains(&id) && g.property(id).is_some_and(ok)
+            })
     }
 }
 
@@ -273,6 +274,14 @@ fn lit_matches_csc(lit: &Lit, ty: &Pt, ord: bool) -> bool {
         (Pt::ScalarQuantity { quantity: q, .. }, Lit::Rational(_) | Lit::Int(_)) => {
             matches!(q, Pq::Dimensionless | Pq::Slope | Pq::Count)
         }
+        (
+            Pt::ScalarInt,
+            Lit::Quantity {
+                quantity: q,
+                unit: u,
+                ..
+            },
+        ) => u.is_compatible_with(*q) && matches!(q, Pq::Dimensionless | Pq::Slope | Pq::Count),
         (Pt::ScalarInt, Lit::Rational(_) | Lit::Int(_)) | (Pt::ScalarDate, Lit::Date(_)) => true,
         (Pt::ScalarBool, Lit::Bool(_))
         | (Pt::ScalarString, Lit::String(_))

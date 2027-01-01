@@ -240,6 +240,11 @@ pub(crate) fn validate_aggregate_header(
             "агрегат (кроме Count) обязан иметь выражение body",
         ));
     }
+    if op != AggregateOp::Sum && result_unit.is_some() {
+        return Err(IrValidationError::InvalidExpr(
+            "result_unit допустим только для агрегата Sum",
+        ));
+    }
     if op == AggregateOp::Sum
         && result_unit
             .is_some_and(|u| u.quantity() == normacore_core::PhysicalQuantity::Temperature)

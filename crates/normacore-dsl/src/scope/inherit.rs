@@ -324,12 +324,19 @@ pub(crate) fn validate_roles(req: &[RoleId], exc: &[RoleId], cl: &OntologyClosur
         }
     }
     if let Some((all_anc, all_forb)) = union {
-        if !all_anc.is_disjoint(&all_forb) {
-            for (i, &left) in req.iter().enumerate() {
-                if let Some(&right) = req[i..].iter().find(|&&r| cl.are_roles_disjoint(left, r)) {
-                    return Err(E::ConflictingRoles { left, right });
-                }
-            }
+        if !all_anc.is_disjoint(&all_forb)
+            && let Some((i, &left)) = req.iter().enumerate().find(|&(_, &r)| {
+                cl.role_disjoint_forbidden_of(r)
+                    .is_some_and(|f| !f.is_disjoint(&all_anc))
+            })
+        {
+            let lf = cl.role_disjoint_forbidden_of(left);
+            let hit = |&r: &RoleId| {
+                lf.zip(cl.role_ancestors_of(r))
+                    .is_some_and(|(f, a)| !f.is_disjoint(a))
+            };
+            let right = req[i..].iter().copied().find(hit).unwrap_or(left);
+            return Err(E::ConflictingRoles { left, right });
         }
     } else if let Some(a) = cl.role_ancestors_of(first)
         && let Some(f) = cl.role_disjoint_forbidden_of(first)
@@ -432,12 +439,18 @@ fn extract_atom(node: &Expr) -> Option<SelectorPredicate> {
             None
         }
     };
+    let is_csc_lit = |v: &crate::ir::LiteralValue| {
+        !matches!(
+            v,
+            crate::ir::LiteralValue::FireRating(_) | crate::ir::LiteralValue::Class(_)
+        )
+    };
     let mk_b = |prop, expected| S::PropBool { prop, expected };
     Some(match node {
         E::Binary { op, left, right } => {
             let (prop, value, flip) = match (&**left, &**right) {
-                (E::SelfProp(p), E::Literal(v)) => (*p, v.clone(), false),
-                (E::Literal(v), E::SelfProp(p)) => (*p, v.clone(), true),
+                (E::SelfProp(p), E::Literal(v)) if is_csc_lit(v) => (*p, v.clone(), false),
+                (E::Literal(v), E::SelfProp(p)) if is_csc_lit(v) => (*p, v.clone(), true),
                 _ => return None,
             };
             let cmp = |op, value| S::PropCmp { prop, op, value };
@@ -469,7 +482,11 @@ fn extract_atom(node: &Expr) -> Option<SelectorPredicate> {
                 inclusive_max: *b,
             }
         }
-        E::InSet { expr, values } if values.len() <= MAX_IN_SET_ITEMS => {
+        E::InSet { expr, values }
+            if !values.is_empty()
+                && values.len() <= MAX_IN_SET_ITEMS
+                && values.iter().all(is_csc_lit) =>
+        {
             let (prop, values) = (sp(expr)?, values.clone());
             S::PropIn { prop, values }
         }

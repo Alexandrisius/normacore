@@ -5,14 +5,35 @@ use std::collections::HashSet;
 use normacore_core::{OntologyScope, PhysicalQuantity, PropertyType};
 
 use crate::ir::{
-    AggregateOp, BinaryOp, Expr, IrValidationError, LiteralValue, MAX_EXPR_DEPTH, UnaryOp,
+    AggregateOp, BinaryOp, Expr, InterpolationMode, IrValidationError, LiteralValue,
+    MAX_EXPR_DEPTH, ModifierOp, SmartTable, UnaryOp,
 };
+use crate::scope::ScopeError;
 use crate::typecheck::checker::Checker;
 use crate::typecheck::{
-    ExprType, NumKind, TypeError, as_num, check_add_sub, check_mul_div, prop_eq_comparable,
-    prop_type_kind_name, types_eq_comparable, types_ordered_comparable, unify_branch_types,
-    unit_compatible_with_expr_type, validate_round_type,
+    ExprType, MAX_TYPECHECK_ERRORS, NumKind, TypeError, as_num, check_add_sub, check_mul_div,
+    prop_eq_comparable, prop_type_kind_name, types_eq_comparable, types_ordered_comparable,
+    unify_branch_types, unit_compatible_with_expr_type, validate_round_type,
 };
+
+/// Выводит статический тип `TableLookup`: для `ScalarInt` с интерполяцией или дробными
+/// модификаторами возвращает `ExprType::Rational` (требуя явного `Round` для целых слотов).
+fn table_lookup_expr_type(t: &SmartTable) -> ExprType {
+    if t.output_type == PropertyType::ScalarInt {
+        let fractional_mod = t.modifiers.iter().any(|m| match &m.op {
+            ModifierOp::Scale(r) | ModifierOp::Add(r) => !r.is_integer(),
+            ModifierOp::Clamp { min, max } => {
+                min.as_ref().is_some_and(|r| !r.is_integer())
+                    || max.as_ref().is_some_and(|r| !r.is_integer())
+            }
+            ModifierOp::OverrideCell(_) => false,
+        });
+        if t.interpolation != InterpolationMode::ExactMatch || fractional_mod {
+            return ExprType::Rational;
+        }
+    }
+    ExprType::Property(t.output_type.clone())
+}
 
 impl<'a> Checker<'a> {
     /// Проверяет, что классы и роли `OntologyScope` активны в `OntologyClosure` и не конфликтуют.
@@ -60,6 +81,9 @@ impl<'a> Checker<'a> {
         use Expr as E;
         use PropertyType as P;
         use TypeError as Te;
+        if self.errors.len() >= MAX_TYPECHECK_ERRORS {
+            return None;
+        }
         if depth > MAX_EXPR_DEPTH {
             self.push_err(Te::IrValidation(IrValidationError::ExprDepthExceeded {
                 max: MAX_EXPR_DEPTH,
@@ -196,7 +220,7 @@ impl<'a> Checker<'a> {
                     self.push_err(Te::InvalidTableDefinition { table_id, reason });
                     return None;
                 }
-                Some(ExprType::Property(t.output_type.clone()))
+                Some(table_lookup_expr_type(t))
             }
             E::Aggregate { .. } => self.check_aggregate(expr, vars, ctx, depth),
             E::SpatialCall {
@@ -206,7 +230,9 @@ impl<'a> Checker<'a> {
                 ..
             } => {
                 if let Some(sc) = target_scope {
-                    self.check_scope_refs(sc);
+                    self.check_non_empty_scope(sc, || {
+                        Te::Scope(ScopeError::EmptyClassIntersection)
+                    });
                 }
                 for (_, p) in params {
                     let _ = self.check_expr(p, vars, ctx, next);
@@ -294,7 +320,9 @@ impl<'a> Checker<'a> {
         else {
             return None;
         };
-        self.check_scope_refs(target_scope);
+        self.check_non_empty_scope(target_scope, || {
+            Te::Scope(ScopeError::EmptyClassIntersection)
+        });
         if let Some(rid) = via_relation
             && self.graph.relation(*rid).is_none()
         {

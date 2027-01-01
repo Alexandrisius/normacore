@@ -3937,3 +3937,266 @@ fn typecheck_profile_cache_cross_ref_clause_node_scale_and_direction() {
         DecidabilityProfile::DecidableLinear
     );
 }
+
+#[test]
+fn typecheck_scalar_int_table_lookup_interpolation_modifiers_target_scope_and_csc_pipeline() {
+    let mut env = TestEnv::new();
+    let d_int = add_derived_prop(&mut env.graph, 2101, "d_int_tbl", PropertyType::ScalarInt);
+    let mk_int_tbl = |id: &str, interp: InterpolationMode, mods: Vec<TableModifier>| SmartTable {
+        id: id.into(),
+        source_span: "СН табл.".into(),
+        axes: vec![TableAxis {
+            name: "x".into(),
+            domain: TableDomain::RationalRange {
+                min: ExactRational::zero(),
+                max: ExactRational::from_i64(10),
+                inclusive_min: true,
+                inclusive_max: true,
+            },
+            unit: None,
+            match_mode: if interp == InterpolationMode::ExactMatch {
+                AxisMatchMode::Exact
+            } else {
+                AxisMatchMode::Interpolate
+            },
+        }],
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        interpolation: interp,
+        entries: vec![
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Int(0))],
+                cell: CellValue::Value(LiteralValue::Int(1)),
+            },
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Int(10))],
+                cell: CellValue::Value(LiteralValue::Int(5)),
+            },
+        ],
+        modifiers: mods,
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+
+    let t_interp = mk_int_tbl(
+        "t_int_interp",
+        InterpolationMode::Interpolate1D { axis: 0 },
+        vec![],
+    );
+    let t_frac_mod = mk_int_tbl(
+        "t_int_frac",
+        InterpolationMode::ExactMatch,
+        vec![TableModifier {
+            id: "m_half".into(),
+            when: Expr::SelfProp(env.props.bool_prop),
+            op: ModifierOp::Scale(ExactRational::new(3, 2).expect("3/2")),
+            source_note: "x1.5".into(),
+        }],
+    );
+    let t_exact_mod = mk_int_tbl(
+        "t_int_exact",
+        InterpolationMode::ExactMatch,
+        vec![TableModifier {
+            id: "m_two".into(),
+            when: Expr::SelfProp(env.props.bool_prop),
+            op: ModifierOp::Scale(ExactRational::from_i64(2)),
+            source_note: "x2".into(),
+        }],
+    );
+
+    let mk_lookup = |tid: &str| Expr::TableLookup {
+        table_id: tid.into(),
+        args: vec![Expr::Literal(LiteralValue::Int(5))],
+    };
+    let mk_der = |expr| DerivedPropertyDef {
+        prop_id: d_int,
+        owner_scope: OntologyScope::for_class(env.wall),
+        layer: 1,
+        depends_on: vec![],
+        expr,
+        source_span: "p".into(),
+    };
+
+    // Интерполяция и дробный модификатор на `ScalarInt` дают `ExprType::Rational` -> без `Round` нельзя в `ScalarInt`.
+    for (tbl, tid) in [
+        (t_interp.clone(), "t_int_interp"),
+        (t_frac_mod, "t_int_frac"),
+    ] {
+        let errs = typecheck_package(
+            &env.make_pkg(vec![mk_der(mk_lookup(tid))], vec![tbl], vec![]),
+            &env.graph,
+            &env.closure,
+        )
+        .expect_err("Rational без Round в ScalarInt");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, TypeError::TypeMismatch { .. }))
+        );
+    }
+    // `TableLookup` на `ScalarInt` с `Interpolate1D` -> `ExprType::Rational`: напрямую в `IntRange`-ось
+    // отклоняется, а через `Round(step=1, unit=Some(Piece))` (`ScalarQuantity(Count)`) — принимается!
+    let t_int_axis = SmartTable {
+        id: "t_int_axis".into(),
+        source_span: "СН ось".into(),
+        axes: vec![TableAxis {
+            name: "n".into(),
+            domain: TableDomain::IntRange { min: 0, max: 10 },
+            unit: None,
+            match_mode: AxisMatchMode::Range,
+        }],
+        output_type: PropertyType::ScalarBool,
+        output_unit: None,
+        interpolation: InterpolationMode::ExactMatch,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::IntRange { min: 0, max: 10 }],
+            cell: CellValue::Value(LiteralValue::Bool(true)),
+        }],
+        modifiers: vec![],
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+    let bad_axis_rule = env.make_rule(
+        "r_bad_int_axis",
+        assert_body(Expr::TableLookup {
+            table_id: "t_int_axis".into(),
+            args: vec![mk_lookup("t_int_interp")],
+        }),
+    );
+    let bad_axis_errs = typecheck_package(
+        &env.make_pkg(
+            vec![],
+            vec![t_interp.clone(), t_int_axis.clone()],
+            vec![bad_axis_rule],
+        ),
+        &env.graph,
+        &env.closure,
+    )
+    .expect_err("Rational на IntRange-оси");
+    assert!(
+        bad_axis_errs
+            .iter()
+            .any(|e| matches!(e, TypeError::TypeMismatch { .. }))
+    );
+    let rounded_piece = Expr::Round {
+        expr: Box::new(mk_lookup("t_int_interp")),
+        step: ExactRational::one(),
+        unit: Some(UnitOfMeasure::Piece),
+        mode: RoundMode::HalfUp,
+    };
+    let ok_axis_rule = env.make_rule(
+        "r_ok_int_axis",
+        assert_body(Expr::TableLookup {
+            table_id: "t_int_axis".into(),
+            args: vec![rounded_piece],
+        }),
+    );
+    assert!(
+        typecheck_package(
+            &env.make_pkg(vec![], vec![t_interp, t_int_axis], vec![ok_axis_rule]),
+            &env.graph,
+            &env.closure,
+        )
+        .is_ok()
+    );
+    assert!(
+        typecheck_package(
+            &env.make_pkg(
+                vec![mk_der(mk_lookup("t_int_exact"))],
+                vec![t_exact_mod],
+                vec![]
+            ),
+            &env.graph,
+            &env.closure,
+        )
+        .is_ok()
+    );
+
+    // Пустой `target_scope` (`Wall \ Wall` и `[]`) в `Aggregate` и `SpatialCall` -> `EmptyClassIntersection`.
+    let empty_diff = OntologyScope {
+        include_classes: vec![env.wall],
+        exclude_classes: vec![env.wall],
+        ..OntologyScope::default()
+    };
+    let r_empty_agg = env.make_rule(
+        "r_empty_agg",
+        assert_body(Expr::Aggregate {
+            op: AggregateOp::All,
+            var: "x".into(),
+            target_scope: empty_diff.clone(),
+            via_relation: None,
+            agg_scope: AggregationScope::PerFederation,
+            group_by: None,
+            filter: None,
+            body: Some(Box::new(Expr::Literal(LiteralValue::Bool(true)))),
+            result_unit: None,
+        }),
+    );
+    let r_empty_sp = env.make_rule(
+        "r_empty_sp",
+        assert_body(Expr::SpatialCall {
+            predicate: SpatialPredicateKind::Intersects,
+            locality: SpatialLocality::SameStorey,
+            target_scope: Some(OntologyScope::default()),
+            params: vec![],
+        }),
+    );
+    for r in [r_empty_agg, r_empty_sp] {
+        let errs = typecheck_package(
+            &env.make_pkg(vec![], vec![], vec![r]),
+            &env.graph,
+            &env.closure,
+        )
+        .expect_err("пустой target_scope");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, TypeError::Scope(ScopeError::EmptyClassIntersection)))
+        );
+    }
+
+    // Конвейер `extract_selector_predicates -> typecheck_package -> is_pushdown_safe`:
+    // `FireRating` и пустой `InSet` пропускаются, а `(ScalarInt, Quantity(Count, Piece))` принимается!
+    let fire_eq = bin(
+        BinaryOp::Eq,
+        Expr::SelfProp(env.props.fire_prop),
+        Expr::Literal(LiteralValue::FireRating(FireResistanceRating {
+            r: Some(45),
+            e: Some(45),
+            i: Some(45),
+            w: None,
+            s: None,
+        })),
+    );
+    let int_vs_piece = bin(
+        BinaryOp::Ge,
+        Expr::SelfProp(env.props.int_prop),
+        Expr::Literal(LiteralValue::Quantity {
+            value: ExactRational::from_i64(2),
+            quantity: PhysicalQuantity::Count,
+            unit: UnitOfMeasure::Piece,
+        }),
+    );
+    let empty_in = Expr::InSet {
+        expr: Box::new(Expr::SelfProp(env.props.int_prop)),
+        values: vec![],
+    };
+    let ctx = bin(
+        BinaryOp::And,
+        fire_eq,
+        bin(BinaryOp::And, int_vs_piece, empty_in),
+    );
+    let preds = extract_selector_predicates(&ctx);
+    assert_eq!(preds.len(), 1);
+    let mut r_pipe = env.make_rule(
+        "r_pipe",
+        assert_body(Expr::Literal(LiteralValue::Bool(true))),
+    );
+    r_pipe.context = Some(ctx);
+    r_pipe.selector.context_predicates = preds;
+    assert!(
+        typecheck_package(
+            &env.make_pkg(vec![], vec![], vec![r_pipe.clone()]),
+            &env.graph,
+            &env.closure,
+        )
+        .is_ok()
+    );
+    assert!(r_pipe.is_pushdown_safe(&env.graph, &[]));
+}
