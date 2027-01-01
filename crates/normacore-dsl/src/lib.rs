@@ -1,4 +1,4 @@
-//! Типизированный `Core IR`, `Scope Inheritance`, статический тайпчекер и `SmartTables v3` `NormaCore`.
+//! Типизированный `Core IR`, `Scope Inheritance`, статический тайпчекер, `SmartTables v3` и оценщик `NormaCore`.
 
 pub mod eval;
 pub mod ir;
@@ -7,8 +7,9 @@ pub mod tables;
 pub mod typecheck;
 
 pub use eval::{
-    EvalBudget, EvalContext, EvalError, EvalVal, RuntimeValue, eval_and, eval_implies, eval_not,
-    eval_or,
+    EntityRecord, EvalBudget, EvalContext, EvalError, EvalVal, MapEvalContext, RuntimeValue,
+    eval_and, eval_implies, eval_not, eval_or, evaluate_expr, evaluate_expr_with_budget,
+    evaluate_expr_with_vars, evaluate_rule, evaluate_rule_with_budget,
 };
 pub use ir::{
     AggregateOp, AggregationScope, AlternativeCompliance, AxisKey, AxisMatchMode, BinaryOp,
