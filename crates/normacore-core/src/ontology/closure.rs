@@ -175,8 +175,6 @@ impl OntologyClosure {
                 }
             },
         );
-        let topo = kahn_topo(&cls_dag.parents_of)
-            .map_err(|bad| OntologyError::CycleDetected(cls_dag.sorted[bad]))?;
         let (ancestors, equiv_groups) = if has_equiv {
             let mut dsu = Dsu::new(cls_dag.sorted.len());
             for d in graph.classes() {
@@ -196,6 +194,8 @@ impl OntologyClosure {
             }
             build_equiv_ancestors(&cls_dag.sorted, &cls_dag.parents_of, &mut dsu)?
         } else {
+            let topo = kahn_topo(&cls_dag.parents_of)
+                .map_err(|bad| OntologyError::CycleDetected(cls_dag.sorted[bad]))?;
             (
                 build_plain_ancestors(&cls_dag.sorted, |id| id.0, &cls_dag.parents_of, &topo),
                 HashMap::new(),
@@ -364,6 +364,19 @@ impl OntologyClosure {
         ancestors_disjoint(aa, ab, &self.disjoint_role_targets)
     }
 
+    /// Проверяет за $O(|roles|)$, содержит ли битмап ролей хотя бы одну пару `DisjointWith`.
+    #[must_use]
+    pub(crate) fn has_disjoint_roles_in(&self, roles: &RoaringBitmap) -> bool {
+        if self.disjoint_role_targets.is_empty() {
+            return false;
+        }
+        roles.iter().any(|r| {
+            self.disjoint_role_targets
+                .get(&r)
+                .is_some_and(|targets| !targets.is_disjoint(roles))
+        })
+    }
+
     /// Проверяет, может ли объект одновременно попасть в обе области `left` и `right`.
     #[must_use]
     pub fn scopes_intersect(&self, left: &OntologyScope, right: &OntologyScope) -> bool {
@@ -400,11 +413,6 @@ impl OntologyClosure {
             .iter()
             .chain(&right.excluded_roles)
             .any(|ex| req_anc.contains(ex.0));
-        !excl_hit
-            && !req_anc.iter().any(|r| {
-                self.disjoint_role_targets
-                    .get(&r)
-                    .is_some_and(|targets| !targets.is_disjoint(&req_anc))
-            })
+        !excl_hit && !self.has_disjoint_roles_in(&req_anc)
     }
 }

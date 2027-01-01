@@ -189,6 +189,38 @@ pub enum TBoxIssueKind {
         /// Идентификатор проблемного свойства.
         prop_id: PropId,
     },
+    /// Область `domain_scope` или `range_scope` связи ссылается на несуществующий `ClassId`.
+    UnknownRelationScopeClass {
+        /// Связь с висячей ссылкой в области применимости.
+        relation_id: RelationId,
+        /// Признак домена (`true` — `domain_scope`, `false` — `range_scope`).
+        is_domain: bool,
+        /// Отсутствующий идентификатор класса.
+        missing_class: ClassId,
+    },
+    /// Область `domain_scope` или `range_scope` связи ссылается на несуществующий `RoleId`.
+    UnknownRelationScopeRole {
+        /// Связь с висячей ссылкой на роль в области применимости.
+        relation_id: RelationId,
+        /// Признак домена (`true` — `domain_scope`, `false` — `range_scope`).
+        is_domain: bool,
+        /// Отсутствующий идентификатор роли.
+        missing_role: RoleId,
+    },
+    /// Область `applicable_to` роли ссылается на несуществующий `ClassId`.
+    UnknownRoleScopeClass {
+        /// Роль с висячей ссылкой на класс.
+        role_id: RoleId,
+        /// Отсутствующий идентификатор класса.
+        missing_class: ClassId,
+    },
+    /// Область `applicable_to` роли ссылается на несуществующий `RoleId`.
+    UnknownRoleScopeRole {
+        /// Роль с висячей ссылкой на другую роль.
+        role_id: RoleId,
+        /// Отсутствующий идентификатор роли.
+        missing_role: RoleId,
+    },
     /// Область `applicable_to` активной роли не покрывает ни одного активного класса.
     RoleApplicableToEmptyScope(RoleId),
 }

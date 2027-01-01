@@ -17,6 +17,7 @@ const MAX_IMPORT_EDGES: usize = 2_000_000;
 pub use super::jsonld_schema::ExportError;
 use super::jsonld_schema::{
     IdTable, JsonBody, JsonLdDoc, JsonNode, JsonPropBinding, JsonScope, Res, truncate_snippet,
+    truncate_snippet_max,
 };
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 use crate::ontology::export_turtle::normalize_base_iri;
@@ -169,7 +170,7 @@ pub fn import_owl_jsonld(value: &Value) -> Result<OntologyGraph, ExportError> {
         let rec: JsonNode =
             serde_json::from_value(item.clone()).map_err(|e| ExportError::InvalidNode {
                 index,
-                message: e.to_string(),
+                message: truncate_snippet_max(&e.to_string(), 256),
             })?;
         require_non_empty(&rec.id, "@id", &rec.id)?;
         require_non_empty(&rec.id, "nc:code", &rec.code)?;

@@ -5,18 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use roaring::RoaringBitmap;
 
-use crate::ids::PropId;
+use crate::ids::{ClassId, PropId, RoleId};
 use crate::ontology::closure::OntologyClosure;
 use crate::ontology::graph::OntologyGraph;
 use crate::ontology::pitfalls::{TBoxIssue, TBoxIssueKind};
-use crate::ontology::types::{ClassDefinition, OntologyScope, PropertyType, PropertyValue};
+use crate::ontology::types::{OntologyScope, PropertyType};
 use crate::units::PhysicalQuantity;
 
-/// Максимальная глубина вложенности при проверке `PropertyValue` (защита от `DoS`).
-const MAX_PROPERTY_VALUE_DEPTH: usize = 64;
-/// Максимальная глубина вложенности при проверке уточнения `PropertyType` (защита от `DoS`).
-const MAX_TYPE_REFINEMENT_DEPTH: usize = 32;
-/// Порог перехода на `HashSet`/`HashMap` для защиты от квадратичного `DoS`.
+/// Порог перехода на `HashSet` для защиты от квадратичного `DoS`.
 const LINEAR_SCAN_THRESHOLD: usize = 16;
 
 /// Англоязычные стоп-фразы деонтической модальности в именах свойств (обе границы слов).
@@ -43,8 +39,20 @@ const RU_MODALITY_PREFIXES: &[&str] = &[
     "предельно допустим",
     "требуемый минимум",
     "требуемый максимум",
+    "требуемая минимальн",
+    "требуемый минимальн",
+    "требуемое минимальн",
+    "требуемая максимальн",
+    "требуемый максимальн",
+    "требуемое максимальн",
     "нормативный минимум",
     "нормативный максимум",
+    "нормативная минимальн",
+    "нормативный минимальн",
+    "нормативное минимальн",
+    "нормативная максимальн",
+    "нормативный максимальн",
+    "нормативное максимальн",
 ];
 
 /// Выполняет локальные проверки свойств, омонимов, модальности, связей и ролей.
@@ -126,6 +134,23 @@ fn check_relations(
                 max: rel.cardinality.max,
             }));
         }
+        for (scope, is_domain) in [(&rel.domain_scope, true), (&rel.range_scope, false)] {
+            check_scope_refs(
+                graph,
+                scope,
+                issues,
+                |missing_class| K::UnknownRelationScopeClass {
+                    relation_id,
+                    is_domain,
+                    missing_class,
+                },
+                |missing_role| K::UnknownRelationScopeRole {
+                    relation_id,
+                    is_domain,
+                    missing_role,
+                },
+            );
+        }
         let dom_empty = is_scope_empty(graph, closure, &rel.domain_scope);
         let rng_empty = is_scope_empty(graph, closure, &rel.range_scope);
         for (empty, is_domain) in [(dom_empty, true), (rng_empty, false)] {
@@ -190,175 +215,57 @@ fn check_roles(
                 }));
             }
         }
+        check_scope_refs(
+            graph,
+            &role.applicable_to,
+            issues,
+            |missing_class| K::UnknownRoleScopeClass {
+                role_id,
+                missing_class,
+            },
+            |missing_role| K::UnknownRoleScopeRole {
+                role_id,
+                missing_role,
+            },
+        );
         if is_scope_empty(graph, closure, &role.applicable_to) {
             issues.push(TBoxIssue::error(K::RoleApplicableToEmptyScope(role_id)));
         }
     }
 }
 
-/// Проверяет `default_value` и `override_type_constraint` в `own_properties` (работает и без `closure`).
-pub(super) fn check_class_property_values(
+/// Проверяет висячие ссылки `ClassId` и `RoleId` во всех 4 списках `OntologyScope` детерминированно.
+fn check_scope_refs(
     graph: &OntologyGraph,
-    active: &[&ClassDefinition],
+    scope: &OntologyScope,
     issues: &mut Vec<TBoxIssue>,
+    mut make_class_err: impl FnMut(ClassId) -> TBoxIssueKind,
+    mut make_role_err: impl FnMut(RoleId) -> TBoxIssueKind,
 ) {
-    for cls in active {
-        for b in &cls.own_properties {
-            let prop = graph.property(b.prop_id);
-            let bad_override = b.override_type_constraint.as_ref().is_some_and(|ty| {
-                // `is_type_refinement(ty, ty, 0)` отклоняет пустой `ScalarEnum` и глубину > 32.
-                let base = prop.map_or(ty, |p| &p.value_type);
-                !ty.has_valid_units() || !is_type_refinement(base, ty, 0)
-            });
-            let bad_default = b.default_value.as_ref().is_some_and(|val| {
-                !is_valid_property_value(val)
-                    || prop.is_some_and(|p| {
-                        let eff = b.override_type_constraint.as_ref().unwrap_or(&p.value_type);
-                        !value_matches_type(val, eff)
-                    })
-            });
-            if bad_override || bad_default {
-                issues.push(TBoxIssue::error(
-                    TBoxIssueKind::InvalidPropertyDefaultValue {
-                        class_id: cls.id,
-                        prop_id: b.prop_id,
-                    },
-                ));
-            }
-        }
+    let mut bad_cls: Vec<ClassId> = scope
+        .include_classes
+        .iter()
+        .chain(&scope.exclude_classes)
+        .copied()
+        .filter(|&cid| graph.class(cid).is_none())
+        .collect();
+    bad_cls.sort_unstable();
+    bad_cls.dedup();
+    for cid in bad_cls {
+        issues.push(TBoxIssue::error(make_class_err(cid)));
     }
-}
-
-/// Рекурсивно проверяет, является ли `sub` допустимым сужением `base` (лимит глубины `32`).
-fn is_type_refinement(base: &PropertyType, sub: &PropertyType, depth: usize) -> bool {
-    use PropertyType as T;
-    if depth > MAX_TYPE_REFINEMENT_DEPTH {
-        return false;
+    let mut bad_roles: Vec<RoleId> = scope
+        .required_roles
+        .iter()
+        .chain(&scope.excluded_roles)
+        .copied()
+        .filter(|&rid| graph.role(rid).is_none())
+        .collect();
+    bad_roles.sort_unstable();
+    bad_roles.dedup();
+    for rid in bad_roles {
+        issues.push(TBoxIssue::error(make_role_err(rid)));
     }
-    match (base, sub) {
-        (T::ScalarQuantity { quantity: a, .. }, T::ScalarQuantity { quantity: b, .. })
-        | (T::Range { quantity: a, .. }, T::Range { quantity: b, .. }) => a == b,
-        (T::ScalarInt, T::ScalarInt)
-        | (T::ScalarBool, T::ScalarBool)
-        | (T::ScalarString, T::ScalarString)
-        | (T::ScalarDate, T::ScalarDate) => true,
-        (T::ScalarEnum { allowed_values: b }, T::ScalarEnum { allowed_values: s }) => {
-            if s.is_empty() {
-                return false;
-            }
-            let set = (b.len() > LINEAR_SCAN_THRESHOLD)
-                .then(|| b.iter().map(String::as_str).collect::<HashSet<_>>());
-            set.as_ref().map_or_else(
-                || s.iter().all(|v| b.contains(v)),
-                |h| s.iter().all(|v| h.contains(v.as_str())),
-            )
-        }
-        (T::Array { item_type: b }, T::Array { item_type: s }) => {
-            is_type_refinement(b, s, depth + 1)
-        }
-        (T::Struct { fields: b }, T::Struct { fields: s }) => {
-            let bmap: HashMap<_, _> = b.iter().map(|f| (f.name.as_str(), f)).collect();
-            let snames: HashSet<_> = s.iter().map(|f| f.name.as_str()).collect();
-            s.iter().all(|sf| {
-                bmap.get(sf.name.as_str()).is_some_and(|bf| {
-                    (!bf.required || sf.required)
-                        && is_type_refinement(&bf.field_type, &sf.field_type, depth + 1)
-                })
-            }) && b
-                .iter()
-                .all(|bf| !bf.required || snames.contains(bf.name.as_str()))
-        }
-        _ => false,
-    }
-}
-
-/// Итеративно проверяет инварианты `PropertyValue`: `Range.min <= max`, слои `MaterialLayers`
-/// и ограничение глубины вложенности (`<= 64`).
-fn is_valid_property_value(root: &PropertyValue) -> bool {
-    use PropertyValue as V;
-    let mut stack = vec![(root, 0usize)];
-    while let Some((val, depth)) = stack.pop() {
-        if depth > MAX_PROPERTY_VALUE_DEPTH {
-            return false;
-        }
-        match val {
-            V::Range { min, max } if min > max => return false,
-            V::MaterialLayers(ls) => {
-                if ls.iter().any(|l| {
-                    !l.thickness_mm.is_positive()
-                        || l.thermal_conductivity
-                            .as_ref()
-                            .is_some_and(|k| !k.is_positive())
-                }) {
-                    return false;
-                }
-            }
-            V::Array(items) => stack.extend(items.iter().map(|x| (x, depth + 1))),
-            V::Struct(fields) => stack.extend(fields.values().map(|x| (x, depth + 1))),
-            _ => {}
-        }
-    }
-    true
-}
-
-/// Итеративно проверяет совместимость значения `PropertyValue` с ожидаемым типом `PropertyType`.
-fn value_matches_type(root_val: &PropertyValue, root_ty: &PropertyType) -> bool {
-    use PropertyType as T;
-    use PropertyValue as V;
-    let mut stack = vec![(root_val, root_ty, 0usize)];
-    while let Some((val, ty, depth)) = stack.pop() {
-        if depth > MAX_PROPERTY_VALUE_DEPTH {
-            return false;
-        }
-        match (ty, val) {
-            (T::ScalarQuantity { .. }, V::Rational(_))
-            | (T::ScalarInt, V::Int(_))
-            | (T::ScalarBool, V::Bool(_))
-            | (T::ScalarString, V::String(_))
-            | (T::ScalarDate, V::Date(_))
-            | (T::Range { .. }, V::Range { .. })
-            | (T::Array { .. }, V::MaterialLayers(_))
-            | (T::Struct { .. }, V::FireRating(_) | V::MaterialLayers(_)) => {}
-            (T::ScalarEnum { allowed_values }, V::Enum(v)) => {
-                if !allowed_values.contains(v) {
-                    return false;
-                }
-            }
-            (T::Array { item_type }, V::Array(items)) => {
-                stack.extend(items.iter().map(|x| (x, item_type.as_ref(), depth + 1)));
-            }
-            (T::Struct { fields }, V::Struct(map)) => {
-                if fields
-                    .iter()
-                    .any(|f| f.required && !map.contains_key(&f.name))
-                {
-                    return false;
-                }
-                let by_name = (fields.len() > LINEAR_SCAN_THRESHOLD).then(|| {
-                    fields
-                        .iter()
-                        .map(|f| (f.name.as_str(), &f.field_type))
-                        .collect::<HashMap<_, _>>()
-                });
-                for (k, v) in map {
-                    let ft = by_name.as_ref().map_or_else(
-                        || {
-                            fields
-                                .iter()
-                                .find(|f| f.name == k.as_str())
-                                .map(|f| &f.field_type)
-                        },
-                        |m| m.get(k.as_str()).copied(),
-                    );
-                    if let Some(ft) = ft {
-                        stack.push((v, ft, depth + 1));
-                    }
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 /// Проверяет, пуста ли область применимости `OntologyScope` (zero-alloc fast-path и защита от `DoS`).
@@ -401,11 +308,7 @@ fn is_scope_empty(
         };
         req_anc |= anc;
     }
-    scope.excluded_roles.iter().any(|r| req_anc.contains(r.0))
-        || cl
-            .disjoint_role_pairs()
-            .iter()
-            .any(|&(a, b)| req_anc.contains(a.0) && req_anc.contains(b.0))
+    scope.excluded_roles.iter().any(|r| req_anc.contains(r.0)) || cl.has_disjoint_roles_in(&req_anc)
 }
 
 /// Итеративно извлекает физическую размерность СИ из типа свойства (включая `Range` и `Array`).

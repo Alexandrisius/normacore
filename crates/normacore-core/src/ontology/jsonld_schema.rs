@@ -103,13 +103,13 @@ const MAX_ERROR_SNIPPET_BYTES: usize = 64;
 const MAX_SPARSE_ID_BUCKETS: usize = 64;
 
 /// Заменяет управляющие символы на пробел (защита от `log forging` и `ANSI` `ESC`) и усекает
-/// фрагмент до `MAX_ERROR_SNIPPET_BYTES` байт по границе `char` с добавлением `...`.
-pub(super) fn truncate_snippet(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_SNIPPET_BYTES + 3));
+/// фрагмент до `max_bytes` байт по границе `char` с добавлением `...`.
+pub(super) fn truncate_snippet_max(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes + 3));
     let mut truncated = false;
     for ch in raw.chars() {
         let safe = if ch.is_control() { ' ' } else { ch };
-        if out.len() + safe.len_utf8() > MAX_ERROR_SNIPPET_BYTES {
+        if out.len() + safe.len_utf8() > max_bytes {
             truncated = true;
             break;
         }
@@ -119,6 +119,11 @@ pub(super) fn truncate_snippet(raw: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// Усекает фрагмент пользовательского ввода до `MAX_ERROR_SNIPPET_BYTES` байт (`64`).
+pub(super) fn truncate_snippet(raw: &str) -> String {
+    truncate_snippet_max(raw, MAX_ERROR_SNIPPET_BYTES)
 }
 
 /// Значение `ClassMutability` по умолчанию при импорте `JSON-LD`.
@@ -153,6 +158,7 @@ impl<'a> JsonLdDoc<'a> {
     pub(super) fn new(nc: &str, graph: &'a [JsonNode]) -> Self {
         let s = |v: &str| Value::String(v.to_owned());
         let id_ref = || json!({ "@type": "@id" });
+        let map_id = |iri: &str| json!({ "@id": iri, "@type": "@id" });
         Self {
             context: BTreeMap::from([
                 ("owl", s("http://www.w3.org/2002/07/owl#")),
@@ -169,6 +175,13 @@ impl<'a> JsonLdDoc<'a> {
                 ("nc:primaryParent", id_ref()),
                 ("nc:ownerClass", id_ref()),
                 ("nc:edgeProperties", id_ref()),
+                ("property", map_id("nc:property")),
+                ("required", s("nc:required")),
+                ("includeClasses", map_id("nc:includeClasses")),
+                ("excludeClasses", map_id("nc:excludeClasses")),
+                ("includeSubclasses", s("nc:includeSubclasses")),
+                ("requiredRoles", map_id("nc:requiredRoles")),
+                ("excludedRoles", map_id("nc:excludedRoles")),
             ]),
             graph,
         }

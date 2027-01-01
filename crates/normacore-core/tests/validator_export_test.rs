@@ -4639,3 +4639,419 @@ fn import_owl_jsonld_mixed_ids_sparse_buckets_deleted_root_and_snippet_truncatio
         other => panic!("ожидался DuplicateId, получено: {other:?}"),
     }
 }
+
+// ============================================================================
+// 10. Регрессионные тесты Волны 3 (O(K) > 16 родителей, Fail-Closed diamond,
+//     unit-refinement, closed-record Struct, scope refs, JSON-LD вложенный @context)
+// ============================================================================
+
+/// Проверяет $O(K)$-ветку `collect_redundant_parents` (`parents.len() > 16`):
+/// дубликат ребра, пара эквивалентных родителей и транзитивно-избыточный предок.
+#[test]
+fn redundant_parents_over_linear_threshold_16_handles_dups_equiv_and_transitive() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+
+    let mut facets = Vec::with_capacity(20);
+    for i in 0..20usize {
+        let parent = if i == 3 { facets[2] } else { wall_id };
+        facets.push(support::add_semantic_class(
+            &mut graph,
+            &format!("FacetOver16_{i}"),
+            &format!("Фасет {i}"),
+            UpperRootKind::Wall,
+            parent,
+        ));
+    }
+    // Делаем `facets[0] ≡ facets[1]` (а `facets[2]` уже прямой предок `facets[3]`).
+    graph.add_equivalent_classes(facets[0], facets[1]).unwrap();
+
+    let big_child = support::add_semantic_class(
+        &mut graph,
+        "ChildWith22Parents",
+        "Класс с 22 родителями",
+        UpperRootKind::Wall,
+        facets[1], // `facets[1]` — is_primary, поэтому `facets[0]` (меньший ID) обязан стать избыточным.
+    );
+    for &f in &facets {
+        if f != facets[1] {
+            graph.add_parent_edge(big_child, f, false).unwrap();
+        }
+    }
+    // Добавляем дубликат `facets[4]` и избыточный корень `wall_id`.
+    graph
+        .add_parent_edge_unchecked(
+            big_child,
+            ParentEdge {
+                parent: facets[4],
+                is_primary: false,
+            },
+        )
+        .unwrap();
+    graph.add_parent_edge(big_child, wall_id, false).unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    let closure = report.closure.as_ref().unwrap();
+    let redundant = TBoxValidator::redundant_parent_edges(&graph, closure);
+    let mut expected = vec![
+        (big_child, wall_id),
+        (big_child, facets[0]),
+        (big_child, facets[2]),
+    ];
+    expected.sort_unstable();
+
+    assert!(report.is_valid);
+    assert_eq!(redundant, expected);
+    assert_eq!(report.stats.redundant_edges, 3);
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::warning(TBoxIssueKind::DuplicateParentEdge {
+                child: big_child,
+                parent: facets[4],
+            }))
+    );
+}
+
+/// Проверяет Fail-Closed полноту `check_diamond_conflicts`:
+/// 1) 4 100 разрешённых ромбов по `P1` НЕ маскируют реальный конфликт на 4 101-м классе или по `P2`;
+/// 2) 2 одновременно конфликтующих свойства на одном классе и каскадный `SubChild` находятся без маскирования.
+#[test]
+fn diamond_conflicts_fail_closed_over_4100_resolved_and_multi_prop_cascade() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let p1 = graph.standard_props().unwrap().thickness;
+    let p2 = graph.standard_props().unwrap().length;
+
+    let mix_a =
+        support::add_semantic_class(&mut graph, "MixA", "Миксин A", UpperRootKind::Wall, wall_id);
+    let mix_b =
+        support::add_semantic_class(&mut graph, "MixB", "Миксин B", UpperRootKind::Wall, wall_id);
+    let mix_c =
+        support::add_semantic_class(&mut graph, "MixC", "Миксин C", UpperRootKind::Wall, wall_id);
+    let bind = |g: &mut OntologyGraph, cid: ClassId, prop_id: PropId, v: i128| {
+        g.bind_class_property(
+            cid,
+            ClassPropertyBinding {
+                prop_id,
+                required: false,
+                default_value: Some(PropertyValue::Rational(support::rat(v, 1000))),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    };
+    bind(&mut graph, mix_a, p1, 100);
+    bind(&mut graph, mix_a, p2, 1000);
+    bind(&mut graph, mix_b, p1, 200);
+    bind(&mut graph, mix_c, p2, 2000);
+
+    // 4 100 классов законно переопределяют `p1` (свыше прежнего порога `4_096`).
+    let base_id = graph.classes().iter().map(|c| c.id.0).max().unwrap_or(0) + 1;
+    for i in 0..4_100u32 {
+        let cid = ClassId(base_id + i);
+        let mut def = support::raw_class(
+            cid,
+            &format!("ResolvedDiamond_{i}"),
+            "Разрешённый ромб",
+            UpperRootKind::Wall,
+            vec![
+                ParentEdge {
+                    parent: mix_a,
+                    is_primary: true,
+                },
+                ParentEdge {
+                    parent: mix_b,
+                    is_primary: false,
+                },
+            ],
+            true,
+        );
+        def.own_properties.push(ClassPropertyBinding {
+            prop_id: p1,
+            required: false,
+            default_value: Some(PropertyValue::Rational(support::rat(300, 1000))),
+            override_type_constraint: None,
+        });
+        graph.add_class_unchecked(def);
+    }
+
+    // Каскад: `child` конфликтует по `p1`, а `sub_child(child, mix_c)` добавляет корневой конфликт по `p2`.
+    let child = support::add_semantic_class(
+        &mut graph,
+        "CascadeChild",
+        "Каскад 1",
+        UpperRootKind::Wall,
+        mix_a,
+    );
+    graph.add_parent_edge(child, mix_b, false).unwrap();
+    let sub_child = support::add_semantic_class(
+        &mut graph,
+        "CascadeSub",
+        "Каскад 2",
+        UpperRootKind::Wall,
+        child,
+    );
+    graph.add_parent_edge(sub_child, mix_c, false).unwrap();
+
+    // Класс с 2 одновременно конфликтующими свойствами (`p1` и `p2`).
+    let both_bad = support::add_semantic_class(
+        &mut graph,
+        "DualConflict",
+        "Двойной ромб",
+        UpperRootKind::Wall,
+        mix_a,
+    );
+    graph.add_parent_edge(both_bad, mix_b, false).unwrap();
+    graph.add_parent_edge(both_bad, mix_c, false).unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    assert!(!report.is_valid);
+    let diamonds: Vec<(ClassId, PropId)> = report
+        .issues
+        .iter()
+        .filter_map(|i| match i.kind {
+            TBoxIssueKind::DiamondPropertyConflict { class_id, prop_id } => {
+                Some((class_id, prop_id))
+            }
+            _ => None,
+        })
+        .collect();
+    // `sub_child` НЕ дублирует унаследованный `p1`, но честно ловит свой корневой `p2`!
+    assert_eq!(
+        diamonds,
+        vec![(child, p1), (sub_child, p2), (both_bad, p1), (both_bad, p2),]
+    );
+}
+
+/// Проверяет строгую проверку `canonical_unit` в `is_type_refinement`, closed-record `Struct`,
+/// висячие ссылки внутри `OntologyScope` и согласованные русские формы модальности.
+#[test]
+fn pitfall_gate_checks_unit_refinement_closed_struct_scope_refs_and_ru_modality() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let thickness = graph.standard_props().unwrap().thickness;
+
+    let struct_prop = graph
+        .add_property(
+            "wall_profile",
+            "Профиль стены",
+            PropertyType::Struct {
+                fields: vec![StructFieldDef {
+                    name: "layers".to_owned(),
+                    field_type: PropertyType::ScalarInt,
+                    required: true,
+                }],
+            },
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+
+    let bad_cls = support::add_semantic_class(
+        &mut graph,
+        "StrictTypingWall",
+        "Стена строгой типизации",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    // 1. Попытка подмены `canonical_unit` (`Meter` -> `Millimeter`) при той же `PhysicalQuantity::Length`.
+    graph
+        .bind_class_property(
+            bad_cls,
+            ClassPropertyBinding {
+                prop_id: thickness,
+                required: false,
+                default_value: Some(PropertyValue::Rational(support::rat(250, 1))),
+                override_type_constraint: Some(PropertyType::ScalarQuantity {
+                    quantity: PhysicalQuantity::Length,
+                    canonical_unit: UnitOfMeasure::Millimeter,
+                }),
+            },
+        )
+        .unwrap();
+    // 2. Лишний (неизвестный) ключ в `PropertyValue::Struct` должен отклоняться.
+    let mut bad_struct = BTreeMap::new();
+    bad_struct.insert("layers".to_owned(), PropertyValue::Int(2));
+    bad_struct.insert("typo_extra".to_owned(), PropertyValue::Bool(true));
+    graph
+        .bind_class_property(
+            bad_cls,
+            ClassPropertyBinding {
+                prop_id: struct_prop,
+                required: false,
+                default_value: Some(PropertyValue::Struct(bad_struct)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+
+    // 3. Висячие ссылки внутри `OntologyScope` связи и роли.
+    let ghost_cls = ClassId(800_001);
+    let ghost_role = RoleId(800_002);
+    let rel_id = graph
+        .add_relation(
+            "rel_bad_scope_refs",
+            "Связь с висячим scope",
+            OntologyScope {
+                include_classes: vec![wall_id],
+                exclude_classes: vec![ghost_cls],
+                include_subclasses: true,
+                required_roles: Vec::new(),
+                excluded_roles: vec![ghost_role],
+            },
+            OntologyScope::for_class(wall_id),
+            Cardinality::new(0, None),
+            None,
+        )
+        .unwrap();
+    let role_id = graph
+        .add_role(
+            "RoleBadScopeRefs",
+            "Роль с висячим scope",
+            Vec::new(),
+            OntologyScope {
+                include_classes: vec![wall_id, ghost_cls],
+                exclude_classes: Vec::new(),
+                include_subclasses: true,
+                required_roles: Vec::new(),
+                excluded_roles: vec![ghost_role],
+            },
+        )
+        .unwrap();
+
+    // 4. Согласованные русские формы модальности (ж.р.).
+    let modal_fem = graph
+        .add_property(
+            "corridor_param_1",
+            "Требуемая минимальная ширина коридора",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+    let modal_norm_fem = graph
+        .add_property(
+            "corridor_param_2",
+            "Нормативная максимальная длина тупика",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    assert!(!report.is_valid);
+    for prop_id in [thickness, struct_prop] {
+        assert!(report.issues.contains(&TBoxIssue::error(
+            TBoxIssueKind::InvalidPropertyDefaultValue {
+                class_id: bad_cls,
+                prop_id,
+            }
+        )));
+    }
+    assert!(report.issues.contains(&TBoxIssue::error(
+        TBoxIssueKind::UnknownRelationScopeClass {
+            relation_id: rel_id,
+            is_domain: true,
+            missing_class: ghost_cls,
+        }
+    )));
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::UnknownRelationScopeRole {
+                relation_id: rel_id,
+                is_domain: true,
+                missing_role: ghost_role,
+            }))
+    );
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::UnknownRoleScopeClass {
+                role_id,
+                missing_class: ghost_cls,
+            }))
+    );
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::UnknownRoleScopeRole {
+                role_id,
+                missing_role: ghost_role,
+            }))
+    );
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::ModalityInPropertyName(
+                modal_fem
+            )))
+    );
+    assert!(
+        report
+            .issues
+            .contains(&TBoxIssue::error(TBoxIssueKind::ModalityInPropertyName(
+                modal_norm_fem
+            )))
+    );
+}
+
+/// Проверяет вложенные определения `@context` JSON-LD (`property`, `includeClasses` и др.),
+/// санитизацию `ExportError::InvalidNode.message` и экранирование C1-управляющих в `Turtle`.
+#[test]
+fn export_nested_jsonld_context_invalid_node_sanitization_and_c1_turtle_escape() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let _c1_cls = support::add_semantic_class(
+        &mut graph,
+        "C1ControlWall",
+        "Метка\u{009B}31mCSI",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+
+    let turtle = export_owl_turtle(&graph, "https://normacore.org/onto#");
+    assert!(turtle.contains(r#"rdfs:label "Метка\u009B31mCSI"@ru ;"#));
+
+    let jld = export_owl_jsonld(&graph, "https://normacore.org/onto#");
+    let ctx = jld.get("@context").and_then(Value::as_object).unwrap();
+    for (k, iri) in [
+        ("property", "nc:property"),
+        ("includeClasses", "nc:includeClasses"),
+        ("excludeClasses", "nc:excludeClasses"),
+        ("requiredRoles", "nc:requiredRoles"),
+        ("excludedRoles", "nc:excludedRoles"),
+    ] {
+        assert_eq!(ctx.get(k), Some(&json!({ "@id": iri, "@type": "@id" })));
+    }
+    assert_eq!(ctx.get("required"), Some(&json!("nc:required")));
+    assert_eq!(
+        ctx.get("includeSubclasses"),
+        Some(&json!("nc:includeSubclasses"))
+    );
+
+    // Мегабайтный `@type` с `\n` и ANSI ESC обязан быть усечён и очищен в `InvalidNode.message`.
+    let evil_type = format!("owl:Bad\n\x1b[31m{}", "A".repeat(1000));
+    let err = import_owl_jsonld(&json!({
+        "@graph": [
+            { "@id": "nc:x", "@type": evil_type, "nc:code": "X", "rdfs:label": "X" }
+        ]
+    }))
+    .unwrap_err();
+    match err {
+        ExportError::InvalidNode { index: 0, message } => {
+            assert!(
+                message.len() <= 260,
+                "сообщение должно быть усечено: len={}",
+                message.len()
+            );
+            assert!(!message.contains('\n') && !message.contains('\x1b'));
+        }
+        other => panic!("ожидался InvalidNode, получено: {other:?}"),
+    }
+}

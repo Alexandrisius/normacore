@@ -10,21 +10,20 @@ use std::hash::Hash;
 
 use roaring::RoaringBitmap;
 
-use super::local_checks::{check_class_property_values, run_local_checks};
+use super::local_checks::run_local_checks;
+use super::property_checks::{check_class_property_values, check_diamond_conflicts};
 use super::tarjan::{check_hierarchy_cycles, find_disjoint_roots, is_class_root_in};
-use crate::ids::{ClassId, PropId, RoleId};
+use crate::ids::{ClassId, RoleId};
 use crate::ontology::closure::OntologyClosure;
-use crate::ontology::graph::{OntologyError, OntologyGraph};
+use crate::ontology::graph::OntologyGraph;
 use crate::ontology::pitfalls::{
     DisjointExplanation, RoleDisjointExplanation, TBoxIssue, TBoxIssueKind, TBoxSeverity,
     TBoxValidationReport, ValidationStats,
 };
-use crate::ontology::types::{ClassDefinition, ClassLifecycle, ClassPropertyBinding};
+use crate::ontology::types::{ClassDefinition, ClassLifecycle, RoleDefinition};
 
 /// Порог переключения проверки родителей с простого цикла на $O(K)$ `RoaringBitmap`.
 const PARENT_LINEAR_THRESHOLD: usize = 16;
-/// Лимит корневых кандидатов для проверки ромбовидных конфликтов свойств (защита от `DoS`).
-const MAX_DIAMOND_CANDIDATES: usize = 4_096;
 
 /// Closed-World `T-Box` валидатор онтологии `NormaCore` (`Pitfall Gate`).
 pub struct TBoxValidator;
@@ -49,7 +48,7 @@ impl TBoxValidator {
         if let Some(cl) = closure.as_ref() {
             check_class_structure(graph, &cls, cl, &mut issues);
             check_diamond_conflicts(graph, &cls, cl, &mut issues);
-            check_disjoint_all(graph, cl, &mut issues);
+            check_disjoint_all(graph, &cls, &roles, cl, &mut issues);
         }
 
         // Фаза 3: локальные проверки свойств, значений по умолчанию, омонимов, связей и ролей.
@@ -305,88 +304,26 @@ fn collect_redundant_parents(cls: &ClassDefinition, closure: &OntologyClosure) -
     out
 }
 
-/// Проверяет неразрешимые ромбовидные конфликты унаследованных свойств (0 мс на 100 000 классов).
-fn check_diamond_conflicts(
-    graph: &OntologyGraph,
-    active: &[&ClassDefinition],
-    closure: &OntologyClosure,
-    issues: &mut Vec<TBoxIssue>,
-) {
-    let mut by_prop: HashMap<PropId, Vec<(ClassId, &ClassPropertyBinding)>> = HashMap::new();
-    for cls in active {
-        for b in &cls.own_properties {
-            by_prop.entry(b.prop_id).or_default().push((cls.id, b));
-        }
-    }
-    let mut groups: Vec<_> = by_prop.into_iter().filter(|(_, v)| v.len() >= 2).collect();
-    if groups.is_empty() {
-        return;
-    }
-    groups.sort_unstable_by_key(|(pid, _)| *pid);
-    let diff = |a: &ClassPropertyBinding, b: &ClassPropertyBinding| {
-        a.default_value != b.default_value
-            || a.override_type_constraint != b.override_type_constraint
-    };
-    let mut cands: HashSet<ClassId> = HashSet::new();
-    'outer: for (_, owners) in groups {
-        if !owners[1..].iter().any(|(_, b)| diff(owners[0].1, b)) {
-            continue;
-        }
-        for (i, &(c1, b1)) in owners.iter().enumerate() {
-            let Some(d1) = closure.descendants_of(c1) else {
-                continue;
-            };
-            for &(c2, b2) in &owners[(i + 1)..] {
-                if !diff(b1, b2) || closure.is_subclass_of(c1, c2) != closure.is_subclass_of(c2, c1)
-                {
-                    continue;
-                }
-                if let Some(d2) = closure.descendants_of(c2)
-                    && !d1.is_disjoint(d2)
-                {
-                    let inter = d1 & d2;
-                    for cid in inter.iter().map(ClassId) {
-                        if is_class_root_in(graph, closure, cid, &inter)
-                            && cands.insert(cid)
-                            && cands.len() >= MAX_DIAMOND_CANDIDATES
-                        {
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut sorted: Vec<ClassId> = cands.into_iter().collect();
-    sorted.sort_unstable();
-    let mut found: Vec<(ClassId, PropId)> = sorted
-        .into_iter()
-        .filter_map(|cid| match graph.effective_properties(cid) {
-            Err(OntologyError::DiamondPropertyConflict {
-                class_id, prop_id, ..
-            }) => Some((class_id, prop_id)),
-            _ => None,
-        })
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    for (class_id, prop_id) in found {
-        issues.push(TBoxIssue::error(TBoxIssueKind::DiamondPropertyConflict {
-            class_id,
-            prop_id,
-        }));
-    }
-}
-
-/// Проверяет `DisjointWith` для классов и ролей с zero-alloc отсечением, лимитами `OOM` и `BFS`.
+/// Проверяет `DisjointWith` для классов и ролей с zero-alloc отсечением, фильтрацией `join_nodes`,
+/// лимитами `CPU`/`OOM` и направленным `BFS`.
 fn check_disjoint_all(
     graph: &OntologyGraph,
+    active_classes: &[&ClassDefinition],
+    active_roles: &[&RoleDefinition],
     closure: &OntologyClosure,
     issues: &mut Vec<TBoxIssue>,
 ) {
+    let mut cls_joins = RoaringBitmap::new();
+    for c in active_classes {
+        if c.parents.len() >= 2 || closure.equiv_group_of(c.id).is_some() {
+            let _ = cls_joins.try_push(c.id.0);
+        }
+    }
     let cls_hits = find_disjoint_roots(
         closure.disjoint_class_pairs(),
+        &cls_joins,
         |id| closure.descendants_of(id),
+        |id| id.0,
         ClassId,
         |cid, cf| is_class_root_in(graph, closure, cid, cf),
         |u, tgt, out| {
@@ -413,9 +350,17 @@ fn check_disjoint_all(
             },
         )));
     }
+    let mut role_joins = RoaringBitmap::new();
+    for r in active_roles {
+        if r.parents.len() >= 2 {
+            let _ = role_joins.try_push(r.id.0);
+        }
+    }
     let role_hits = find_disjoint_roots(
         closure.disjoint_role_pairs(),
+        &role_joins,
         |id| closure.role_descendants_of(id),
+        |id| id.0,
         RoleId,
         |rid, cf| {
             graph

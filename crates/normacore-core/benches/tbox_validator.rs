@@ -7,8 +7,8 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use normacore_core::{
-    ClassDefinition, ClassId, ClassLifecycle, ClassMutability, OntologyClosure, OntologyGraph,
-    ParentEdge, TBoxValidator, UpperRootKind,
+    ClassDefinition, ClassId, ClassLifecycle, ClassMutability, ClassPropertyBinding, ExactRational,
+    OntologyClosure, OntologyGraph, ParentEdge, PropertyValue, TBoxValidator, UpperRootKind,
 };
 
 /// Целевое количество активных классов в синтетической онтологии бенчмарка.
@@ -64,8 +64,14 @@ fn push_synthetic_class(
 /// Топология: 10 ветвей глубиной 5–7 с полииерархией (абстрактные фасетные миксины),
 /// 52 парами `DisjointWith` (42 встроенных корня + 10 доменных) и `has_attached_rules = true`
 /// на нижних уровнях и листьях, без циклов, противоречий и избыточных рёбер.
-fn build_synthetic_tbox_100k() -> OntologyGraph {
+/// Возвращает `(graph, safe_equiv_candidates)` — граф и листья одной безопасной подветки `level1[2]`,
+/// гарантированно не пересекающей доменные пары `DisjointWith` (`level1[0] ⊥ level1[1]`).
+fn build_synthetic_tbox_100k() -> (OntologyGraph, Vec<ClassId>) {
     let mut graph = OntologyGraph::with_upper_ontology();
+    let thickness_prop = graph.standard_props().map(|p| p.thickness);
+    let default_thickness = ExactRational::new(200, 1000)
+        .ok()
+        .map(PropertyValue::Rational);
     let mut next_id = graph
         .classes()
         .iter()
@@ -75,6 +81,7 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
 
     // Храним узлы уровня 4 вместе с метаданными ветки для равномерного дозаполнения уровня 5.
     let mut level4_pool: Vec<(UpperRootKind, ClassId, ClassId)> = Vec::with_capacity(80_000);
+    let mut safe_equiv_candidates: Vec<ClassId> = Vec::with_capacity(64);
 
     for root_kind in BRANCH_ROOTS {
         let Some(root_id) = graph.root_class_id(root_kind) else {
@@ -99,7 +106,7 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
         }
 
         let mut mixin_nodes = Vec::with_capacity(4);
-        for _ in 0..4usize {
+        for m_idx in 0..4usize {
             let mixin = push_synthetic_class(
                 &mut graph,
                 &mut next_id,
@@ -111,6 +118,20 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
                 true,
                 false,
             );
+            // Привязываем валидное свойство на первый миксин ветки, чтобы замерять `property_checks`.
+            if m_idx == 0
+                && let Some(prop_id) = thickness_prop
+            {
+                let _ = graph.bind_class_property(
+                    mixin,
+                    ClassPropertyBinding {
+                        prop_id,
+                        required: false,
+                        default_value: default_thickness.clone(),
+                        override_type_constraint: None,
+                    },
+                );
+            }
             mixin_nodes.push(mixin);
         }
 
@@ -122,7 +143,7 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
         }
 
         // Уровни 2–4: полииерархия на уровне 2 + разветвление до 8 000 узлов на ветку.
-        for &parent_l1 in &level1_nodes {
+        for (l1_idx, &parent_l1) in level1_nodes.iter().enumerate() {
             for sub_idx in 0..10usize {
                 let primary_mixin_idx = sub_idx % mixin_nodes.len();
                 let alt_mixin_idx = (primary_mixin_idx + 1) % mixin_nodes.len();
@@ -171,6 +192,12 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
                             false,
                             true,
                         );
+                        if root_kind == UpperRootKind::Wall
+                            && l1_idx == 2
+                            && safe_equiv_candidates.len() < 40
+                        {
+                            safe_equiv_candidates.push(node_l4);
+                        }
                         level4_pool.push((root_kind, node_l4, alt_mixin));
                     }
                 }
@@ -179,11 +206,11 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
     }
 
     // Уровень 5: добираем ровно до `TARGET_CLASS_COUNT` классов с дополнительным миксин-родителем.
-    for &(root_kind, parent_l4, alt_mixin) in &level4_pool {
+    for (idx, &(root_kind, parent_l4, alt_mixin)) in level4_pool.iter().enumerate() {
         if graph.classes().len() >= TARGET_CLASS_COUNT {
             break;
         }
-        let _ = push_synthetic_class(
+        let leaf = push_synthetic_class(
             &mut graph,
             &mut next_id,
             root_kind,
@@ -200,27 +227,39 @@ fn build_synthetic_tbox_100k() -> OntologyGraph {
             false,
             true,
         );
+        // Периодически задаём собственное свойство на листьях для реалистичной нагрузки.
+        if idx % 20 == 0
+            && let Some(prop_id) = thickness_prop
+        {
+            let _ = graph.bind_class_property(
+                leaf,
+                ClassPropertyBinding {
+                    prop_id,
+                    required: false,
+                    default_value: default_thickness.clone(),
+                    override_type_constraint: None,
+                },
+            );
+        }
     }
 
-    graph
+    (graph, safe_equiv_candidates)
 }
 
 /// Замеряет полную валидацию `TBoxValidator::validate` (чистый граф и граф с `equivalent_to`)
 /// и построение `OntologyClosure` на 100 000 классах.
 fn bench_tbox_validator_100k(criterion: &mut Criterion) {
-    let graph = build_synthetic_tbox_100k();
+    let (graph, safe_equiv_candidates) = build_synthetic_tbox_100k();
     let mut graph_with_equiv = graph.clone();
-    // Добавляем 20 валидных пар `equivalent_to` на 100K-графе для замера плоской CSR-конденсации.
-    let leaf_ids: Vec<ClassId> = graph_with_equiv
-        .classes()
-        .iter()
-        .rev()
-        .filter(|c| !c.is_frozen() && c.has_attached_rules)
-        .take(40)
-        .map(|c| c.id)
-        .collect();
-    for &[left, right] in leaf_ids.as_chunks::<2>().0 {
+    // Пары `equivalent_to` берутся строго внутри одной безопасной подветки `Wall::level1[2]`.
+    for &[left, right] in safe_equiv_candidates.as_chunks::<2>().0 {
         let _ = graph_with_equiv.add_equivalent_classes(left, right);
+    }
+    // Проверяем валидность обоих графов до замеров без паник.
+    if !TBoxValidator::validate(&graph).is_valid
+        || !TBoxValidator::validate(&graph_with_equiv).is_valid
+    {
+        return;
     }
 
     let mut group = criterion.benchmark_group("tbox_validator");
