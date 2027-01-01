@@ -2,7 +2,6 @@
 //! мягкое удаление без каскада и точка входа для `effective_properties` и `OntologyClosure`.
 
 use rustc_hash::FxHashMap;
-use thiserror::Error;
 
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 pub(crate) use crate::ontology::seed::IndexedStore;
@@ -20,66 +19,8 @@ use crate::ontology::{
 use self::OntologyError as E;
 
 pub use super::OntologyClosure;
+pub use super::error::OntologyError;
 pub use crate::ontology::types::InheritedProperty;
-
-/// Ошибки операций над графом T-Box онтологии и построения его замыкания.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum OntologyError {
-    /// Запрошен несуществующий класс онтологии.
-    #[error("неизвестный класс онтологии: ClassId({})", .0.0)]
-    UnknownClass(ClassId),
-    /// Запрошена несуществующая роль онтологии.
-    #[error("неизвестная роль онтологии: RoleId({})", .0.0)]
-    UnknownRole(RoleId),
-    /// Запрошено несуществующее свойство онтологии.
-    #[error("неизвестное свойство онтологии: PropId({})", .0.0)]
-    UnknownProperty(PropId),
-    /// Запрошена несуществующая связь онтологии.
-    #[error("неизвестная связь онтологии: RelationId({})", .0.0)]
-    UnknownRelation(RelationId),
-    /// Класс с таким машиночитаемым кодом уже зарегистрирован.
-    #[error("дублирующийся код класса онтологии: `{0}`")]
-    DuplicateClassCode(String),
-    /// Роль с таким машиночитаемым кодом уже зарегистрирована.
-    #[error("дублирующийся код роли онтологии: `{0}`")]
-    DuplicateRoleCode(String),
-    /// Свойство с таким машиночитаемым кодом уже зарегистрировано.
-    #[error("дублирующийся код свойства онтологии: `{0}`")]
-    DuplicatePropertyCode(String),
-    /// Связь с таким машиночитаемым кодом уже зарегистрирована.
-    #[error("дублирующийся код связи онтологии: `{0}`")]
-    DuplicateRelationCode(String),
-    /// Попытка удалить или перестроить иерархию замороженного корня Upper Ontology.
-    #[error("запрещена мутация замороженного корня Upper Ontology: ClassId({})", .0.0)]
-    FrozenRootMutation(ClassId),
-    /// Попытка назначить классу более одного основного (`is_primary`) родителя.
-    #[error("класс ClassId({}) уже имеет основного (is_primary) родителя", .0.0)]
-    MultiplePrimaryParents(ClassId),
-    /// Обнаружен цикл в иерархии наследования или эквивалентности классов.
-    #[error("обнаружен цикл наследования с участием ClassId({})", .0.0)]
-    CycleDetected(ClassId),
-    /// Обнаружен цикл в иерархии наследования ролей.
-    #[error("обнаружен цикл наследования ролей с участием {0:?}")]
-    RoleCycleDetected(RoleId),
-    /// Исчерпано плотное 32-битное пространство идентификаторов сущностей T-Box.
-    #[error("исчерпано плотное пространство u32-идентификаторов T-Box")]
-    IdSpaceExhausted,
-    /// Попытка сослаться на мягко удалённый родительский класс.
-    #[error("нельзя ссылаться на удалённый родительский класс {0:?}")]
-    DeletedParent(ClassId),
-    /// Неразрешимый ромбовидный конфликт унаследованного свойства без переопределения.
-    #[error("конфликт PropId({}) на ClassId({})", .prop_id.0, .class_id.0)]
-    DiamondPropertyConflict {
-        /// Класс, на котором возник конфликт наследования.
-        class_id: ClassId,
-        /// Конфликтующее свойство.
-        prop_id: PropId,
-        /// Первый не-доминируемый класс-источник привязки.
-        left_source: ClassId,
-        /// Второй не-доминируемый класс-источник привязки.
-        right_source: ClassId,
-    },
-}
 
 /// Детерминированный граф T-Box онтологии `NormaCore`: хранилища классов, ролей,
 /// свойств и связей, а также карты замороженных корней Upper Ontology и `StandardProps`.
@@ -323,17 +264,73 @@ impl OntologyGraph {
     }
 
     /// Симметрично объявляет классы `a` и `b` попарно непересекающимися (`DisjointWith`).
+    ///
+    /// Отклоняет самодизъюнктность (`a == b`), удалённые классы и мутацию пар `FrozenRoot`.
     pub fn add_disjoint_classes(&mut self, a: ClassId, b: ClassId) -> Result<(), OntologyError> {
-        self.link_pair(a, b, false)
+        let ca = self.class(a).ok_or(E::UnknownClass(a))?;
+        let cb = self.class(b).ok_or(E::UnknownClass(b))?;
+        if a == b {
+            return Err(E::SelfDisjoint(a));
+        }
+        if ca.is_deleted() {
+            return Err(E::DeletedParent(a));
+        }
+        if cb.is_deleted() {
+            return Err(E::DeletedParent(b));
+        }
+        if ca.is_frozen() && cb.is_frozen() {
+            return Err(E::FrozenRootMutation(a));
+        }
+        self.link_pair_raw(a, b, false)
+    }
+
+    /// Объявляет `DisjointWith` без проверок `FrozenRoot`/`SelfDisjoint` (для сидинга и тестов валидатора).
+    pub fn add_disjoint_classes_unchecked(
+        &mut self,
+        a: ClassId,
+        b: ClassId,
+    ) -> Result<(), OntologyError> {
+        self.link_pair_raw(a, b, false)
     }
 
     /// Симметрично объявляет классы `a` и `b` эквивалентными (`EquivalentClasses`).
+    ///
+    /// Защищает замороженные корни (I7), отклоняет удалённые классы и образование циклов DAG.
     pub fn add_equivalent_classes(&mut self, a: ClassId, b: ClassId) -> Result<(), OntologyError> {
-        self.link_pair(a, b, true)
+        let ca = self.class(a).ok_or(E::UnknownClass(a))?;
+        let cb = self.class(b).ok_or(E::UnknownClass(b))?;
+        if a == b {
+            return Ok(());
+        }
+        if ca.is_frozen() {
+            return Err(E::FrozenRootMutation(a));
+        }
+        if cb.is_frozen() {
+            return Err(E::FrozenRootMutation(b));
+        }
+        if ca.is_deleted() {
+            return Err(E::DeletedParent(a));
+        }
+        if cb.is_deleted() {
+            return Err(E::DeletedParent(b));
+        }
+        if reaches_upward(self, a, b) || reaches_upward(self, b, a) {
+            return Err(E::CycleDetected(a));
+        }
+        self.link_pair_raw(a, b, true)
+    }
+
+    /// Объявляет `EquivalentClasses` без проверок циклов/корней (для импорта и негативных тестов).
+    pub fn add_equivalent_classes_unchecked(
+        &mut self,
+        a: ClassId,
+        b: ClassId,
+    ) -> Result<(), OntologyError> {
+        self.link_pair_raw(a, b, true)
     }
 
     /// Вспомогательная симметричная связка двух классов в `disjoint_with` или `equivalent_to`.
-    fn link_pair(&mut self, a: ClassId, b: ClassId, equiv: bool) -> Result<(), OntologyError> {
+    fn link_pair_raw(&mut self, a: ClassId, b: ClassId, equiv: bool) -> Result<(), OntologyError> {
         self.class(a).ok_or(E::UnknownClass(a))?;
         self.class(b).ok_or(E::UnknownClass(b))?;
         if equiv && a == b {

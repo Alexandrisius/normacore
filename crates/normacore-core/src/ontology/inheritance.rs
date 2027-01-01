@@ -77,11 +77,16 @@ pub(super) fn build_plain_ancestors<Id: Copy>(
 ) -> Vec<RoaringBitmap> {
     let mut anc = vec![RoaringBitmap::new(); ids.len()];
     for &u in topo {
-        let mut bm = RoaringBitmap::new();
+        let mut bm = if let Some((&first_p, rest)) = parents_of[u].split_first() {
+            let mut inherited = anc[first_p].clone();
+            for &p in rest {
+                inherited |= &anc[p];
+            }
+            inherited
+        } else {
+            RoaringBitmap::new()
+        };
         bm.insert(raw_of(ids[u]));
-        for &p in &parents_of[u] {
-            bm |= &anc[p];
-        }
         anc[u] = bm;
     }
     anc
@@ -136,7 +141,16 @@ pub(super) fn build_equiv_ancestors(
         }
         comp_anc[c] = bm;
     }
-    let ancestors = (0..n).map(|u| comp_anc[comp_of[u]].clone()).collect();
+    let ancestors = (0..n)
+        .map(|u| {
+            let c = comp_of[u];
+            if members[c].len() == 1 {
+                std::mem::take(&mut comp_anc[c])
+            } else {
+                comp_anc[c].clone()
+            }
+        })
+        .collect();
     Ok((ancestors, equiv_groups))
 }
 
@@ -271,18 +285,10 @@ pub(crate) fn compute_effective_properties(
         build_plain_ancestors(&chain, |id| id.0, &parents_of, &topo)
     };
 
-    // 3. Выбор строго не-доминируемых источников, проверка diamond и монотонное слияние `required`.
+    // 3. Выбор строго не-доминируемых источников, проверка diamond (вкл. `equivalent_to`)
+    //    и монотонное слияние `required` по всем достижимым предкам `entries` (LSP).
     let mut result = Vec::with_capacity(by_prop.len());
     for (prop_id, entries) in by_prop {
-        if let Some(&(src, bind)) = entries.first()
-            && src == class_id
-        {
-            result.push(InheritedProperty {
-                binding: bind.clone(),
-                source_class: src,
-            });
-            continue;
-        }
         let min_srcs: Vec<(ClassId, &ClassPropertyBinding)> = entries
             .iter()
             .copied()
@@ -312,7 +318,7 @@ pub(crate) fn compute_effective_properties(
         }
         if let Some(&(source_class, binding)) = min_srcs.first() {
             let mut merged = binding.clone();
-            merged.required = min_srcs.iter().any(|(_, b)| b.required);
+            merged.required = entries.iter().any(|(_, b)| b.required);
             result.push(InheritedProperty {
                 binding: merged,
                 source_class,

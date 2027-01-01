@@ -2,6 +2,7 @@
 //! детерминированное наследование свойств и предвычисленное замыкание `OntologyClosure` на `RoaringBitmap`.
 
 pub mod closure;
+mod error;
 pub mod graph;
 mod inheritance;
 pub mod roots;

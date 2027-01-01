@@ -267,7 +267,7 @@ pub(crate) fn seed_upper_ontology(graph: &mut OntologyGraph) {
     }
     for &(l, r) in UpperRootKind::default_disjoint_pairs() {
         if let (Some(a), Some(b)) = (graph.root_class_id(l), graph.root_class_id(r)) {
-            let _ = graph.add_disjoint_classes(a, b);
+            let _ = graph.add_disjoint_classes_unchecked(a, b);
         }
     }
     for &role in UpperRoleKind::all() {

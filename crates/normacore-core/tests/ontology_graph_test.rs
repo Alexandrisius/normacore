@@ -1182,7 +1182,11 @@ fn closure_detects_direct_self_long_and_equivalence_cycles() {
         }],
     ));
     g_eq.add_class_unchecked(raw_class(eq3, "Z".to_owned(), Vec::new()));
-    g_eq.add_equivalent_classes(eq1, eq3).unwrap();
+    assert_eq!(
+        g_eq.add_equivalent_classes(eq1, eq3),
+        Err(OntologyError::CycleDetected(eq1))
+    );
+    g_eq.add_equivalent_classes_unchecked(eq1, eq3).unwrap();
     assert!(matches!(
         g_eq.build_closure(),
         Err(OntologyError::CycleDetected(_))
@@ -2489,7 +2493,11 @@ fn effective_properties_with_equivalences_cycle_and_dual_primary_edges() {
         }],
     ));
     g_cyc.add_class_unchecked(raw_class(c3, "C3".to_owned(), Vec::new()));
-    g_cyc.add_equivalent_classes(c1, c3).unwrap();
+    assert_eq!(
+        g_cyc.add_equivalent_classes(c1, c3),
+        Err(OntologyError::CycleDetected(c1))
+    );
+    g_cyc.add_equivalent_classes_unchecked(c1, c3).unwrap();
     assert!(matches!(
         g_cyc.effective_properties(c1),
         Err(OntologyError::CycleDetected(_))
@@ -4485,4 +4493,243 @@ proptest! {
             prop_assert_eq!(resolved[0].source_class, b_normal);
         }
     }
+}
+
+/// Проверяет симметрию `effective_properties(A) == effective_properties(B)` при конфликте `equivalent_to`
+/// и сохранение монотонности `required = true` (LSP) при переопределении `default_value` на потомке и внуке.
+#[test]
+fn effective_properties_equivalence_symmetry_and_lsp_required_monotonicity() {
+    let mut g = OntologyGraph::empty();
+    let prop = g
+        .add_property(
+            "p_lsp",
+            "Обязательное свойство",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            None,
+        )
+        .unwrap();
+
+    // 1. Симметрия конфликта `A ≡ B`: и на `A`, и на `B`, и на потомке `ChildOfA` — `DiamondPropertyConflict`.
+    let cls_a = g
+        .add_class("EqA", "Экв А", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let cls_b = g
+        .add_class("EqB", "Экв Б", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let child_a = g
+        .add_class(
+            "ChildOfA",
+            "Потомок А",
+            UpperRootKind::Wall,
+            Some(cls_a),
+            false,
+        )
+        .unwrap();
+    g.add_equivalent_classes(cls_a, cls_b).unwrap();
+    g.bind_class_property(
+        cls_a,
+        ClassPropertyBinding {
+            prop_id: prop,
+            required: false,
+            default_value: Some(PropertyValue::Int(10)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    g.bind_class_property(
+        cls_b,
+        ClassPropertyBinding {
+            prop_id: prop,
+            required: true,
+            default_value: Some(PropertyValue::Int(20)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        g.effective_properties(cls_a),
+        Err(OntologyError::DiamondPropertyConflict { class_id, prop_id, .. })
+            if class_id == cls_a && prop_id == prop
+    ));
+    assert!(matches!(
+        g.effective_properties(cls_b),
+        Err(OntologyError::DiamondPropertyConflict { class_id, prop_id, .. })
+            if class_id == cls_b && prop_id == prop
+    ));
+    assert!(matches!(
+        g.effective_properties(child_a),
+        Err(OntologyError::DiamondPropertyConflict { class_id, prop_id, .. })
+            if class_id == child_a && prop_id == prop
+    ));
+
+    // 2. Монотонность `required = true` (LSP) по цепочке `Parent -> Child -> GrandChild`.
+    let parent = g
+        .add_class("LspParent", "Предок", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let child = g
+        .add_class(
+            "LspChild",
+            "Потомок",
+            UpperRootKind::Wall,
+            Some(parent),
+            false,
+        )
+        .unwrap();
+    let grand = g
+        .add_class("LspGrand", "Внук", UpperRootKind::Wall, Some(child), false)
+        .unwrap();
+    g.bind_class_property(
+        parent,
+        ClassPropertyBinding {
+            prop_id: prop,
+            required: true,
+            default_value: Some(PropertyValue::Int(1)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    g.bind_class_property(
+        child,
+        ClassPropertyBinding {
+            prop_id: prop,
+            required: false,
+            default_value: Some(PropertyValue::Int(2)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    let eff_child = g.effective_properties(child).unwrap();
+    let eff_grand = g.effective_properties(grand).unwrap();
+    assert!(eff_child[0].binding.required);
+    assert_eq!(
+        eff_child[0].binding.default_value,
+        Some(PropertyValue::Int(2))
+    );
+    assert!(eff_grand[0].binding.required);
+    assert_eq!(
+        eff_grand[0].binding.default_value,
+        Some(PropertyValue::Int(2))
+    );
+}
+
+/// Проверяет защиту `FrozenRoot`, `Deleted`, циклов и самодизъюнктности в `add_equivalent_classes` / `add_disjoint_classes`.
+#[test]
+fn ontology_graph_guards_equivalent_and_disjoint_mutations() {
+    let mut g = OntologyGraph::with_upper_ontology();
+    let wall = g.root_class_id(UpperRootKind::Wall).unwrap();
+    let space = g.root_class_id(UpperRootKind::Space).unwrap();
+    let custom = g
+        .add_class(
+            "CustomSpace",
+            "Помещение",
+            UpperRootKind::Space,
+            Some(space),
+            false,
+        )
+        .unwrap();
+    let doomed = g
+        .add_class(
+            "Doomed",
+            "Удаляемый",
+            UpperRootKind::Wall,
+            Some(wall),
+            false,
+        )
+        .unwrap();
+    g.soft_delete_class(doomed).unwrap();
+
+    // Запрет привязки `equivalent_to` к замороженным корням и удалённым классам.
+    assert_eq!(
+        g.add_equivalent_classes(wall, custom),
+        Err(OntologyError::FrozenRootMutation(wall))
+    );
+    assert_eq!(
+        g.add_equivalent_classes(custom, wall),
+        Err(OntologyError::FrozenRootMutation(wall))
+    );
+    assert_eq!(
+        g.add_equivalent_classes(custom, doomed),
+        Err(OntologyError::DeletedParent(doomed))
+    );
+
+    // Запрет самодизъюнктности, удалённых классов и пар `FrozenRoot` в `add_disjoint_classes`.
+    assert_eq!(
+        g.add_disjoint_classes(custom, custom),
+        Err(OntologyError::SelfDisjoint(custom))
+    );
+    assert_eq!(
+        g.add_disjoint_classes(wall, space),
+        Err(OntologyError::FrozenRootMutation(wall))
+    );
+    assert_eq!(
+        g.add_disjoint_classes(custom, doomed),
+        Err(OntologyError::DeletedParent(doomed))
+    );
+}
+
+/// Проверяет Fail-Closed для неизвестных/удалённых `class_id` в `is_hard_consistent`/`is_plausible`
+/// и доминирование `TypeError` над `MissingProperty` при одном отсутствующем операнде в `PropComparison`.
+#[test]
+fn axiom_library_fail_closed_unknown_class_and_half_missing_type_error() {
+    let mut g = OntologyGraph::with_upper_ontology();
+    let space = g.root_class_id(UpperRootKind::Space).unwrap();
+    let temp_cls = g
+        .add_class(
+            "TempSpace",
+            "Временное",
+            UpperRootKind::Space,
+            Some(space),
+            false,
+        )
+        .unwrap();
+    g.soft_delete_class(temp_cls).unwrap();
+    let closure = g.build_closure().unwrap();
+    let lib = AxiomLibrary::with_standard_building_axioms(&g);
+
+    // Неизвестный и удалённый классы обязаны давать `false` (Fail-Closed).
+    let unknown_inst = InstanceSnapshot {
+        class_id: ClassId(999_999),
+        roles: Vec::new(),
+        properties: BTreeMap::new(),
+    };
+    let deleted_inst = InstanceSnapshot {
+        class_id: temp_cls,
+        roles: Vec::new(),
+        properties: BTreeMap::new(),
+    };
+    assert!(!lib.is_hard_consistent(&unknown_inst, &closure));
+    assert!(!lib.is_plausible(&unknown_inst, &closure));
+    assert!(!lib.is_hard_consistent(&deleted_inst, &closure));
+    assert!(!lib.is_plausible(&deleted_inst, &closure));
+
+    // В `PropComparison` с одним отсутствующим свойством недопустимый тип присутствующего даёт `TypeError`.
+    let p_left = PropId(1);
+    let p_right = PropId(2);
+    let mut props = BTreeMap::new();
+    props.insert(p_left, PropertyValue::Bool(true));
+    let inst = InstanceSnapshot {
+        class_id: space,
+        roles: Vec::new(),
+        properties: props,
+    };
+    let lt_expr = AxiomExpr::PropComparison {
+        left: p_left,
+        op: AxiomCmpOp::Lt,
+        right: p_right,
+    };
+    let eq_expr = AxiomExpr::PropComparison {
+        left: p_left,
+        op: AxiomCmpOp::Eq,
+        right: p_right,
+    };
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&lt_expr, &inst, &closure),
+        AxiomEvalStatus::TypeError
+    );
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&eq_expr, &inst, &closure),
+        AxiomEvalStatus::MissingProperty
+    );
 }

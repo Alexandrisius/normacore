@@ -10,4 +10,4 @@
 - **`units`:** 24 физические размерности СИ (`PhysicalQuantity`), строительные единицы (`UnitOfMeasure`) и точная рациональная аффинная конвертация (`convert_exact`, вкл. `°C ↔ K ↔ °F` и линейный `TemperatureDelta`).
 - **`context`:** контекст проекта (`ProjectContextData`) и площадки (`SiteContextData`) строго без `f64`.
 - **`ontology`:** замороженная Upper Ontology (42 корня классов, 10 базовых ролей, встроенные `DisjointWith`, 11 стандартных `StandardProps`), полииерархия DAG, `MeasurementMethod` против омонимов, non-cascading `soft_delete_class` (`Orphan` + переназначение `is_primary`), детерминированное diamond-наследование с детекцией конфликтов и предвычисленное `OntologyClosure` на `RoaringBitmap`.
-- **`axioms`:** двухслойная библиотека аксиом $C_{\text{hard}}(x)$ и $C_{\text{plausible}}(x)$ (`AxiomLibrary`) с 3-значной оценкой Клини $K_3$ для фильтрации вырожденных контрпримеров Z3.
+- **`axioms`:** двухслойная библиотека аксиом $C_{\text{hard}}(x)$ и $C_{\text{plausible}}(x)$ (`AxiomLibrary`) со строгой логикой `K_3 + Err` (`Satisfied | Violated | MissingProperty | TypeError`, Fail-Closed) для фильтрации вырожденных контрпримеров Z3.

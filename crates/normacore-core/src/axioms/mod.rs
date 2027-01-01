@@ -262,20 +262,26 @@ impl AxiomLibrary {
             .collect()
     }
 
-    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` не нарушена (`Violated`)
-    /// и не завершилась ошибкой типа (`TypeError`, принцип Fail-Closed).
+    /// Возвращает `true`, если `inst.class_id` активен в `OntologyClosure` и ни одна применимая
+    /// аксиома `C_hard` не нарушена (`Violated`) и не завершилась ошибкой типа (`TypeError`, Fail-Closed).
     #[must_use]
     pub fn is_hard_consistent(&self, inst: &InstanceSnapshot, cl: &OntologyClosure) -> bool {
+        if cl.ancestors_of(inst.class_id).is_none() {
+            return false;
+        }
         self.axioms
             .iter()
             .filter(|a| a.layer == AxiomLayer::Hard)
             .all(|a| is_non_failing_status(Self::evaluate_axiom(a, inst, cl)))
     }
 
-    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` и `C_plausible` не нарушена
-    /// (`Violated`) и не завершилась ошибкой типа (`TypeError`, принцип Fail-Closed).
+    /// Возвращает `true`, если `inst.class_id` активен в `OntologyClosure` и ни одна применимая
+    /// аксиома `C_hard` и `C_plausible` не нарушена (`Violated`) и не дала `TypeError` (Fail-Closed).
     #[must_use]
     pub fn is_plausible(&self, inst: &InstanceSnapshot, cl: &OntologyClosure) -> bool {
+        if cl.ancestors_of(inst.class_id).is_none() {
+            return false;
+        }
         self.axioms
             .iter()
             .all(|a| is_non_failing_status(Self::evaluate_axiom(a, inst, cl)))
@@ -313,9 +319,17 @@ fn evaluate_expr_depth(
                 T
             }
         }),
-        E::PropComparison { left, op, right } => prop(left)
-            .zip(prop(right))
-            .map_or(M, |(l, r)| compare_values(l, *op, r).map_or(T, st)),
+        E::PropComparison { left, op, right } => match (prop(left), prop(right)) {
+            (Some(l), Some(r)) => compare_values(l, *op, r).map_or(T, st),
+            (Some(v), None) | (None, Some(v)) => {
+                if value_supports_cmp(v, *op) {
+                    M
+                } else {
+                    T
+                }
+            }
+            (None, None) => M,
+        },
         E::HasRole(r) => st(has_role(instance, *r, closure)),
         E::InClass(c) => st(sub(*c)),
         E::DisjointClasses(l, r) => st(!(sub(*l) && sub(*r))),
@@ -415,6 +429,21 @@ const fn cmp_eq_only(op: AxiomCmpOp, is_equal: bool) -> Option<bool> {
         AxiomCmpOp::Eq => Some(is_equal),
         AxiomCmpOp::Ne => Some(!is_equal),
         AxiomCmpOp::Lt | AxiomCmpOp::Le | AxiomCmpOp::Gt | AxiomCmpOp::Ge => None,
+    }
+}
+
+/// Проверяет, совместим ли тип одиночного значения `PropertyValue` с оператором `AxiomCmpOp`
+/// (для доминирования `TypeError` над `MissingProperty` при отсутствии второго операнда).
+const fn value_supports_cmp(value: &PropertyValue, op: AxiomCmpOp) -> bool {
+    use PropertyValue as PV;
+    match value {
+        PV::Rational(_) | PV::Int(_) | PV::Date(_) => true,
+        PV::Bool(_) | PV::String(_) | PV::Enum(_) => matches!(op, AxiomCmpOp::Eq | AxiomCmpOp::Ne),
+        PV::Range { .. }
+        | PV::Array(_)
+        | PV::Struct(_)
+        | PV::FireRating(_)
+        | PV::MaterialLayers(_) => false,
     }
 }
 
