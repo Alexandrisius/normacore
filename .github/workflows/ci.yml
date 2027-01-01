@@ -45,7 +45,7 @@ jobs:
           else
             FILES=$(git diff --name-only "${BEFORE_SHA}..HEAD")
           fi
-          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|deny\.toml|golden-datasets/|\.github/workflows/ci\.yml)'; then
+          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|deny\.toml|clippy\.toml|golden-datasets/|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -74,8 +74,8 @@ jobs:
             dir . --config .gitleaks.toml --redact --verbose
       - name: Запрет публикации local-data/ и приватных IFC
         run: node scripts/guard-local-only.mjs --tracked
-      - name: Бюджет размеров AGENTS.md и процессных доков
-        run: node scripts/docs-budget.mjs
+      - name: Бюджет размеров AGENTS.md, навыков и тесты стража
+        run: node scripts/docs-budget.mjs && node --test scripts/docs-budget.test.mjs
 
   # Параллельная ветка 1: статика Rust (rustfmt, clippy, cargo-deny).
   rust-lint:
@@ -97,7 +97,7 @@ jobs:
       - name: Аудит лицензий и банов (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
 
   # Параллельная ветка 2: тесты Rust workspace (вкл. Z3 formal и DRT).
   rust-test:

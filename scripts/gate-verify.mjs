@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Быстрый scoped-гейт NormaCore (`pnpm gate:verify`) со штампом на точный HEAD.
- * Автоматически определяет затронутые крейты по `git diff` и гоняет clippy/test
- * только по ним (полный `--workspace` — при правке корня `Cargo.toml`/`normacore-core` или `--full`).
+ * Автоматически определяет затронутые крейты по `git diff`, проверяет компиляцию всего
+ * workspace (`cargo check --workspace --all-targets`) и гоняет clippy/test по затронутым крейтам
+ * (полный `--workspace` — при правке корня `Cargo.toml`/`clippy.toml`/`normacore-core` или `--full`).
  * Субагент `nc-code-reviewer` сверяет штамп за <1 сек через `--check`.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -11,7 +12,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 const STAMP_FILE = 'normacore-gate-stamp.json';
-const STAMP_VERSION = 2;
+const STAMP_VERSION = 3;
 
 /** Выполняет read-only git-команду. */
 function git(args) {
@@ -23,29 +24,80 @@ function getStampPath() {
   return path.resolve(git(['rev-parse', '--git-dir']), STAMP_FILE);
 }
 
-/** Определяет затронутые крейты относительно `main` (или `null`, если нужен полный `--workspace`). */
-function detectTouchedCrates(forceFull) {
-  if (forceFull || !fs.existsSync('.git')) return null;
+/** Выбирает базу сравнения (`origin/main` если существует, иначе локальный `main`). */
+function resolveBaseRef() {
+  for (const candidate of ['origin/main', 'main']) {
+    const res = spawnSync('git', ['rev-parse', '--verify', '--quiet', candidate], { stdio: 'ignore' });
+    if (res.status === 0) return candidate;
+  }
+  return 'main';
+}
+
+/** Возвращает список изменённых файлов относительно базы (включая рабочее дерево). */
+function getChangedFiles() {
+  if (!fs.existsSync('.git')) return null;
   try {
+    const base = resolveBaseRef();
     const raw = execFileSync(
       'git',
-      ['-c', 'core.quotepath=false', 'diff', '-z', '--name-only', 'main'],
+      ['-c', 'core.quotepath=false', 'diff', '-z', '--name-only', base],
       { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
     );
-    const files = raw.split('\0').filter(Boolean);
-    if (files.length === 0) return null;
-    if (files.some((f) => f === 'Cargo.toml' || f === 'Cargo.lock' || f.startsWith('crates/normacore-core/'))) {
-      return null;
-    }
-    const crates = new Set();
-    for (const f of files) {
-      const m = f.match(/^crates\/([^/]+)\//);
-      if (m) crates.add(m[1]);
-    }
-    return crates.size > 0 ? [...crates].sort() : [];
+    return raw.split('\0').filter(Boolean);
   } catch {
     return null;
   }
+}
+
+/** Прямые обратные зависимости крейтов по DAG (`docs/architecture/modules.md`) для scoped-тестов. */
+const REVERSE_DAG = {
+  'normacore-geo': ['normacore-engine'],
+  'normacore-dsl': ['normacore-engine', 'normacore-formal'],
+  'normacore-engine': ['normacore-formal'],
+  'normacore-formal': ['normacore-ai'],
+};
+
+/** Определяет затронутые крейты (`null` = полный `--workspace`, `[]` = Rust не затронут). */
+function detectScope(files, forceFull) {
+  if (forceFull || files === null || files.length === 0) {
+    return { touchedCrates: null, needDeny: true };
+  }
+  const needDeny = files.some((f) => f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || f === 'Cargo.lock' || f === 'deny.toml');
+  if (
+    files.some(
+      (f) =>
+        f === 'Cargo.toml' ||
+        f === 'Cargo.lock' ||
+        f === 'clippy.toml' ||
+        f.startsWith('crates/normacore-core/') ||
+        f.startsWith('golden-datasets/'),
+    )
+  ) {
+    return { touchedCrates: null, needDeny };
+  }
+  const crates = new Set();
+  for (const f of files) {
+    const m = f.match(/^crates\/([^/]+)\//);
+    if (m) crates.add(m[1]);
+  }
+  // Транзитивно добавляем зависимые библиотечные крейты по DAG, чтобы ловить семантические регрессии и DRT.
+  const queue = [...crates];
+  while (queue.length > 0) {
+    const curr = queue.pop();
+    for (const dep of REVERSE_DAG[curr] ?? []) {
+      if (!crates.has(dep)) {
+        crates.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  return { touchedCrates: crates.size > 0 ? [...crates].sort() : [], needDeny };
+}
+
+/** Проверяет доступность `cargo-deny` в PATH. */
+function hasCargoDeny() {
+  const res = spawnSync('cargo', ['deny', '--version'], { stdio: 'ignore', shell: false });
+  return res.status === 0;
 }
 
 /** Запускает шаг плана и возвращает результат с длительностью. */
@@ -64,13 +116,27 @@ function runStep(step) {
 }
 
 /** Формирует минимально достаточный набор проверок по затронутым слоям. */
-function buildSteps(touchedCrates) {
+function buildSteps({ touchedCrates, needDeny }) {
   const steps = [
     { id: 'guard-local', label: 'Защита local-data/ и приватных IFC', cmd: process.execPath, args: ['scripts/guard-local-only.mjs', '--tracked'] },
     { id: 'docs-budget', label: 'Бюджет размеров системных доков', cmd: process.execPath, args: ['scripts/docs-budget.mjs'] },
+    { id: 'docs-budget-test', label: 'Тесты стража документации', cmd: process.execPath, args: ['--test', 'scripts/docs-budget.test.mjs'] },
   ];
 
-  // Если Rust-файлы не затронуты (docs-only / scripts), не тратим время на cargo.
+  if (needDeny) {
+    if (hasCargoDeny()) {
+      steps.push({
+        id: 'cargo-deny',
+        label: 'Аудит лицензий и банов (cargo-deny)',
+        cmd: 'cargo',
+        args: ['deny', 'check', 'licenses', 'bans', 'sources'],
+      });
+    } else {
+      console.warn('⚠️  cargo-deny не найден в PATH — шаг cargo-deny будет проверен в CI.');
+    }
+  }
+
+  // Если Rust-файлы не затронуты (docs-only / scripts / deny-only), не тратим время на cargo clippy/test.
   if (Array.isArray(touchedCrates) && touchedCrates.length === 0) {
     return steps;
   }
@@ -78,8 +144,19 @@ function buildSteps(touchedCrates) {
   const pkgArgs = touchedCrates ? touchedCrates.flatMap((c) => ['-p', c]) : ['--workspace'];
   const scopeLabel = touchedCrates ? touchedCrates.join(', ') : 'весь workspace';
 
+  steps.push({ id: 'rust-fmt', label: 'Форматирование Rust (cargo fmt)', cmd: 'cargo', args: ['fmt', '--all', '--', '--check'] });
+
+  // При scoped-прогоне проверяем компиляцию всего workspace, чтобы не сломать зависимые крейты по DAG.
+  if (touchedCrates) {
+    steps.push({
+      id: 'rust-check-ws',
+      label: 'Проверка компиляции всех крейтов (DAG)',
+      cmd: 'cargo',
+      args: ['check', '--workspace', '--all-targets'],
+    });
+  }
+
   steps.push(
-    { id: 'rust-fmt', label: 'Форматирование Rust (cargo fmt)', cmd: 'cargo', args: ['fmt', '--all', '--', '--check'] },
     { id: 'rust-clippy', label: `Линтер Rust (${scopeLabel})`, cmd: 'cargo', args: ['clippy', ...pkgArgs, '--all-targets', '--', '-D', 'warnings'] },
     { id: 'rust-test', label: `Тесты Rust (${scopeLabel})`, cmd: 'cargo', args: ['test', ...pkgArgs] },
   );
@@ -91,11 +168,12 @@ function main() {
   const isCheck = process.argv.includes('--check');
   const isPlan = process.argv.includes('--plan');
   const forceFull = process.argv.includes('--full');
-  const touchedCrates = detectTouchedCrates(forceFull);
-  const steps = buildSteps(touchedCrates);
+  const scope = detectScope(getChangedFiles(), forceFull);
+  const steps = buildSteps(scope);
 
   if (isPlan) {
-    console.log(`План pnpm gate:verify (scope: ${touchedCrates ? (touchedCrates.join(', ') || 'docs/scripts only') : 'full workspace'}):`);
+    const label = scope.touchedCrates ? (scope.touchedCrates.join(', ') || 'docs/scripts only') : 'full workspace';
+    console.log(`План pnpm gate:verify (scope: ${label}):`);
     for (const s of steps) console.log(`  - [${s.id}] ${s.label}`);
     return;
   }
@@ -115,7 +193,7 @@ function main() {
     const headSha = git(['rev-parse', 'HEAD']);
     const treeSha = git(['rev-parse', 'HEAD^{tree}']);
     const isClean = git(['status', '--porcelain']) === '';
-    if (!isClean || stamp.commitSha !== headSha || stamp.treeSha !== treeSha || !stamp.allPassed) {
+    if (!isClean || stamp.version !== STAMP_VERSION || stamp.commitSha !== headSha || stamp.treeSha !== treeSha || !stamp.allPassed) {
       console.error('❌ Штамп устарел или рабочее дерево не чистое — перепрогони `pnpm gate:verify`.');
       process.exit(1);
     }

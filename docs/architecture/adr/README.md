@@ -11,3 +11,4 @@
 
 ## Индекс
 - [0001-rust-monolith-and-clean-slate.md](0001-rust-monolith-and-clean-slate.md) — Чистый старт NormaCore на едином Rust-бэкенде, Typed Core IR (Rust VM + Z3) и открытой модели Apache-2.0.
+- [0002-mega-bim-federation-and-out-of-core.md](0002-mega-bim-federation-and-out-of-core.md) — Федерация мега-BIM (1–3M элементов, 50–100M параметров), 3-уровневая точная геометрия без грубой фасетизации, safe `pread` + адаптивный LRU, Sparse Typed CSC, ClashMatrix и граница A-Box вне PG18.

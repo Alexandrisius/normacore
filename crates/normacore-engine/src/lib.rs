@@ -1,5 +1,5 @@
 //! Высокопроизводительная виртуальная машина исполнения правил (`Rule VM`).
-//! Использует Witness Inverted Index, SoA-колонки, `rayon` и инвертированные R-tree джойны.
+//! Использует Sparse Typed CSC (`RoaringBitmap` + `ScaledI64`), sound `RuleSelector` pushdown, `ExactRational`, `rayon` и `ClashMatrix`.
 
 use normacore_core::ComplianceStatus;
 use normacore_dsl::RuleHeader;

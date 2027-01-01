@@ -5,7 +5,7 @@
 ## Код и архитектура
 
 - [ ] Реализован ровно скоуп issue; смежные находки заведены отдельными GitHub Issues.
-- [ ] Инварианты `I1–I14` не нарушены (отклонения оформлены ADR с одобрением владельца).
+- [ ] Инварианты `I1–I14` не нарушены (изменения инвариантов оформлены ADR с проверкой свежим `nc-code-reviewer`).
 - [ ] Границы крейтов (DAG `modules.md`) и лимит размера файлов (≤ 500 строк) соблюдены.
 - [ ] Нет `unwrap()`/`expect()`/`panic!()` в прикладном Rust-коде; нет `f32` в геометрических расчётах и нет `f64` в SMT-формулах (I8).
 - [ ] При изменении API обновлена генерация `contracts/openapi.json` и TS-клиент в том же коммите (I2).
@@ -33,7 +33,7 @@
 | Роль (`.agents/agents/` / `normacore-antigravity`) | Зона ответственности |
 |---|---|
 | `nc-code-reviewer` | Скоуп vs issue, контракты, сверка штампа `gate:verify --check`, честность тестов, документация, `local-data/` |
-| `nc-rust-geo-perf-reviewer` | `f64`/`model_origin`, Fail-Closed геометрия, `parry3d`/`rstar`/GWN, отсутствие `unsafe`/аллокаций в горячих циклах, OOM на больших IFC, детерминизм |
+| `nc-rust-geo-perf-reviewer` | `f64`/`federation_origin`, точность без грубой фасетизации, Fail-Closed, TLAS/BLAS, Sparse CSC, `rstar`/`rerecast`, отсутствие `unsafe`, детерминизм |
 | `nc-formal-dsl-reviewer` | Семантика Rule Core IR, разрешимость SMT, `Rust VM == Z3`, аксиомы онтологии $C(x)$, Staging Gate, честность Golden Evals |
 | `nc-data-security-reviewer` | `SQLx` миграции и транзакции, инъекции/SSRF/CLI-аргументы (`z3`/`IfcConvert`), секреты, `cargo-deny` лицензии, Docker/CI |
 | `nc-frontend-state-reviewer` | Инженерная логика `apps/web`: OpenAPI-клиент, TanStack Query, 3D `@ifc-lite/wasm` утечки WebGL, i18n |

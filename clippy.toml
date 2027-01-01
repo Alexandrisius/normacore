@@ -1,0 +1,5 @@
+# Конфигурация Clippy для NormaCore:
+# В прикладном коде unwrap/expect/panic запрещены (Cargo.toml), а в unit/integration тестах разрешены (DoD).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

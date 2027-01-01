@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Alexandrisius/normacore"
-rust-version = "1.88"
+rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
@@ -40,3 +40,12 @@ panic = "deny"
 todo = "warn"
 unimplemented = "deny"
 module_name_repetitions = "allow"
+# Документирование ошибок/паник и длина функций не должны тормозить геометрическое ядро;
+# сужающие касты (cast_possible_truncation/sign_loss/wrap) оставлены включёнными для защиты I8.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+# Оптимизация зависимостей в dev/test профиле (test наследует dev и делит с ним target-кэш).
+[profile.dev.package."*"]
+opt-level = 2

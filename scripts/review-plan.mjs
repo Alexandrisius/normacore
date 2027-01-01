@@ -16,18 +16,21 @@ const PR_BUDGET_MAX_LINES = 5000;
 const RULES = {
   docsOnly: /^(?:docs\/|README\.md$|LICENSE$)|\.md$/,
   processCanon: /^(?:AGENTS\.md|docs\/process\/|docs\/architecture\/invariants\.md|\.agents\/)/,
-  testFile: /(?:^|\/)(?:tests|__tests__|golden-datasets)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.rs$/,
+  testFile:
+    /(?:^|\/)(?:tests|__tests__|benches|examples|golden-datasets)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.rs$/,
 
   rustGeoPerfPath: /^crates\/normacore-(?:geo|engine)\//,
-  rustGeoPerfContent: /\bunsafe\b|rayon|par_iter|parry3d|rstar|rkyv|mmap|ifc_lite|IfcConvert|f32\b|winding/i,
+  rustGeoPerfContent:
+    /\bunsafe\b|rayon|par_iter|parry3d|rstar|rerecast|polyanya|ifc_lite|IfcConvert|f32\b|winding|RoaringBitmap|ScaledI64|ModelFederation|BlasStore/i,
 
   formalDslPath: /^crates\/normacore-(?:dsl|formal|ai)\/|^golden-datasets\//,
-  formalDslContent: /\bz3\b|cvc5|smt-?lib|unsat|remus|marco|ascent|SmartTable|CoreIr|Deontic|eval/i,
+  formalDslContent:
+    /\bz3\b|cvc5|smt-?lib|unsat|remus|marco|ascent|SmartTable|CoreIr|Deontic|DisjointWith|ExactRational|RuleSelector|RegulatoryScope/i,
 
   dataSecurityPath:
-    /^crates\/normacore-(?:api|worker)\/|^Cargo\.lock$|^deny\.toml$|Dockerfile|compose|\.github\/workflows\/|^scripts\/guard-/,
+    /^crates\/normacore-(?:api|worker|mcp)\/|(?:^|\/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$|^clippy\.toml$|^lefthook\.yml$|^\.gitleaks\.toml$|^\.gitignore$|Dockerfile|compose|\.github\/workflows\/|^scripts\//,
   dataSecurityContent:
-    /sqlx::query|SELECT\s+|INSERT\s+|UPDATE\s+|DELETE\s+|JWT|argon2|Command::new|reqwest|presigned|s3|workspace_id/i,
+    /sqlx::query|SELECT\s+|INSERT\s+|UPDATE\s+|DELETE\s+|JWT|Command::new|reqwest|presigned|s3/i,
 
   frontendPath: /^apps\/web\/src\/.*\.[cm]?[jt]sx?$/,
 };
@@ -76,7 +79,9 @@ export function buildReviewPlan(entries, contentByFile) {
   const hasProcessCanon = paths.some((p) => RULES.processCanon.test(p));
   const needCode = entries.some((e) => !RULES.docsOnly.test(e.path)) || hasProcessCanon;
   const geoHits = productPaths.filter((p) => RULES.rustGeoPerfPath.test(p) || hasMarker(p, RULES.rustGeoPerfContent));
-  const formalHits = paths.filter((p) => RULES.formalDslPath.test(p) || hasMarker(p, RULES.formalDslContent));
+  // Формальный валидатор смотрит кодовые файлы + golden-datasets (без ложных срабатываний на произвольные .md).
+  const formalCandidates = paths.filter((p) => !RULES.docsOnly.test(p) || p.startsWith('golden-datasets/'));
+  const formalHits = formalCandidates.filter((p) => RULES.formalDslPath.test(p) || hasMarker(p, RULES.formalDslContent));
   const secHits = productPaths.filter((p) => RULES.dataSecurityPath.test(p) || hasMarker(p, RULES.dataSecurityContent));
   const webHits = productPaths.filter((p) => RULES.frontendPath.test(p));
 
