@@ -290,16 +290,17 @@ impl EvalContext for MapEvalContext {
         let Some(rec) = self.entities.get(&id) else {
             return Ev::Missing;
         };
+        let mut req_container: Option<EntityId> = None;
         let mut cands: Vec<EntityId> = if let Some(rel) = via {
-            let mut linked = rec.relations.get(&rel).cloned().unwrap_or_default();
-            if sc != Ag::PerFederation
-                && let Some(c) = self.effective_container(id, rec, sc)
-            {
-                linked.retain(|k| {
-                    self.entities
-                        .get(k)
-                        .is_none_or(|t| Self::container_field(t, sc).is_none_or(|x| x == c))
-                });
+            let linked = rec.relations.get(&rel).cloned().unwrap_or_default();
+            if linked.is_empty() {
+                return Ev::Ok(Vec::new());
+            }
+            if sc != Ag::PerFederation {
+                let Some(c) = self.effective_container(id, rec, sc) else {
+                    return Ev::Missing;
+                };
+                req_container = Some(c);
             }
             linked
         } else if sc == Ag::PerFederation {
@@ -318,7 +319,20 @@ impl EvalContext for MapEvalContext {
         let mut matched = Vec::with_capacity(cands.len());
         for cid in cands {
             match self.matches_subject_scope(cid, target) {
-                Ev::Ok(true) => matched.push(cid),
+                Ev::Ok(true) => {
+                    if let Some(c) = req_container {
+                        let Some(target_rec) = self.entities.get(&cid) else {
+                            return Ev::Missing;
+                        };
+                        match Self::container_field(target_rec, sc) {
+                            Some(tc) if tc == c => matched.push(cid),
+                            Some(_) => {}
+                            None => return Ev::Missing,
+                        }
+                    } else {
+                        matched.push(cid);
+                    }
+                }
                 Ev::Ok(false) => {}
                 Ev::Missing => return Ev::Missing,
                 Ev::Err(e) => return Ev::Err(e),

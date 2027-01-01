@@ -5865,6 +5865,756 @@ fn aggregate_nested_var_env_outer_inner_and_shadowing() {
 }
 
 // ============================================================================
+// Группа E2: регрессия PR 2B-2 Wave 2 (I9 group_by, канонизация, K_3, OOM/DoS)
+// ============================================================================
+
+/// Возводит `2` в степень `exp` в `ExactRational` бинарным возведением в степень.
+fn pow2_rational(mut exp: u32) -> ExactRational {
+    let mut base = rat(2);
+    let mut acc = rat(1);
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = &acc * &base;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = &base * &base;
+        }
+    }
+    acc
+}
+
+/// Строит глубокое дерево сложений из `n` слагаемых `1 + 1 + ...` для проверки раннего выхода по `Err`.
+fn wide_add_chain(n: usize) -> Expr {
+    let mut e = Expr::Literal(LiteralValue::Int(1));
+    for _ in 0..n {
+        e = bin(BinaryOp::Add, e, Expr::Literal(LiteralValue::Int(1)));
+    }
+    e
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn group_by_numeric_equivalence_with_typecheck_and_derived_layers() {
+    // Строим реальный T-Box, который проходит `typecheck_package`, а `evaluate_derived_layers`
+    // записывает на `e1..e4` разные варианты `RuntimeValue` одного безразмерного значения `1`:
+    // `Int(1)`, `Rational(1/1)`, `Quantity(100%, Dimensionless)`, `Quantity(1000‰, Slope)`.
+    let mut g = OntologyGraph::with_upper_ontology();
+    let space = g.root_class_id(UpperRootKind::Space).expect("Space");
+    let (p_mode, p_flag, p_grp) = (PropId(950), PropId(951), PropId(952));
+    for (id, code, label, vt, derived) in [
+        (
+            p_mode,
+            "grp_mode_t",
+            "Режим",
+            PropertyType::ScalarInt,
+            false,
+        ),
+        (
+            p_flag,
+            "grp_flag_t",
+            "Флаг",
+            PropertyType::ScalarBool,
+            false,
+        ),
+        (
+            p_grp,
+            "grp_key_t",
+            "Ключ группы",
+            PropertyType::ScalarQuantity {
+                quantity: PhysicalQuantity::Dimensionless,
+                canonical_unit: UnitOfMeasure::Ratio,
+            },
+            true,
+        ),
+    ] {
+        g.add_property_unchecked(PropertyDefinition {
+            id,
+            code: code.into(),
+            label_ru: label.into(),
+            value_type: vt,
+            measurement_method: None,
+            jurisdiction_profile: JurisdictionProfile::Global,
+            owner_class: Some(space),
+            is_derived: derived,
+            external_uris: vec![],
+            deprecated: false,
+        });
+    }
+    let closure = OntologyClosure::build_from_graph(&g).expect("closure");
+
+    // `if mode == 1 then 1 else if mode == 2 then 100% else if mode == 3 then 1/1 else 1000‰`.
+    let grp_expr = Expr::If {
+        cond: Box::new(bin(
+            BinaryOp::Eq,
+            Expr::SelfProp(p_mode),
+            Expr::Literal(LiteralValue::Int(1)),
+        )),
+        then_branch: Box::new(Expr::Literal(LiteralValue::Int(1))),
+        else_branch: Box::new(Expr::If {
+            cond: Box::new(bin(
+                BinaryOp::Eq,
+                Expr::SelfProp(p_mode),
+                Expr::Literal(LiteralValue::Int(2)),
+            )),
+            then_branch: Box::new(lit_qty(rat(100), UnitOfMeasure::Percent)),
+            else_branch: Box::new(Expr::If {
+                cond: Box::new(bin(
+                    BinaryOp::Eq,
+                    Expr::SelfProp(p_mode),
+                    Expr::Literal(LiteralValue::Int(3)),
+                )),
+                then_branch: Box::new(Expr::Literal(LiteralValue::Rational(frac(2, 2)))),
+                else_branch: Box::new(Expr::Literal(LiteralValue::Quantity {
+                    value: rat(1000),
+                    quantity: PhysicalQuantity::Slope,
+                    unit: UnitOfMeasure::Permille,
+                })),
+            }),
+        }),
+    };
+    let agg_any = Expr::Aggregate {
+        op: AggregateOp::Any,
+        var: "x".into(),
+        target_scope: OntologyScope::for_class(space),
+        via_relation: None,
+        agg_scope: AggregationScope::PerFederation,
+        group_by: Some(p_grp),
+        filter: None,
+        body: Some(Box::new(Expr::VarProp {
+            var: "x".into(),
+            prop: p_flag,
+        })),
+        result_unit: None,
+    };
+    let derived = vec![DerivedPropertyDef {
+        prop_id: p_grp,
+        owner_scope: OntologyScope::for_class(space),
+        layer: 1,
+        depends_on: vec![p_mode],
+        expr: grp_expr,
+        source_span: "L1".into(),
+    }];
+    let pkg = RulePackageIr {
+        schema_version: CORE_IR_SCHEMA_VERSION,
+        document: DocumentMeta {
+            doc_id: "grp-eq-test".into(),
+            code: "Тест".into(),
+            title_ru: "Тест эквивалентности ключей group_by".into(),
+            references: vec![],
+        },
+        document_scope: DocumentScope {
+            regulatory: reg_scope(Jurisdiction::By),
+            facility_scope: None,
+            subject_scope: Some(OntologyScope::for_class(space)),
+        },
+        tables: vec![],
+        derived_properties: derived.clone(),
+        rules: vec![make_rule(
+            "r_grp_eq",
+            "1.1",
+            DeonticModality::Must,
+            space,
+            Jurisdiction::By,
+            RuleBody::Assertion {
+                target: agg_any.clone(),
+                alternatives: AlternativeCompliance::default(),
+            },
+        )],
+    };
+    // 1. Тайпчекер пакета обязан принять пакет без единой ошибки.
+    assert!(
+        typecheck_package(&pkg, &g, &closure).is_ok(),
+        "пакет с Expr::If и group_by должен проходить typecheck_package"
+    );
+
+    // 2. Вычисляем производный ключ и проверяем, что все 4 сущности попали в ОДНУ группу (I9).
+    let mut ctx =
+        MapEvalContext::new(sample_project(Jurisdiction::By), empty_site()).with_closure(closure);
+    ctx.insert_entity(
+        EntityId(1),
+        EntityRecord::new(space)
+            .with_prop(p_mode, RuntimeValue::Int(1))
+            .with_prop(p_flag, RuntimeValue::Bool(true)),
+    );
+    for (idx, mode_v) in [(2u32, 2i64), (3, 3), (4, 4)] {
+        ctx.insert_entity(
+            EntityId(idx),
+            EntityRecord::new(space)
+                .with_prop(p_mode, RuntimeValue::Int(mode_v))
+                .with_prop(p_flag, RuntimeValue::Bool(false)),
+        );
+    }
+    ctx.evaluate_derived_layers(&derived);
+    assert_eq!(
+        evaluate_expr(&agg_any, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Bool(true))
+    );
+
+    // 3. Также `Int(2)` и `Quantity(2, Count, Piece)` в одном `group_by` дают одну группу.
+    let mut ctx_cnt = base_ctx();
+    let (p_cnt, p_ok) = (PropId(77), PropId(78));
+    ctx_cnt.insert_entity(
+        EntityId(10),
+        EntityRecord::new(ClassId(5))
+            .with_prop(p_cnt, RuntimeValue::Int(2))
+            .with_prop(p_ok, RuntimeValue::Bool(true)),
+    );
+    ctx_cnt.insert_entity(
+        EntityId(11),
+        EntityRecord::new(ClassId(5))
+            .with_prop(p_cnt, RuntimeValue::quantity(rat(2), UnitOfMeasure::Piece))
+            .with_prop(p_ok, RuntimeValue::Bool(false)),
+    );
+    let agg_cnt = Expr::Aggregate {
+        op: AggregateOp::Any,
+        var: "c".into(),
+        target_scope: OntologyScope::for_class(ClassId(5)),
+        via_relation: None,
+        agg_scope: AggregationScope::PerFederation,
+        group_by: Some(p_cnt),
+        filter: None,
+        body: Some(Box::new(Expr::VarProp {
+            var: "c".into(),
+            prop: p_ok,
+        })),
+        result_unit: None,
+    };
+    assert_eq!(
+        evaluate_expr(&agg_cnt, EntityId(10), &ctx_cnt),
+        EvalVal::Ok(RuntimeValue::Bool(true))
+    );
+}
+
+#[test]
+fn validate_literal_rt_canonical_unit_bit_limit_in_literal_and_in_set() {
+    let ctx = base_ctx();
+    // 2^16380 имеет 16381 бит (≤ 16384 в `Kilometer`), но ×1000 в `Meter` даёт 16391 бит (> 16384).
+    let huge_km = LiteralValue::Quantity {
+        value: pow2_rational(16_380),
+        quantity: PhysicalQuantity::Length,
+        unit: UnitOfMeasure::Kilometer,
+    };
+    assert!(matches!(
+        evaluate_expr(&Expr::Literal(huge_km.clone()), EntityId(1), &ctx),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded {
+            max_bits: MAX_MODIFIER_RATIONAL_BITS
+        })
+    ));
+
+    // Монотонность `K_3 + Err` в `InSet`: и при `Missing`, и при `Ok(1 m)` — единый `Err`.
+    let in_set_missing = Expr::InSet {
+        expr: Box::new(Expr::SelfProp(PropId(999))),
+        values: vec![huge_km.clone()],
+    };
+    assert!(matches!(
+        evaluate_expr(&in_set_missing, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded { .. })
+    ));
+    let in_set_ok = Expr::InSet {
+        expr: Box::new(lit_qty(rat(1), UnitOfMeasure::Meter)),
+        values: vec![huge_km],
+    };
+    assert!(matches!(
+        evaluate_expr(&in_set_ok, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded { .. })
+    ));
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn map_context_via_relation_with_container_scope_monotonic_k3() {
+    let mut ctx = base_ctx();
+    let (c_room, c_door, c_wall) = (ClassId(1), ClassId(2), ClassId(3));
+    let rel = RelationId(10);
+    let (s1, s2) = (EntityId(100), EntityId(200));
+
+    // 1. Пустые связи → `Ok([])` даже при `self.storey == None` (монотонно в `K_3`).
+    ctx.insert_entity(EntityId(1), EntityRecord::new(c_room));
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(1),
+            &OntologyScope::for_class(c_door),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Ok(vec![])
+    );
+
+    // 2. Непустые связи при `self.storey == None` → `Missing` (Fail-Closed).
+    let mut d1 = EntityRecord::new(c_door);
+    d1.storey = Some(s1);
+    let mut d2 = EntityRecord::new(c_door);
+    d2.storey = Some(s2);
+    let w_no_storey = EntityRecord::new(c_wall); // не подходит по `target_scope`, `storey == None`
+    ctx.insert_entity(EntityId(10), d1);
+    ctx.insert_entity(EntityId(11), d2);
+    ctx.insert_entity(EntityId(12), w_no_storey);
+    ctx.insert_entity(
+        EntityId(2),
+        EntityRecord::new(c_room)
+            .with_relation(rel, vec![EntityId(10), EntityId(11), EntityId(12)]),
+    );
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(2),
+            &OntologyScope::for_class(c_door),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Missing
+    );
+
+    // 3. После заполнения `self.storey = Some(s1)` отбирается только `d1` (неподходящий `w` с `None` не мешает).
+    ctx.entities.get_mut(&EntityId(2)).expect("e2").storey = Some(s1);
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(2),
+            &OntologyScope::for_class(c_door),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Ok(vec![EntityId(10)])
+    );
+
+    // 4. Если подходящая по `target_scope` связанная дверь `d3` имеет `storey == None` → `Missing`!
+    ctx.insert_entity(EntityId(13), EntityRecord::new(c_door));
+    ctx.entities
+        .get_mut(&EntityId(2))
+        .expect("e2")
+        .relations
+        .insert(rel, vec![EntityId(10), EntityId(13)]);
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(2),
+            &OntologyScope::for_class(c_door),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Missing
+    );
+}
+
+#[test]
+fn eval_table_call_wrong_arity_before_missing_arg_and_stack_buf() {
+    let mut ctx = base_ctx();
+    let tbl = SmartTable {
+        id: "t_two_axes".into(),
+        source_span: "Тест".into(),
+        axes: vec![
+            TableAxis {
+                name: "a".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::IntRange { min: 0, max: 10 },
+                unit: None,
+            },
+            TableAxis {
+                name: "b".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::IntRange { min: 0, max: 10 },
+                unit: None,
+            },
+        ],
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        interpolation: InterpolationMode::ExactMatch,
+        entries: vec![TableEntry {
+            keys: vec![
+                AxisKey::Exact(LiteralValue::Int(1)),
+                AxisKey::Exact(LiteralValue::Int(2)),
+            ],
+            cell: CellValue::Value(LiteralValue::Int(42)),
+        }],
+        modifiers: vec![],
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+    ctx.insert_table(tbl);
+
+    // 1 аргумент вместо 2, причём аргумент сам `Missing`: обязана вернуться `WrongTableArity`, не `Missing`!
+    let wrong_arity = Expr::TableLookup {
+        table_id: "t_two_axes".into(),
+        args: vec![Expr::SelfProp(PropId(999))],
+    };
+    assert_eq!(
+        evaluate_expr(&wrong_arity, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::WrongTableArity {
+            table_id: "t_two_axes".into(),
+            expected: 2,
+            actual: 1,
+        })
+    );
+
+    // 2 аргумента: `arg0 == Missing`, `arg1 == DivByZero` → `Err` доминирует над `Missing`.
+    let miss_then_err = Expr::TableLookup {
+        table_id: "t_two_axes".into(),
+        args: vec![
+            Expr::SelfProp(PropId(999)),
+            bin(
+                BinaryOp::Div,
+                Expr::Literal(LiteralValue::Int(1)),
+                Expr::Literal(LiteralValue::Int(0)),
+            ),
+        ],
+    };
+    assert_eq!(
+        evaluate_expr(&miss_then_err, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::DivisionByZero)
+    );
+
+    // Валидный вызов со стековым буфером возвращает 42.
+    let ok_call = Expr::TableLookup {
+        table_id: "t_two_axes".into(),
+        args: vec![
+            Expr::Literal(LiteralValue::Int(1)),
+            Expr::Literal(LiteralValue::Int(2)),
+        ],
+    };
+    assert_eq!(
+        evaluate_expr(&ok_call, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Int(42))
+    );
+}
+
+#[test]
+fn spatial_call_checks_param_invariants_and_budget_cap() {
+    let mut ctx = base_ctx();
+    let p_bad = PropId(1);
+    ctx.insert_entity(
+        EntityId(1),
+        EntityRecord::new(ClassId(1)).with_prop(
+            p_bad,
+            RuntimeValue::Quantity {
+                value: rat(5),
+                quantity: PhysicalQuantity::Length,
+                unit: UnitOfMeasure::Kilogram,
+            },
+        ),
+    );
+    ctx.set_spatial_result(
+        EntityId(1),
+        SpatialPredicateKind::EgressExitDispersal,
+        EvalVal::Ok(RuntimeValue::Bool(true)),
+    );
+
+    // Даже после `Missing` в первом параметре повреждённый второй параметр обязан вернуть `Err`.
+    let sp = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::EgressExitDispersal,
+        locality: SpatialLocality::LocalTile { halo_mm: 1_000 },
+        target_scope: None,
+        params: vec![
+            ("missing_p".into(), Expr::SelfProp(PropId(999))),
+            ("corrupted_p".into(), Expr::SelfProp(p_bad)),
+        ],
+    };
+    assert!(matches!(
+        evaluate_expr(&sp, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities { .. }))
+    ));
+
+    // Ограниченный бюджет на большом списке параметров не вызывает OOM и возвращает `EvalBudgetExceeded`.
+    let big_sp = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::EgressExitDispersal,
+        locality: SpatialLocality::LocalTile { halo_mm: 1_000 },
+        target_scope: None,
+        params: (0..20)
+            .map(|i| (format!("p{i}"), Expr::Literal(LiteralValue::Int(1))))
+            .collect(),
+    };
+    let mut budget = EvalBudget::new(3);
+    assert!(matches!(
+        evaluate_expr_with_budget(&big_sp, EntityId(1), &HashMap::new(), &ctx, 1, &mut budget),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 3 })
+    ));
+}
+
+#[test]
+fn project_latitude_and_site_neighbor_bit_limit_and_budget() {
+    // 1. Переполненная `latitude_deg` (> 16384 бит) -> `RationalBitLimitExceeded`.
+    let mut proj = sample_project(Jurisdiction::By);
+    proj.latitude_deg = pow2_rational(16_400);
+    let ctx_lat = MapEvalContext::new(proj, empty_site());
+    assert!(matches!(
+        evaluate_expr(
+            &Expr::ProjectField(ProjectContextField::LatitudeDeg),
+            EntityId(1),
+            &ctx_lat
+        ),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded { .. })
+    ));
+
+    // 2. Переполненная `distance_m` у ВТОРОГО (не-минимального) соседа -> `RationalBitLimitExceeded`.
+    let site_bad = SiteContextData {
+        site_id: "S-1".into(),
+        neighbors: vec![
+            NeighborBuildingInfo {
+                building_id: "n1".into(),
+                fire_resistance_degree: "II".into(),
+                fire_hazard_class: "С0".into(),
+                height_m: rat(18),
+                distance_m: rat(10),
+            },
+            NeighborBuildingInfo {
+                building_id: "n2".into(),
+                fire_resistance_degree: "II".into(),
+                fire_hazard_class: "С0".into(),
+                height_m: rat(18),
+                distance_m: pow2_rational(16_400),
+            },
+        ],
+        has_fire_lanes: true,
+        has_shading_buildings: false,
+    };
+    let ctx_site = MapEvalContext::new(sample_project(Jurisdiction::By), site_bad);
+    assert!(matches!(
+        evaluate_expr(
+            &Expr::SiteField(SiteContextField::MinNeighborDistanceM),
+            EntityId(1),
+            &ctx_site
+        ),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded { .. })
+    ));
+
+    // 3. Бюджет списывает `neighbors.len() / 64`: на 256 соседях бюджет 3 (1 на узел + 4 > 3) исчерпывается.
+    let site_many = SiteContextData {
+        site_id: "S-256".into(),
+        neighbors: (0..256)
+            .map(|i| NeighborBuildingInfo {
+                building_id: format!("n{i}"),
+                fire_resistance_degree: "II".into(),
+                fire_hazard_class: "С0".into(),
+                height_m: rat(18),
+                distance_m: rat(10),
+            })
+            .collect(),
+        has_fire_lanes: true,
+        has_shading_buildings: false,
+    };
+    let ctx_many = MapEvalContext::new(sample_project(Jurisdiction::By), site_many);
+    let mut b = EvalBudget::new(3);
+    assert!(matches!(
+        evaluate_expr_with_budget(
+            &Expr::SiteField(SiteContextField::MinNeighborDistanceM),
+            EntityId(1),
+            &HashMap::new(),
+            &ctx_many,
+            1,
+            &mut b
+        ),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 3 })
+    ));
+}
+
+#[test]
+fn aggregate_header_validated_before_entities_and_sum_result_unit_checked() {
+    let mut ctx = base_ctx();
+    let c_room = ClassId(1);
+    let (p_mass, p_int, p_len) = (PropId(1), PropId(2), PropId(3));
+    // Сущность без `storey` — `aggregate_entities(PerStorey)` вернула бы `Missing`, но ошибки заголовка первичны!
+    ctx.insert_entity(
+        EntityId(1),
+        EntityRecord::new(c_room)
+            .with_prop(
+                p_mass,
+                RuntimeValue::quantity(rat(5), UnitOfMeasure::Kilogram),
+            )
+            .with_prop(p_int, RuntimeValue::Int(5))
+            .with_prop(
+                p_len,
+                RuntimeValue::quantity(rat(50), UnitOfMeasure::Centimeter),
+            ),
+    );
+
+    let bad_all_no_body = Expr::Aggregate {
+        op: AggregateOp::All,
+        var: "r".into(),
+        target_scope: OntologyScope::for_class(c_room),
+        via_relation: None,
+        agg_scope: AggregationScope::PerStorey,
+        group_by: None,
+        filter: None,
+        body: None,
+        result_unit: None,
+    };
+    assert!(matches!(
+        evaluate_expr(&bad_all_no_body, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch {
+            op: "aggregate",
+            ..
+        })
+    ));
+
+    let bad_count_with_body = Expr::Aggregate {
+        op: AggregateOp::Count,
+        var: "r".into(),
+        target_scope: OntologyScope::for_class(c_room),
+        via_relation: None,
+        agg_scope: AggregationScope::PerStorey,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(Expr::Literal(LiteralValue::Int(1)))),
+        result_unit: None,
+    };
+    assert!(matches!(
+        evaluate_expr(&bad_count_with_body, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch {
+            op: "aggregate",
+            ..
+        })
+    ));
+
+    let bad_all_with_unit = Expr::Aggregate {
+        op: AggregateOp::All,
+        var: "r".into(),
+        target_scope: OntologyScope::for_class(c_room),
+        via_relation: None,
+        agg_scope: AggregationScope::PerStorey,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(Expr::Literal(LiteralValue::Bool(true)))),
+        result_unit: Some(UnitOfMeasure::Meter),
+    };
+    assert!(matches!(
+        evaluate_expr(&bad_all_with_unit, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch {
+            op: "aggregate",
+            ..
+        })
+    ));
+
+    let bad_sum_temp_missing_container = Expr::Aggregate {
+        op: AggregateOp::Sum,
+        var: "r".into(),
+        target_scope: OntologyScope::for_class(c_room),
+        via_relation: None,
+        agg_scope: AggregationScope::PerStorey,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(Expr::VarProp {
+            var: "r".into(),
+            prop: p_len,
+        })),
+        result_unit: Some(UnitOfMeasure::Celsius),
+    };
+    assert_eq!(
+        evaluate_expr(&bad_sum_temp_missing_container, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::InvalidTemperatureOp("sum"))
+    );
+
+    // Непустая выборка `Sum` с `result_unit: Some(Meter)` проверяет размерность элементов.
+    let mk_sum = |prop| Expr::Aggregate {
+        op: AggregateOp::Sum,
+        var: "r".into(),
+        target_scope: OntologyScope::for_class(c_room),
+        via_relation: None,
+        agg_scope: AggregationScope::PerFederation,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(Expr::VarProp {
+            var: "r".into(),
+            prop,
+        })),
+        result_unit: Some(UnitOfMeasure::Meter),
+    };
+    assert_eq!(
+        evaluate_expr(&mk_sum(p_mass), EntityId(1), &ctx),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+            from: PhysicalQuantity::Mass,
+            to: PhysicalQuantity::Length,
+        }))
+    );
+    assert_eq!(
+        evaluate_expr(&mk_sum(p_int), EntityId(1), &ctx),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+            from: PhysicalQuantity::Dimensionless,
+            to: PhysicalQuantity::Length,
+        }))
+    );
+    assert_eq!(
+        evaluate_expr(&mk_sum(p_len), EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::quantity(rat(50), UnitOfMeasure::Centimeter))
+    );
+}
+
+#[test]
+fn binary_and_in_range_short_circuit_left_err_and_same_unit_fast_path() {
+    let ctx = base_ctx();
+    let div0 = bin(
+        BinaryOp::Div,
+        Expr::Literal(LiteralValue::Int(1)),
+        Expr::Literal(LiteralValue::Int(0)),
+    );
+    let heavy = wide_add_chain(25);
+
+    // `Binary`: левый `Err` возвращается немедленно без вычисления правой ветки и без `EvalBudgetExceeded`.
+    let bin_sc = bin(BinaryOp::Add, div0.clone(), heavy.clone());
+    let mut b1 = EvalBudget::new(6);
+    assert_eq!(
+        evaluate_expr_with_budget(&bin_sc, EntityId(1), &HashMap::new(), &ctx, 1, &mut b1),
+        EvalVal::Err(EvalError::DivisionByZero)
+    );
+
+    // `InRange`: левый `Err` на `expr` и `min` возвращается немедленно без вычисления `max`.
+    let ir_v = Expr::InRange {
+        expr: Box::new(div0.clone()),
+        min: Box::new(heavy.clone()),
+        max: Box::new(heavy.clone()),
+        inclusive_min: true,
+        inclusive_max: true,
+    };
+    let mut b2 = EvalBudget::new(6);
+    assert_eq!(
+        evaluate_expr_with_budget(&ir_v, EntityId(1), &HashMap::new(), &ctx, 1, &mut b2),
+        EvalVal::Err(EvalError::DivisionByZero)
+    );
+    let ir_lo = Expr::InRange {
+        expr: Box::new(Expr::Literal(LiteralValue::Int(5))),
+        min: Box::new(div0),
+        max: Box::new(heavy),
+        inclusive_min: true,
+        inclusive_max: true,
+    };
+    let mut b3 = EvalBudget::new(8);
+    assert_eq!(
+        evaluate_expr_with_budget(&ir_lo, EntityId(1), &HashMap::new(), &ctx, 1, &mut b3),
+        EvalVal::Err(EvalError::DivisionByZero)
+    );
+
+    // Fast-path одинаковых единиц `Small` и ветка `BigRational` в `InSet` дают идентичное равенство.
+    let in_set_small = Expr::InSet {
+        expr: Box::new(lit_qty(rat(500), UnitOfMeasure::Millimeter)),
+        values: vec![
+            LiteralValue::Quantity {
+                value: rat(100),
+                quantity: PhysicalQuantity::Length,
+                unit: UnitOfMeasure::Millimeter,
+            },
+            LiteralValue::Quantity {
+                value: rat(500),
+                quantity: PhysicalQuantity::Length,
+                unit: UnitOfMeasure::Millimeter,
+            },
+        ],
+    };
+    assert_eq!(
+        evaluate_expr(&in_set_small, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Bool(true))
+    );
+    let big200 = pow2_rational(200);
+    let in_set_big = Expr::InSet {
+        expr: Box::new(lit_qty(big200.clone(), UnitOfMeasure::Millimeter)),
+        values: vec![LiteralValue::Quantity {
+            value: big200,
+            quantity: PhysicalQuantity::Length,
+            unit: UnitOfMeasure::Millimeter,
+        }],
+    };
+    assert_eq!(
+        evaluate_expr(&in_set_big, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Bool(true))
+    );
+}
+
+// ============================================================================
 // Группа F: proptest на коммутативность `+` и обращение `(a + b) - b == a`
 // ============================================================================
 

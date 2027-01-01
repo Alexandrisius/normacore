@@ -12,7 +12,7 @@
   - 4-уровневое иерархическое наследование `Scope Inheritance` (`Document → Chapter → Clause → Rule`, раздельное сужение `facility_scope` / `subject_scope` / `RegulatoryScope`, zero-unpacking `validate_roles`), итеративное извлечение предикатов `extract_selector_predicates` и стратификация Кана `stratify_derived` (слои `1..=64` с ленивым `TableDepCache` на Tarjan SCC).
 - **`typecheck` (`checker`, `expr_check`, `profile`):**
   - Статический тайпчекер пакета `typecheck_package`: единая алгебра размерностей СИ (`SI_MUL_RULES` 12 пар, аффинная `Temperature`, `Count`, `Slope`, `Round`, `Sum`, `FireRating`), проверка `OntologyClosure`/`SmartTable`/`DerivedProperties`/`RuleIr`/`document_scope`, поиск циклов таблиц `find_table_cycle` и транзитивный вывод `DecidabilityProfile` через линейный `ProfileCache` с промежуточными вершинами `clause_node` (`infer_rule_profile`).
-- **`eval` (`value`, `context`, `ops`, `evaluator`, `rule_eval`, `map_context`):**
+- **`eval` (`value`, `context`, `ops`, `cmp`, `agg`, `evaluator`, `rule_eval`, `map_context`):**
   - Трёхзначная алгебра `K_3 + Err` (`EvalVal<T>`, `eval_not`, `eval_and`, `eval_or`, `eval_implies`), тождественная `DRT-Full` (`Rust VM == Z3`);
   - Сквозной `EvalBudget` и контроль битности `BigRational`, трейт `EvalContext` (вкл. 6-статусный `eval_cross_ref`), оценщик выражений `evaluate_expr` / `evaluate_expr_with_budget` (вкл. `Aggregate` + `group_by`), 6-шаговый оценщик правил `evaluate_rule` / `evaluate_rule_with_budget` (все 6 `ComplianceStatus`, `AlternativeCompliance`, `WaivedBySubstantiation`) и in-memory `MapEvalContext` (вкл. послойный `evaluate_derived_layers`).
 - **`tables` (`eval`, `cell_eval`, `interp`, `modifiers`, `axis_ops`):**

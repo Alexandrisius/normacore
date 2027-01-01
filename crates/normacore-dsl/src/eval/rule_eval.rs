@@ -6,9 +6,10 @@ use normacore_core::{
     ExactRational, PhysicalQuantity, UnitOfMeasure,
 };
 
+use crate::eval::cmp::{eval_cmp, eval_cmp_ref};
 use crate::eval::context::EvalContext;
 use crate::eval::evaluator::{VarEnv, eval_table_call, evaluate_expr_with_budget_no_vars};
-use crate::eval::ops::{eval_cmp, eval_cmp_ref, to_bool};
+use crate::eval::ops::to_bool;
 use crate::eval::value::{
     EvalBudget, EvalVal as Ev, RuntimeValue as Rv, eval_and, eval_not, eval_or,
 };
@@ -215,6 +216,9 @@ fn finalize_verdict(
         Ev::Err(_) => Cv::new(Cs::Indeterminate),
         Ev::Missing => Cv::new(Cs::InsufficientInformation),
         Ev::Ok(false) => {
+            if alternatives.allowed_substantiations.is_empty() {
+                return Cv::new(Cs::NonCompliant);
+            }
             let p = rc.ctx.project_context();
             p.substantiations
                 .iter()

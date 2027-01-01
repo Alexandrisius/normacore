@@ -1,5 +1,7 @@
 //! Значения рантайма `RuntimeValue`, алгебра `K_3 + Err`, `EvalContext`, оценщик `Expr`/`RuleIr` и `MapEvalContext`.
 
+mod agg;
+mod cmp;
 pub mod context;
 pub mod evaluator;
 pub mod map_context;
