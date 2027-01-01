@@ -27,6 +27,21 @@ normacore-engine = { path = "crates/normacore-engine" }
 normacore-formal = { path = "crates/normacore-formal" }
 normacore-ai = { path = "crates/normacore-ai" }
 
+# Единые проверенные версии внешних зависимостей ядра (без дублей в cargo-deny).
+glam = { version = "0.33", features = ["serde"] }
+roaring = { version = "0.12", features = ["serde"] }
+num-rational = { version = "0.4", default-features = false, features = ["num-bigint", "std"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+rustc-hash = "2"
+proptest = { version = "1", default-features = false, features = ["std"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
