@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 pub(crate) use crate::ontology::seed::IndexedStore;
 use crate::ontology::{
-    inheritance::{reaches_upward, rebalance_after_delete},
+    inheritance::{reaches_upward_mode, rebalance_after_delete, sync_equiv_reverse},
     roots::{StandardProps, UpperRoleKind, UpperRootKind},
     seed::{new_class_def, new_property_def, new_relation_def, new_role_def, seed_upper_ontology},
     types::{
@@ -33,6 +33,8 @@ pub struct OntologyGraph {
     pub(crate) root_classes: FxHashMap<UpperRootKind, ClassId>,
     pub(crate) root_roles: FxHashMap<UpperRoleKind, RoleId>,
     pub(crate) standard_props: Option<StandardProps>,
+    /// Обратный индекс входящих `equivalent_to` для симметричного обхода асимметричных записей.
+    equiv_reverse: FxHashMap<ClassId, Vec<ClassId>>,
 }
 
 impl OntologyGraph {
@@ -206,7 +208,21 @@ impl OntologyGraph {
 
     /// Вставляет готовое определение класса без валидации (для импорта и тестов Pitfall Gate).
     pub fn add_class_unchecked(&mut self, def: ClassDefinition) {
-        self.classes.upsert(def.id, def.id.0, def, |c| &c.code);
+        let id = def.id;
+        let old = self.classes.get(id).map(|c| c.equivalent_to.clone());
+        sync_equiv_reverse(
+            &mut self.equiv_reverse,
+            id,
+            old.as_deref(),
+            &def.equivalent_to,
+        );
+        self.classes.upsert(id, id.0, def, |c| &c.code);
+    }
+
+    /// Возвращает срез классов, ссылающихся на `id` через `equivalent_to` (обратный индекс).
+    #[must_use]
+    pub(super) fn incoming_equivalents(&self, id: ClassId) -> &[ClassId] {
+        self.equiv_reverse.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Добавляет ребро `child -> parent`, проверяя циклы, статус родителя, `FrozenRoot` и `is_primary`.
@@ -235,7 +251,7 @@ impl OntologyGraph {
         {
             return Err(E::MultiplePrimaryParents(child));
         }
-        if reaches_upward(self, parent, child) {
+        if reaches_upward_mode(self, parent, child, false) {
             return Err(E::CycleDetected(child));
         }
         let cls = self.class_mut(child).ok_or(E::UnknownClass(child))?;
@@ -314,7 +330,7 @@ impl OntologyGraph {
         if cb.is_deleted() {
             return Err(E::DeletedParent(b));
         }
-        if reaches_upward(self, a, b) || reaches_upward(self, b, a) {
+        if reaches_upward_mode(self, a, b, true) || reaches_upward_mode(self, b, a, true) {
             return Err(E::CycleDetected(a));
         }
         self.link_pair_raw(a, b, true)

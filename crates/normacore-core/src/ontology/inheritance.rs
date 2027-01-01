@@ -115,7 +115,13 @@ pub(super) fn build_equiv_ancestors(
     let mut comp_parents: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
     for (u, ps) in parents_of.iter().enumerate() {
         let cu = comp_of[u];
-        comp_parents[cu].extend(ps.iter().map(|&p| comp_of[p]).filter(|&cp| cp != cu));
+        for &p in ps {
+            let cp = comp_of[p];
+            if cp == cu {
+                return Err(OntologyError::CycleDetected(ids[u]));
+            }
+            comp_parents[cu].push(cp);
+        }
     }
     for cp in &mut comp_parents {
         cp.sort_unstable();
@@ -154,33 +160,75 @@ pub(super) fn build_equiv_ancestors(
     Ok((ancestors, equiv_groups))
 }
 
-/// Проверяет, достижим ли `target` вверх от `start` по активным `parents` и `equivalent_to`.
-pub(super) fn reaches_upward(graph: &OntologyGraph, start: ClassId, target: ClassId) -> bool {
-    if start == target {
+/// Обновляет обратный индекс `equiv_reverse` при перезаписи класса с `id`.
+pub(super) fn sync_equiv_reverse(
+    equiv_reverse: &mut FxHashMap<ClassId, Vec<ClassId>>,
+    id: ClassId,
+    old_eqs: Option<&[ClassId]>,
+    new_eqs: &[ClassId],
+) {
+    if let Some(prev) = old_eqs {
+        for &target in prev {
+            if let Some(rev) = equiv_reverse.get_mut(&target) {
+                rev.retain(|&src| src != id);
+            }
+        }
+    }
+    for &target in new_eqs {
+        if target != id {
+            let entry = equiv_reverse.entry(target).or_default();
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+    }
+}
+
+/// Проверяет достижимость `target` вверх от `start` по активным `parents` и симметричным
+/// `equivalent_to`. При `require_parent == true` требует хотя бы одного ребра наследования `parent`
+/// (различая идемпотентное/транзитивное слияние эквивалентностей и реальный цикл DAG).
+pub(super) fn reaches_upward_mode(
+    graph: &OntologyGraph,
+    start: ClassId,
+    target: ClassId,
+    require_parent: bool,
+) -> bool {
+    if !require_parent && start == target {
         return true;
     }
     let mut visited = FxHashSet::default();
-    let mut stack = vec![start];
-    visited.insert(start);
-    while let Some(cur) = stack.pop() {
+    let mut stack = vec![(start, false)];
+    visited.insert((start, false));
+    while let Some((cur, used_parent)) = stack.pop() {
         let Some(cls) = graph.class(cur) else {
             continue;
         };
         if cls.is_deleted() {
             continue;
         }
-        let nexts = cls
-            .parents
-            .iter()
-            .map(|e| e.parent)
-            .chain(cls.equivalent_to.iter().copied());
-        for nxt in nexts {
+        for edge in &cls.parents {
+            let nxt = edge.parent;
             if graph.class(nxt).is_some_and(|c| !c.is_deleted()) {
                 if nxt == target {
                     return true;
                 }
-                if visited.insert(nxt) {
-                    stack.push(nxt);
+                if visited.insert((nxt, true)) {
+                    stack.push((nxt, true));
+                }
+            }
+        }
+        for nxt in cls
+            .equivalent_to
+            .iter()
+            .copied()
+            .chain(graph.incoming_equivalents(cur).iter().copied())
+        {
+            if graph.class(nxt).is_some_and(|c| !c.is_deleted()) {
+                if (!require_parent || used_parent) && nxt == target {
+                    return true;
+                }
+                if visited.insert((nxt, used_parent)) {
+                    stack.push((nxt, used_parent));
                 }
             }
         }
@@ -228,6 +276,7 @@ pub(crate) fn compute_effective_properties(
                 .equivalent_to
                 .iter()
                 .copied()
+                .chain(graph.incoming_equivalents(cid).iter().copied())
                 .filter(|&eq| is_active(eq) && !seen.contains(&eq))
                 .collect();
             equivs.sort_unstable();
@@ -257,6 +306,7 @@ pub(crate) fn compute_effective_properties(
                 && cls
                     .equivalent_to
                     .iter()
+                    .chain(graph.incoming_equivalents(cid).iter())
                     .any(|eq| *eq != cid && idx_of.contains_key(eq))
             {
                 has_equiv = true;
@@ -271,7 +321,11 @@ pub(crate) fn compute_effective_properties(
         let mut dsu = Dsu::new(chain.len());
         for (u, &cid) in chain.iter().enumerate() {
             if let Some(cls) = graph.class(cid) {
-                for &eq in &cls.equivalent_to {
+                for &eq in cls
+                    .equivalent_to
+                    .iter()
+                    .chain(graph.incoming_equivalents(cid).iter())
+                {
                     if let Some(&v) = idx_of.get(&eq)
                         && u != v
                     {

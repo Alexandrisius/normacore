@@ -4733,3 +4733,87 @@ fn axiom_library_fail_closed_unknown_class_and_half_missing_type_error() {
         AxiomEvalStatus::MissingProperty
     );
 }
+
+/// Проверяет идемпотентность и транзитивный треугольник `add_equivalent_classes`,
+/// единую детекцию цикла длины 1 (`A -> B` + `A ≡ B`) и симметрию одностороннего `equivalent_to`.
+#[test]
+fn equivalent_classes_idempotency_triangle_len1_cycle_and_asymmetric_symmetry() {
+    // 1. Идемпотентность `add_equivalent_classes(a, b)` и замыкание клики `a ≡ b, b ≡ c, a ≡ c`.
+    let mut g = OntologyGraph::empty();
+    let a = g
+        .add_class("Eq1", "Э1", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let b = g
+        .add_class("Eq2", "Э2", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let c = g
+        .add_class("Eq3", "Э3", UpperRootKind::Wall, None, false)
+        .unwrap();
+    assert_eq!(g.add_equivalent_classes(a, b), Ok(()));
+    assert_eq!(g.add_equivalent_classes(a, b), Ok(()));
+    assert_eq!(g.add_equivalent_classes(b, a), Ok(()));
+    assert_eq!(g.add_equivalent_classes(b, c), Ok(()));
+    assert_eq!(g.add_equivalent_classes(a, c), Ok(()));
+    let cl = g.build_closure().unwrap();
+    assert!(cl.is_subclass_of(a, c));
+    assert!(cl.is_subclass_of(c, a));
+
+    // 2. Цикл длины 1 внутри компоненты эквивалентности (`A -> B` и `A ≡ B`):
+    //    должен отклоняться и в `add_equivalent_classes`, и в `build_closure`, и в `effective_properties`.
+    let mut g_len1 = OntologyGraph::empty();
+    let parent = g_len1
+        .add_class("Len1P", "П", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let child = g_len1
+        .add_class("Len1C", "Ч", UpperRootKind::Wall, Some(parent), false)
+        .unwrap();
+    assert_eq!(
+        g_len1.add_equivalent_classes(child, parent),
+        Err(OntologyError::CycleDetected(child))
+    );
+    g_len1
+        .add_equivalent_classes_unchecked(child, parent)
+        .unwrap();
+    assert!(matches!(
+        g_len1.build_closure(),
+        Err(OntologyError::CycleDetected(_))
+    ));
+    assert!(matches!(
+        g_len1.effective_properties(child),
+        Err(OntologyError::CycleDetected(_))
+    ));
+
+    // 3. Одностороннее `A.equivalent_to = [B]` (через `add_class_unchecked`) симметрично
+    //    отражается в `effective_properties(B)` и защищает от цикла в `add_parent_edge(A, B)`.
+    let mut g_asym = OntologyGraph::empty();
+    let prop = g_asym
+        .add_property(
+            "p_asym",
+            "Свойство",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            None,
+        )
+        .unwrap();
+    let mut cls_a = raw_class(ClassId(10), "AsymA".to_owned(), Vec::new());
+    cls_a.equivalent_to.push(ClassId(11));
+    cls_a.own_properties.push(ClassPropertyBinding {
+        prop_id: prop,
+        required: true,
+        default_value: Some(PropertyValue::Int(77)),
+        override_type_constraint: None,
+    });
+    let cls_b = raw_class(ClassId(11), "AsymB".to_owned(), Vec::new());
+    g_asym.add_class_unchecked(cls_a);
+    g_asym.add_class_unchecked(cls_b);
+
+    let eff_b = g_asym.effective_properties(ClassId(11)).unwrap();
+    assert_eq!(eff_b.len(), 1);
+    assert_eq!(eff_b[0].binding.prop_id, prop);
+    assert_eq!(eff_b[0].source_class, ClassId(10));
+    assert_eq!(
+        g_asym.add_parent_edge(ClassId(10), ClassId(11), false),
+        Err(OntologyError::CycleDetected(ClassId(10)))
+    );
+}
