@@ -17,6 +17,7 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Alexandrisius/normacore"
 rust-version = "1.88"
+publish = false
 
 [workspace.dependencies]
 normacore-core = { path = "crates/normacore-core" }
