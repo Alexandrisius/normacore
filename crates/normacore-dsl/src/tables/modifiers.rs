@@ -1,174 +1,18 @@
-//! Применение сносок-модификаторов (`Cumulative`, ленивый `FirstMatch`, `BestOf`) `SmartTables v3`.
+//! Применение модификаторов `SmartTables v3` (`Cumulative`, `FirstMatch`, `BestOf`).
 
-use normacore_core::{
-    ExactRational, PhysicalQuantity as Pq, PropertyType as Pt, UnitError, UnitOfMeasure,
-    convert_exact,
-};
+use normacore_core::{ExactRational, PhysicalQuantity as Pq, convert_exact};
 
 use crate::eval::value::{EvalBudget, EvalError as E, EvalVal as V, RuntimeValue as Rv};
 use crate::ir::{
-    BonusDirection as Dir, CellValue as Cell, LiteralValue as Lit, MAX_EXPR_DEPTH,
-    ModifierOp as Op, ModifierPolicy as Policy, TableEvalOutcome as Out, TableModifier,
+    BonusDirection as Dir, MAX_EXPR_DEPTH, ModifierOp as Op, ModifierPolicy as Policy,
+    TableEvalOutcome as Out, TableModifier,
 };
 use crate::tables::axis_ops::{
-    apply_range_modifier, apply_rational_modifier, is_dimless_or_count, to_i64_if_fits,
+    apply_range_modifier, apply_rational_modifier, check_qty_unit, is_dimless_or_count,
 };
 use crate::tables::eval::{ExprEval, TableCtx};
 
 impl TableCtx<'_> {
-    /// Вычисляет алгебраическое значение ячейки `CellValue` в `TableEvalOutcome`.
-    pub(super) fn eval_cell(
-        &self,
-        cell: &Cell,
-        eval_expr: ExprEval<'_>,
-        budget: &mut EvalBudget,
-    ) -> V<Out> {
-        let eff_unit = self.effective_output_unit();
-        match cell {
-            Cell::Value(lit) => match (lit, &self.t.output_type) {
-                (Lit::Rational(v), Pt::ScalarQuantity { quantity, .. }) => {
-                    V::Ok(Out::Value(Rv::Quantity {
-                        value: v.clone(),
-                        quantity: *quantity,
-                        unit: eff_unit.unwrap_or_else(|| quantity.canonical_unit()),
-                    }))
-                }
-                (
-                    Lit::Quantity { quantity, unit, .. },
-                    Pt::ScalarQuantity {
-                        quantity: exp_q, ..
-                    },
-                ) if !unit.is_compatible_with(*exp_q) => {
-                    V::Err(E::Unit(UnitError::IncompatibleQuantities {
-                        from: *quantity,
-                        to: *exp_q,
-                    }))
-                }
-                _ => V::Ok(Out::Value(Rv::from_literal(lit))),
-            },
-            Cell::Range { min, max, unit } => {
-                if min > max {
-                    return V::Err(E::InvalidRangeBounds);
-                }
-                let final_unit = (*unit).or(eff_unit);
-                if let (Some((exp_q, _)), Some(u)) = (self.output_qty_unit(), final_unit)
-                    && !u.is_compatible_with(exp_q)
-                {
-                    return V::Err(E::Unit(UnitError::IncompatibleQuantities {
-                        from: u.quantity(),
-                        to: exp_q,
-                    }));
-                }
-                let quantity = self
-                    .output_qty_unit()
-                    .map(|(q, _)| q)
-                    .or_else(|| final_unit.map(UnitOfMeasure::quantity));
-                V::Ok(Out::Range {
-                    min: min.clone(),
-                    max: max.clone(),
-                    quantity,
-                    unit: final_unit,
-                })
-            }
-            Cell::NotRegulated => V::Ok(Out::NotRegulated),
-            Cell::Prohibited => V::Ok(Out::Prohibited),
-            Cell::CrossRef(s) => V::Ok(Out::CrossRef(s.clone())),
-            Cell::Formula(expr) => {
-                if let Err(e) = budget.consume() {
-                    return V::Err(e);
-                }
-                if self.depth >= MAX_EXPR_DEPTH {
-                    return V::Err(E::MaxDepthExceeded {
-                        max: MAX_EXPR_DEPTH,
-                    });
-                }
-                eval_expr(expr, self.depth + 1, budget).map(Out::Value)
-            }
-        }
-    }
-
-    /// Вычисляет ячейку и извлекает число в рабочей единице таблицы для интерполяции.
-    pub(super) fn eval_cell_num(
-        &self,
-        cell: &Cell,
-        eval_expr: ExprEval<'_>,
-        budget: &mut EvalBudget,
-    ) -> V<ExactRational> {
-        let rv = match self.eval_cell(cell, eval_expr, budget) {
-            V::Ok(Out::Value(v)) => v,
-            V::Ok(_) => return V::Err(E::NonNumericInterpolation(self.id())),
-            V::Missing => return V::Missing,
-            V::Err(e) => return V::Err(e),
-        };
-        let target = self.effective_output_unit();
-        let res = match (target, &rv) {
-            (Some(u), _) => rv.convert_to_unit(u),
-            (None, Rv::Rational(v)) => Ok(v.clone()),
-            (None, Rv::Int(n)) => Ok(ExactRational::from_i64(*n)),
-            (
-                None,
-                Rv::Quantity {
-                    value,
-                    quantity,
-                    unit,
-                },
-            ) if is_dimless_or_count(*quantity) => {
-                Ok(unit.to_canonical_affine().to_canonical(value))
-            }
-            _ => Err(E::NonNumericInterpolation(self.id())),
-        };
-        res.map_or_else(V::Err, V::Ok)
-    }
-
-    /// Упаковывает число после интерполяции или модификатора с учётом `output_type`.
-    pub(super) fn wrap_num(&self, val: ExactRational, preserve_int: bool) -> Rv {
-        if let Some((quantity, canon_unit)) = self.output_qty_unit() {
-            return Rv::Quantity {
-                value: val,
-                quantity,
-                unit: self.t.output_unit.unwrap_or(canon_unit),
-            };
-        }
-        if matches!(self.t.output_type, Pt::ScalarInt) {
-            return to_i64_if_fits(&val).map_or(Rv::Rational(val), Rv::Int);
-        }
-        match self.t.output_unit {
-            Some(unit) => Rv::Quantity {
-                value: val,
-                quantity: unit.quantity(),
-                unit,
-            },
-            None if preserve_int => to_i64_if_fits(&val).map_or(Rv::Rational(val), Rv::Int),
-            None => Rv::Rational(val),
-        }
-    }
-
-    /// Возвращает рабочую единицу СИ таблицы (`output_unit` или `canonical_unit` из `output_type`).
-    pub(super) const fn effective_output_unit(&self) -> Option<UnitOfMeasure> {
-        match self.t.output_unit {
-            Some(u) => Some(u),
-            None => match self.output_qty_unit() {
-                Some((_, u)) => Some(u),
-                None => None,
-            },
-        }
-    }
-
-    /// Возвращает размерность и каноническую единицу из `output_type` (`Quantity`/`Range`).
-    pub(super) const fn output_qty_unit(&self) -> Option<(Pq, UnitOfMeasure)> {
-        match &self.t.output_type {
-            Pt::ScalarQuantity {
-                quantity: q,
-                canonical_unit: u,
-            }
-            | Pt::Range {
-                quantity: q,
-                canonical_unit: u,
-            } => Some((*q, *u)),
-            _ => None,
-        }
-    }
-
     /// Оценивает `modifiers` согласно `t.modifier_policy` с точным соответствием `Z3` (`DRT-Full`).
     pub(super) fn apply_modifiers(
         &self,
@@ -226,15 +70,13 @@ impl TableCtx<'_> {
         V::Ok(base)
     }
 
-    /// Последовательная композиция `ite(w_i, m_i(cur), cur)` с доминированием `Err > Missing`.
+    /// Строгая композиция `ite_3val(w_i, m_i(cur), cur)` с полным `OverrideCell` и `Err > Missing`.
     fn apply_cumulative(
         &self,
         base: Out,
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        // `None` означает, что на предыдущем шаге встретился `Missing`, но цикл продолжается
-        // для детерминированного выявления любого `Err` дальше по цепочке (`Err > Missing`).
         let mut cur = Some(base);
         for m in &self.t.modifiers {
             match self.eval_modifier_when(m, eval_expr, budget) {
@@ -242,15 +84,20 @@ impl TableCtx<'_> {
                 V::Missing => cur = None,
                 V::Ok(false) => {}
                 V::Ok(true) => {
-                    if let Some(prev) = cur.take() {
-                        match self.apply_one(prev, m, eval_expr, budget) {
+                    if let Op::OverrideCell(new_cell) = &m.op {
+                        // `OverrideCell` не зависит от предыдущего `cur`: в `ite_3val(true, c, cur)`
+                        // всегда заменяет состояние (даже после `Missing`), сохраняя `Rust VM == Z3`.
+                        match self.eval_cell(new_cell, eval_expr, budget) {
                             V::Ok(next) => cur = Some(next),
                             V::Missing => cur = None,
                             V::Err(e) => return V::Err(e),
                         }
-                    } else if let Op::OverrideCell(new_cell) = &m.op
-                        && let V::Err(e) = self.eval_cell(new_cell, eval_expr, budget)
-                    {
+                    } else if let Some(prev) = cur.take() {
+                        match self.apply_numeric_modifier(prev, m) {
+                            Ok(next) => cur = Some(next),
+                            Err(e) => return V::Err(e),
+                        }
+                    } else if let Err(e) = self.validate_numeric_op_on_missing(m) {
                         return V::Err(e);
                     }
                 }
@@ -279,7 +126,13 @@ impl TableCtx<'_> {
                 V::Ok(false) => continue,
                 V::Ok(true) => {}
             }
-            let cand = match self.apply_one(base.clone(), m, eval_expr, budget) {
+            let cand_val = if let Op::OverrideCell(new_cell) = &m.op {
+                self.eval_cell(new_cell, eval_expr, budget)
+            } else {
+                self.apply_numeric_modifier(base.clone(), m)
+                    .map_or_else(V::Err, V::Ok)
+            };
+            let cand = match cand_val {
                 V::Ok(v) => v,
                 V::Missing => {
                     has_missing = true;
@@ -330,7 +183,27 @@ impl TableCtx<'_> {
             .map_or_else(V::Err, V::Ok)
     }
 
-    /// Применяет числовой модификатор (`Scale`/`Add`/`Clamp`) с запретом `Scale` на `Temperature`.
+    /// Проверяет операторные Fail-Closed ошибки числового модификатора при `cur == Missing`.
+    fn validate_numeric_op_on_missing(&self, m: &TableModifier) -> Result<(), E> {
+        let is_temp = self
+            .output_qty_unit()
+            .is_some_and(|(q, _)| q == Pq::Temperature)
+            || self
+                .t
+                .output_unit
+                .is_some_and(|u| u.quantity() == Pq::Temperature);
+        match &m.op {
+            Op::Scale(k) if !k.is_positive() => Err(E::NonPositiveScale),
+            Op::Scale(_) if is_temp => Err(E::InvalidTemperatureOp("table_modifier_scale")),
+            Op::Clamp {
+                min: Some(lo),
+                max: Some(hi),
+            } if lo > hi => Err(E::EmptyClampedRange(self.id())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Применяет числовой модификатор (`Scale`/`Add`/`Clamp`) с полной проверкой `SI` и `Temperature`.
     fn apply_numeric_modifier(&self, outcome: Out, m: &TableModifier) -> Result<Out, E> {
         let work_opt = self.effective_output_unit();
         match outcome {
@@ -339,7 +212,10 @@ impl TableCtx<'_> {
                 quantity,
                 unit,
             }) => {
-                if quantity == Pq::Temperature && matches!(m.op, Op::Scale(_)) {
+                check_qty_unit(quantity, unit)?;
+                if (quantity == Pq::Temperature || unit.quantity() == Pq::Temperature)
+                    && matches!(m.op, Op::Scale(_))
+                {
                     return Err(E::InvalidTemperatureOp("table_modifier_scale"));
                 }
                 let work = work_opt.unwrap_or_else(|| quantity.canonical_unit());
@@ -376,7 +252,12 @@ impl TableCtx<'_> {
                 quantity,
                 unit,
             } => {
-                if quantity == Some(Pq::Temperature) && matches!(m.op, Op::Scale(_)) {
+                if let (Some(q), Some(u)) = (quantity, unit) {
+                    check_qty_unit(q, u)?;
+                }
+                let is_temp = quantity == Some(Pq::Temperature)
+                    || unit.is_some_and(|u| u.quantity() == Pq::Temperature);
+                if is_temp && matches!(m.op, Op::Scale(_)) {
                     return Err(E::InvalidTemperatureOp("table_modifier_scale"));
                 }
                 let (min_w, max_w, out_unit, out_qty) = if let Some(cur) = unit {
@@ -412,17 +293,20 @@ fn canonical_for_best_of(table_id: &str, outcome: &Out) -> Result<(ExactRational
             value,
             quantity,
             unit,
-        }) => Ok((
-            unit.to_canonical_affine().to_canonical(value),
-            Some(*quantity),
-        )),
+        }) => {
+            check_qty_unit(*quantity, *unit)?;
+            Ok((
+                unit.to_canonical_affine().to_canonical(value),
+                Some(*quantity),
+            ))
+        }
         Out::Value(Rv::Rational(v)) => Ok((v.clone(), None)),
         Out::Value(Rv::Int(n)) => Ok((ExactRational::from_i64(*n), None)),
         _ => Err(E::IncomparableBestOfModifier(table_id.to_owned())),
     }
 }
 
-/// Проверяет совместимость двух опциональных размерностей в `BestOf`.
+/// Проверяет транзитивную совместимость двух опциональных размерностей в `BestOf`.
 fn quantities_comparable(a: Option<Pq>, b: Option<Pq>) -> bool {
     match (a, b) {
         (None, None) => true,

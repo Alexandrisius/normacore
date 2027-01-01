@@ -3,13 +3,13 @@
 
 use normacore_core::{
     ExactRational, FireResistanceRating, OntologyClosure, OntologyGraph, OntologyScope,
-    PhysicalQuantity, PropertyType, UnitOfMeasure, UpperRootKind,
+    PhysicalQuantity, PropertyType, UnitError, UnitOfMeasure, UpperRootKind,
 };
 use normacore_dsl::{
-    AxisKey, AxisMatchMode, BonusDirection, CellValue, EvalError, EvalVal, Expr, InterpolationMode,
-    LiteralValue, MAX_EXPR_DEPTH, ModifierOp, ModifierPolicy, RuntimeValue, SimplicialDiagonal,
-    SmartTable, TableAxis, TableDomain, TableEntry, TableEvalOutcome, TableModifier,
-    evaluate_table,
+    AxisKey, AxisMatchMode, BonusDirection, CellValue, EvalBudget, EvalError, EvalVal, Expr,
+    InterpolationMode, LiteralValue, MAX_EXPR_DEPTH, MAX_MODIFIER_RATIONAL_BITS, ModifierOp,
+    ModifierPolicy, RuntimeValue, SimplicialDiagonal, SmartTable, TableAxis, TableDomain,
+    TableEntry, TableEvalOutcome, TableModifier, evaluate_table, evaluate_table_with_budget,
 };
 use proptest::prelude::*;
 
@@ -158,7 +158,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
         ],
         Some(&closure),
         &mut cb,
-        0,
     );
     assert_eq!(
         res,
@@ -179,7 +178,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             Some(&closure),
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::NotRegulated)
     );
@@ -192,7 +190,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             Some(&closure),
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Prohibited)
     );
@@ -205,7 +202,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             Some(&closure),
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::CrossRef("5.4.2".to_owned()))
     );
@@ -220,7 +216,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Err(EvalError::MissingOntologyClosure("sn_2_02_05_tab1".into()))
     );
@@ -235,7 +230,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             Some(&closure),
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::OutOfDomain)
     );
@@ -248,7 +242,6 @@ fn sn_2_02_05_ontology_axis_fire_rating_nn_prohibited_crossref() {
             ],
             Some(&closure),
             &mut cb,
-            0,
         ),
         EvalVal::Err(EvalError::TableGap("sn_2_02_05_tab1".into()))
     );
@@ -325,7 +318,6 @@ fn sp_2_13130_table_6_8_cumulative_aupt_scale_and_clamp_and_policies() {
         &[RuntimeValue::Enum("I".into()), RuntimeValue::Int(5)],
         None,
         &mut eval_lit,
-        0,
     );
     assert_eq!(
         res_cum,
@@ -344,7 +336,6 @@ fn sp_2_13130_table_6_8_cumulative_aupt_scale_and_clamp_and_policies() {
             &[RuntimeValue::Enum("I".into()), RuntimeValue::Int(5)],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(5_000),
@@ -361,7 +352,6 @@ fn sp_2_13130_table_6_8_cumulative_aupt_scale_and_clamp_and_policies() {
             &[RuntimeValue::Enum("I".into()), RuntimeValue::Int(5)],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(5_000),
@@ -378,7 +368,6 @@ fn sp_2_13130_table_6_8_cumulative_aupt_scale_and_clamp_and_policies() {
             &[RuntimeValue::Enum("I".into()), RuntimeValue::Int(5)],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(2_500),
@@ -446,7 +435,6 @@ fn interpolate_1d_exact_node_unit_conversion_and_formula() {
             )],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Prohibited)
     );
@@ -461,7 +449,6 @@ fn interpolate_1d_exact_node_unit_conversion_and_formula() {
             )],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(25),
@@ -476,7 +463,6 @@ fn interpolate_1d_exact_node_unit_conversion_and_formula() {
             &[RuntimeValue::quantity(rat(25), UnitOfMeasure::Meter)],
             None,
             &mut eval_lit,
-            0,
         ),
         EvalVal::Err(EvalError::NonNumericInterpolation("interp_1d".into()))
     );
@@ -573,7 +559,6 @@ fn interpolate_2d_simplicial_main_anti_edges_diagonals_and_bilinear() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(20),
@@ -603,7 +588,6 @@ fn interpolate_2d_simplicial_main_anti_edges_diagonals_and_bilinear() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(25),
@@ -621,7 +605,6 @@ fn interpolate_2d_simplicial_main_anti_edges_diagonals_and_bilinear() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(35),
@@ -651,7 +634,6 @@ fn interpolate_2d_simplicial_main_anti_edges_diagonals_and_bilinear() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(19),
@@ -680,7 +662,6 @@ fn interpolate_2d_simplicial_main_anti_edges_diagonals_and_bilinear() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(30),
@@ -735,12 +716,12 @@ fn modifier_errors_range_clamp_missing_err_priority_and_depth_limit() {
 
     // Clamp(min=30) на диапазоне [10, 20] -> `EmptyClampedRange`.
     assert_eq!(
-        evaluate_table(&tbl, &[RuntimeValue::Bool(true)], None, &mut eval_true, 0),
+        evaluate_table(&tbl, &[RuntimeValue::Bool(true)], None, &mut eval_true),
         EvalVal::Err(EvalError::EmptyClampedRange("mod_edge".into()))
     );
     // Числовой модификатор на `NotRegulated` -> `InvalidModifierForCell`.
     assert_eq!(
-        evaluate_table(&tbl, &[RuntimeValue::Bool(false)], None, &mut eval_true, 0),
+        evaluate_table(&tbl, &[RuntimeValue::Bool(false)], None, &mut eval_true),
         EvalVal::Err(EvalError::InvalidModifierForCell {
             table_id: "mod_edge".into(),
             modifier_id: "clamp_empty".into(),
@@ -772,19 +753,22 @@ fn modifier_errors_range_clamp_missing_err_priority_and_depth_limit() {
             &[RuntimeValue::Bool(true)],
             None,
             &mut eval_miss_then_err,
-            0
         ),
         EvalVal::Err(EvalError::DivisionByZero)
     );
 
-    // Превышение MAX_EXPR_DEPTH на входе -> MaxDepthExceeded.
+    // Превышение MAX_EXPR_DEPTH на входе -> MaxDepthExceeded (через рекурсивный API).
+    let mut eval_true_b =
+        |_: &Expr, _: usize, _: &mut EvalBudget| EvalVal::Ok(RuntimeValue::Bool(true));
+    let mut budget = EvalBudget::default();
     assert_eq!(
-        evaluate_table(
+        evaluate_table_with_budget(
             &tbl,
             &[RuntimeValue::Bool(true)],
             None,
-            &mut eval_true,
-            MAX_EXPR_DEPTH + 1
+            &mut eval_true_b,
+            MAX_EXPR_DEPTH + 1,
+            &mut budget,
         ),
         EvalVal::Err(EvalError::MaxDepthExceeded {
             max: MAX_EXPR_DEPTH
@@ -801,7 +785,7 @@ fn modifier_errors_range_clamp_missing_err_priority_and_depth_limit() {
         op: ModifierOp::OverrideCell(CellValue::Prohibited),
     }];
     assert_eq!(
-        evaluate_table(&tbl, &[RuntimeValue::Bool(true)], None, &mut eval_true, 0),
+        evaluate_table(&tbl, &[RuntimeValue::Bool(true)], None, &mut eval_true),
         EvalVal::Err(EvalError::IncomparableBestOfModifier("mod_edge".into()))
     );
 }
@@ -845,7 +829,6 @@ proptest! {
                 &[RuntimeValue::Rational(x.clone()), RuntimeValue::Rational(y.clone())],
                 None,
                 &mut cb,
-                0,
             );
             match res {
                 EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Quantity { value, .. })) => {
@@ -903,13 +886,7 @@ fn table_overlap_adjacent_open_closed_ranges_and_int_domain_edges() {
         modifiers: vec![],
     };
     assert_eq!(
-        evaluate_table(
-            &rng_tbl,
-            &[RuntimeValue::Rational(rat(10))],
-            None,
-            &mut cb,
-            0
-        ),
+        evaluate_table(&rng_tbl, &[RuntimeValue::Rational(rat(10))], None, &mut cb),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(1)))
     );
     assert_eq!(
@@ -917,8 +894,7 @@ fn table_overlap_adjacent_open_closed_ranges_and_int_domain_edges() {
             &rng_tbl,
             &[RuntimeValue::Rational(frac(101, 10))],
             None,
-            &mut cb,
-            0
+            &mut cb
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(2)))
     );
@@ -931,13 +907,7 @@ fn table_overlap_adjacent_open_closed_ranges_and_int_domain_edges() {
         inclusive_max: true,
     };
     assert_eq!(
-        evaluate_table(
-            &rng_tbl,
-            &[RuntimeValue::Rational(rat(10))],
-            None,
-            &mut cb,
-            0
-        ),
+        evaluate_table(&rng_tbl, &[RuntimeValue::Rational(rat(10))], None, &mut cb),
         EvalVal::Err(EvalError::TableOverlap("adj_ranges".into()))
     );
 
@@ -966,14 +936,13 @@ fn table_overlap_adjacent_open_closed_ranges_and_int_domain_edges() {
             &int_tbl,
             &[RuntimeValue::Rational(frac(5, 2))],
             None,
-            &mut cb,
-            0
+            &mut cb
         ),
         EvalVal::Err(EvalError::TypeMismatch { .. })
     ));
     let huge = ExactRational::from_i128(i128::from(i64::MAX) + 1);
     assert_eq!(
-        evaluate_table(&int_tbl, &[RuntimeValue::Rational(huge)], None, &mut cb, 0),
+        evaluate_table(&int_tbl, &[RuntimeValue::Rational(huge)], None, &mut cb),
         EvalVal::Ok(TableEvalOutcome::OutOfDomain)
     );
 }
@@ -1027,7 +996,7 @@ fn override_cell_formula_then_scale_and_wrong_arity() {
     };
     // Prohibited -> OverrideCell(15 000 mm = 15 m) -> Scale(2) = 30 m!
     assert_eq!(
-        evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_lit, 0),
+        evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_lit),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(30),
             UnitOfMeasure::Meter
@@ -1035,7 +1004,7 @@ fn override_cell_formula_then_scale_and_wrong_arity() {
     );
     // Неверная арность -> WrongTableArity.
     assert_eq!(
-        evaluate_table(&tbl, &[], None, &mut eval_lit, 0),
+        evaluate_table(&tbl, &[], None, &mut eval_lit),
         EvalVal::Err(EvalError::WrongTableArity {
             table_id: "override_chain".into(),
             expected: 1,
@@ -1071,7 +1040,6 @@ fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             frac(143, 5),
@@ -1101,7 +1069,6 @@ fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(31),
@@ -1131,7 +1098,6 @@ fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(14),
@@ -1161,7 +1127,6 @@ fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(47),
@@ -1191,7 +1156,6 @@ fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(26),
@@ -1274,7 +1238,6 @@ fn slice_overlap_in_1d_output_unit_none_and_percent_consistency() {
             ],
             None,
             &mut cb,
-            0,
         ),
         EvalVal::Err(EvalError::TableOverlap("slice_overlap_1d".into()))
     );
@@ -1318,8 +1281,7 @@ fn slice_overlap_in_1d_output_unit_none_and_percent_consistency() {
             &no_unit_tbl,
             &[RuntimeValue::Rational(rat(0))],
             None,
-            &mut cb,
-            0
+            &mut cb
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(10),
@@ -1331,8 +1293,7 @@ fn slice_overlap_in_1d_output_unit_none_and_percent_consistency() {
             &no_unit_tbl,
             &[RuntimeValue::Rational(rat(5))],
             None,
-            &mut cb,
-            0
+            &mut cb
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
             rat(15),
@@ -1383,8 +1344,7 @@ fn slice_overlap_in_1d_output_unit_none_and_percent_consistency() {
             &pct_tbl,
             &[RuntimeValue::Rational(rat(5))],
             None,
-            &mut eval_lit,
-            0
+            &mut eval_lit
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Quantity {
             value: rat(75),
@@ -1461,7 +1421,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
         _ => EvalVal::Missing,
     };
     assert_eq!(
-        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_t_m, 0),
+        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_t_m),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(20)))
     );
 
@@ -1471,7 +1431,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
         _ => EvalVal::Ok(RuntimeValue::Bool(true)),
     };
     assert_eq!(
-        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_f_t, 0),
+        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_f_t),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(50)))
     );
 
@@ -1498,7 +1458,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
         _ => EvalVal::Err(EvalError::DivisionByZero),
     };
     assert_eq!(
-        evaluate_table(&cum_err, &[RuntimeValue::Int(1)], None, &mut eval_ov, 0),
+        evaluate_table(&cum_err, &[RuntimeValue::Int(1)], None, &mut eval_ov),
         EvalVal::Err(EvalError::DivisionByZero)
     );
 
@@ -1519,7 +1479,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
     }];
     let mut eval_true = |_: &Expr, _: usize| EvalVal::Ok(RuntimeValue::Bool(true));
     assert_eq!(
-        evaluate_table(&temp_rt, &[RuntimeValue::Int(1)], None, &mut eval_true, 0),
+        evaluate_table(&temp_rt, &[RuntimeValue::Int(1)], None, &mut eval_true),
         EvalVal::Err(EvalError::InvalidTemperatureOp("table_modifier_scale"))
     );
 
@@ -1531,13 +1491,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
         op: ModifierOp::Scale(ExactRational::zero()),
     }];
     assert_eq!(
-        evaluate_table(
-            &zero_scale,
-            &[RuntimeValue::Int(1)],
-            None,
-            &mut eval_true,
-            0
-        ),
+        evaluate_table(&zero_scale, &[RuntimeValue::Int(1)], None, &mut eval_true),
         EvalVal::Err(EvalError::NonPositiveScale)
     );
 
@@ -1622,7 +1576,6 @@ proptest! {
                 &[RuntimeValue::Rational(rat(ux)), RuntimeValue::Rational(rat(vy))],
                 None,
                 &mut cb,
-                0,
             );
             prop_assert_eq!(
                 res,
@@ -1633,4 +1586,396 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+fn proportional_eval_budget_on_large_table_exact_and_1d() {
+    let entries: Vec<TableEntry> = (0i64..1_000)
+        .map(|i| TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(i))],
+            cell: CellValue::Value(LiteralValue::Int(i * 10)),
+        })
+        .collect();
+    let mut tbl = SmartTable {
+        id: "big_budget".to_owned(),
+        source_span: "Бюджет".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::IntRange { min: 0, max: 1_000 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries,
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut no_cb = |_: &Expr, _: usize, _: &mut EvalBudget| EvalVal::Missing;
+
+    // 1 000 записей при бюджете 10 шагов -> `EvalBudgetExceeded` в ExactMatch.
+    let mut small = EvalBudget::new(10);
+    assert_eq!(
+        evaluate_table_with_budget(
+            &tbl,
+            &[RuntimeValue::Int(999)],
+            None,
+            &mut no_cb,
+            0,
+            &mut small,
+        ),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 10 })
+    );
+
+    // И то же самое в `Interpolate1D` (пропорциональное списание до обхода сетки).
+    tbl.axes[0].domain = TableDomain::RationalRange {
+        min: rat(0),
+        max: rat(1_000),
+        inclusive_min: true,
+        inclusive_max: true,
+    };
+    tbl.axes[0].match_mode = AxisMatchMode::Interpolate;
+    tbl.interpolation = InterpolationMode::Interpolate1D { axis: 0 };
+    let mut small_1d = EvalBudget::new(10);
+    assert_eq!(
+        evaluate_table_with_budget(
+            &tbl,
+            &[RuntimeValue::Rational(frac(1_001, 2))],
+            None,
+            &mut no_cb,
+            0,
+            &mut small_1d,
+        ),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 10 })
+    );
+}
+
+#[test]
+fn cumulative_strict_ite_3val_override_after_missing_and_error_checks() {
+    let mut tbl = SmartTable {
+        id: "cum_ite".to_owned(),
+        source_span: "Cumulative ITE".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Value(LiteralValue::Int(10)),
+        }],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![
+            TableModifier {
+                id: "m_miss".to_owned(),
+                source_note: "1".to_owned(),
+                when: Expr::Literal(LiteralValue::Int(1)),
+                op: ModifierOp::Scale(rat(2)),
+            },
+            TableModifier {
+                id: "m_override".to_owned(),
+                source_note: "2".to_owned(),
+                when: Expr::Literal(LiteralValue::Bool(true)),
+                op: ModifierOp::OverrideCell(CellValue::Value(LiteralValue::Int(99))),
+            },
+        ],
+    };
+    let mut eval_cond = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Bool(b)) => EvalVal::Ok(RuntimeValue::Bool(*b)),
+        _ => EvalVal::Missing,
+    };
+
+    // `ite_3val(true, 99, Missing) == 99`: полный `OverrideCell` восстанавливает значение!
+    assert_eq!(
+        evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_cond),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(99)))
+    );
+
+    // `OverrideCell(Prohibited)` после `Missing`, затем `Scale(2)` -> `InvalidModifierForCell`!
+    tbl.modifiers[1].op = ModifierOp::OverrideCell(CellValue::Prohibited);
+    tbl.modifiers.push(TableModifier {
+        id: "m_bad_scale".to_owned(),
+        source_note: "3".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(rat(2)),
+    });
+    assert_eq!(
+        evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_cond),
+        EvalVal::Err(EvalError::InvalidModifierForCell {
+            table_id: "cum_ite".into(),
+            modifier_id: "m_bad_scale".into(),
+        })
+    );
+
+    // Числовой модификатор `Scale(0)` после `Missing` не проглатывает ошибку -> `NonPositiveScale`.
+    tbl.modifiers.remove(1);
+    tbl.modifiers[1].op = ModifierOp::Scale(ExactRational::zero());
+    assert_eq!(
+        evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_cond),
+        EvalVal::Err(EvalError::NonPositiveScale)
+    );
+}
+
+#[test]
+fn slope_quantity_incompatible_formula_output_and_rational_bit_limit() {
+    // 1. `PhysicalQuantity::Slope` (`1/12` пандуса) на таблице без `output_unit` и в `BestOf`.
+    let slope_tbl = SmartTable {
+        id: "ramp_slope".to_owned(),
+        source_span: "Уклон пандуса".to_owned(),
+        axes: vec![TableAxis {
+            name: "slope".to_owned(),
+            domain: TableDomain::RationalRange {
+                min: rat(0),
+                max: rat(1),
+                inclusive_min: true,
+                inclusive_max: true,
+            },
+            match_mode: AxisMatchMode::Interpolate,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::Interpolate1D { axis: 0 },
+        output_type: PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Slope,
+            canonical_unit: UnitOfMeasure::Ratio,
+        },
+        output_unit: None,
+        entries: vec![
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(0)))],
+                cell: CellValue::Value(LiteralValue::Quantity {
+                    value: frac(1, 12),
+                    quantity: PhysicalQuantity::Slope,
+                    unit: UnitOfMeasure::Ratio,
+                }),
+            },
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(1)))],
+                cell: CellValue::Value(LiteralValue::Quantity {
+                    value: frac(1, 4),
+                    quantity: PhysicalQuantity::Slope,
+                    unit: UnitOfMeasure::Ratio,
+                }),
+            },
+        ],
+        modifier_policy: ModifierPolicy::BestOf(BonusDirection::Maximize),
+        modifiers: vec![TableModifier {
+            id: "alt_rat".to_owned(),
+            source_note: "1".to_owned(),
+            when: Expr::Literal(LiteralValue::Bool(true)),
+            op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(
+                LiteralValue::Rational(frac(1, 5)),
+            ))),
+        }],
+    };
+    let mut eval_lit = |e: &Expr, _: usize| match e {
+        Expr::Literal(l) => EvalVal::Ok(RuntimeValue::from_literal(l)),
+        _ => EvalVal::Missing,
+    };
+    assert_eq!(
+        evaluate_table(
+            &slope_tbl,
+            &[RuntimeValue::Quantity {
+                value: frac(1, 2),
+                quantity: PhysicalQuantity::Slope,
+                unit: UnitOfMeasure::Ratio,
+            }],
+            None,
+            &mut eval_lit,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Rational(frac(1, 5))))
+    );
+
+    // 2. `Cell::Formula` возвращающая несовместимую размерность -> Fail-Closed `Unit(IncompatibleQuantities)`.
+    let bad_formula_tbl = SmartTable {
+        id: "bad_formula_si".to_owned(),
+        source_span: "Формула СИ".to_owned(),
+        axes: vec![TableAxis {
+            name: "k".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Length,
+            canonical_unit: UnitOfMeasure::Meter,
+        },
+        output_unit: Some(UnitOfMeasure::Meter),
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Formula(Expr::Literal(LiteralValue::Int(1))),
+        }],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut eval_wrong_si = |_: &Expr, _: usize| {
+        EvalVal::Ok(RuntimeValue::Quantity {
+            value: rat(5),
+            quantity: PhysicalQuantity::Time,
+            unit: UnitOfMeasure::Second,
+        })
+    };
+    assert_eq!(
+        evaluate_table(
+            &bad_formula_tbl,
+            &[RuntimeValue::Int(1)],
+            None,
+            &mut eval_wrong_si,
+        ),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+            from: PhysicalQuantity::Time,
+            to: PhysicalQuantity::Length,
+        }))
+    );
+
+    // 3. Ограничение роста битности `BigRational` в цепочке `Scale` -> `RationalBitLimitExceeded`.
+    let big_scale = ExactRational::from_i128(1i128 << 120);
+    let big_modifiers: Vec<TableModifier> = (0..150)
+        .map(|i| TableModifier {
+            id: format!("s_{i}"),
+            source_note: "рост".to_owned(),
+            when: Expr::Literal(LiteralValue::Bool(true)),
+            op: ModifierOp::Scale(big_scale.clone()),
+        })
+        .collect();
+    let blowup_tbl = SmartTable {
+        id: "bit_blowup".to_owned(),
+        source_span: "Битность".to_owned(),
+        axes: vec![TableAxis {
+            name: "k".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Value(LiteralValue::Int(3)),
+        }],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: big_modifiers,
+    };
+    let mut eval_true = |_: &Expr, _: usize| EvalVal::Ok(RuntimeValue::Bool(true));
+    assert_eq!(
+        evaluate_table(&blowup_tbl, &[RuntimeValue::Int(1)], None, &mut eval_true),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded {
+            max_bits: MAX_MODIFIER_RATIONAL_BITS,
+        })
+    );
+}
+
+#[test]
+fn anchor_axis_key_normalizes_ontology_scope_enum_string_and_class_equivalence() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let root = graph
+        .root_class_id(UpperRootKind::EnvelopeElement)
+        .expect("EnvelopeElement");
+    let c1 = graph
+        .add_class("wall_a", "Стена А", UpperRootKind::Wall, Some(root), false)
+        .expect("c1");
+    let c2 = graph
+        .add_class("wall_b", "Стена Б", UpperRootKind::Wall, Some(root), false)
+        .expect("c2");
+    let closure = OntologyClosure::build_from_graph(&graph).expect("closure");
+
+    let mut scope_ab = OntologyScope::for_class(c1);
+    scope_ab.include_classes.push(c2);
+    let mut scope_ba = OntologyScope::for_class(c2);
+    scope_ba.include_classes.push(c1);
+
+    // 1D-таблица: на x=0 ключ `[c1, c2]` и `Enum("I")`, на x=10 ключ `[c2, c1]` и `String("I")`.
+    // `AnchorAxisKey` обязан распознать их как один срез и интерполировать без ложного `TableOverlap`.
+    let tbl = SmartTable {
+        id: "anchor_norm".to_owned(),
+        source_span: "Якорь среза".to_owned(),
+        axes: vec![
+            TableAxis {
+                name: "elem".to_owned(),
+                domain: TableDomain::Ontology(OntologyScope::for_class(root)),
+                match_mode: AxisMatchMode::Exact,
+                unit: None,
+            },
+            TableAxis {
+                name: "grade".to_owned(),
+                domain: TableDomain::EnumSet {
+                    values: vec!["I".into()],
+                },
+                match_mode: AxisMatchMode::Exact,
+                unit: None,
+            },
+            TableAxis {
+                name: "x".to_owned(),
+                domain: TableDomain::RationalRange {
+                    min: rat(0),
+                    max: rat(10),
+                    inclusive_min: true,
+                    inclusive_max: true,
+                },
+                match_mode: AxisMatchMode::Interpolate,
+                unit: None,
+            },
+        ],
+        interpolation: InterpolationMode::Interpolate1D { axis: 2 },
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![
+            TableEntry {
+                keys: vec![
+                    AxisKey::OntologyScope(scope_ab),
+                    AxisKey::Exact(LiteralValue::Enum("I".into())),
+                    AxisKey::Exact(LiteralValue::Rational(rat(0))),
+                ],
+                cell: CellValue::Value(LiteralValue::Int(10)),
+            },
+            TableEntry {
+                keys: vec![
+                    AxisKey::OntologyScope(scope_ba),
+                    AxisKey::Exact(LiteralValue::String("I".into())),
+                    AxisKey::Exact(LiteralValue::Rational(rat(10))),
+                ],
+                cell: CellValue::Value(LiteralValue::Int(30)),
+            },
+        ],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut cb = no_expr;
+    assert_eq!(
+        evaluate_table(
+            &tbl,
+            &[
+                RuntimeValue::Class(c1),
+                RuntimeValue::Enum("I".into()),
+                RuntimeValue::Rational(rat(5)),
+            ],
+            Some(&closure),
+            &mut cb,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(20)))
+    );
+
+    // Эквивалентность `Exact(Class(c1))` и `OntologyScope::for_class(c1)` в одном срезе.
+    let mut tbl_cls = tbl;
+    tbl_cls.entries[0].keys[0] = AxisKey::Exact(LiteralValue::Class(c1));
+    tbl_cls.entries[1].keys[0] = AxisKey::OntologyScope(OntologyScope::for_class(c1));
+    assert_eq!(
+        evaluate_table(
+            &tbl_cls,
+            &[
+                RuntimeValue::Class(c1),
+                RuntimeValue::Enum("I".into()),
+                RuntimeValue::Rational(rat(5)),
+            ],
+            Some(&closure),
+            &mut cb,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(20)))
+    );
 }

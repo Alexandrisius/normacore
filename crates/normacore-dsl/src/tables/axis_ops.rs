@@ -1,12 +1,13 @@
 //! Операции над осями, ключами `AxisKey`, диапазонами и числовыми модификаторами `SmartTables v3`.
 
 use normacore_core::{
-    ClassId, ExactRational, OntologyScope, PhysicalQuantity, UnitOfMeasure, convert_exact,
+    ClassId, ExactRational, PhysicalQuantity as Pq, UnitError, UnitOfMeasure, convert_exact,
 };
 
 use crate::eval::value::{EvalError as E, RuntimeValue as Rv};
 use crate::ir::{
-    AxisKey, LiteralValue as Lit, ModifierOp as Op, TableAxis, TableDomain as Dom, TableEntry,
+    AxisKey, LiteralValue as Lit, MAX_MODIFIER_RATIONAL_BITS, ModifierOp as Op, TableAxis,
+    TableDomain as Dom, TableEntry,
 };
 
 /// Формирует безопасную ошибку `EvalError::TypeMismatch` (без сырого дампа данных).
@@ -17,9 +18,37 @@ pub(crate) fn type_err(op: &'static str, details: impl Into<String>) -> E {
     }
 }
 
-/// Проверяет, принадлежит ли размерность `Dimensionless` или `Count`.
-pub(crate) const fn is_dimless_or_count(q: PhysicalQuantity) -> bool {
-    matches!(q, PhysicalQuantity::Dimensionless | PhysicalQuantity::Count)
+/// Проверяет, принадлежит ли размерность безразмерному семейству (`Dimensionless | Slope | Count`).
+pub(crate) const fn is_dimless_or_count(q: Pq) -> bool {
+    matches!(q, Pq::Dimensionless | Pq::Slope | Pq::Count)
+}
+
+/// Проверяет инвариант совместимости пары `(quantity, unit)` в рантайме (`Fail-Closed`).
+pub(crate) const fn check_qty_unit(quantity: Pq, unit: UnitOfMeasure) -> Result<(), E> {
+    if unit.is_compatible_with(quantity) {
+        Ok(())
+    } else {
+        Err(E::Unit(UnitError::IncompatibleQuantities {
+            from: quantity,
+            to: unit.quantity(),
+        }))
+    }
+}
+
+/// Проверяет битовую длину `BigRational` против экспоненциального роста в `Cumulative`-модификаторах.
+pub(crate) fn check_rational_bits(r: &ExactRational) -> Result<(), E> {
+    if r.is_small() {
+        return Ok(());
+    }
+    let big = r.to_big_rational();
+    let max_b = big.numer().bits().max(big.denom().bits());
+    if max_b > MAX_MODIFIER_RATIONAL_BITS {
+        Err(E::RationalBitLimitExceeded {
+            max_bits: MAX_MODIFIER_RATIONAL_BITS,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 /// Извлекает точное `i64` из `ExactRational`, если знаменатель равен `1` и число влезает в `i64`.
@@ -38,9 +67,12 @@ pub(crate) fn axis_arg_to_rational(arg: &Rv, axis: &TableAxis) -> Result<ExactRa
         Rv::Int(n) => Ok(ExactRational::from_i64(*n)),
         Rv::Quantity {
             value,
-            quantity: PhysicalQuantity::Dimensionless | PhysicalQuantity::Count,
+            quantity,
             unit,
-        } => Ok(unit.to_canonical_affine().to_canonical(value)),
+        } if is_dimless_or_count(*quantity) => {
+            check_qty_unit(*quantity, *unit)?;
+            Ok(unit.to_canonical_affine().to_canonical(value))
+        }
         other => Err(type_err(
             "axis_rational",
             format!("ось `{}` не принимает {}", axis.name, other.kind_name()),
@@ -66,9 +98,10 @@ pub(crate) fn axis_arg_to_int(arg: &Rv, axis: &TableAxis) -> Result<Option<i64>,
         Rv::Rational(r) if r.is_integer() => Ok(to_i64_if_fits(r)),
         Rv::Quantity {
             value,
-            quantity: PhysicalQuantity::Dimensionless | PhysicalQuantity::Count,
+            quantity,
             unit,
-        } => {
+        } if is_dimless_or_count(*quantity) => {
+            check_qty_unit(*quantity, *unit)?;
             let target = axis
                 .unit
                 .unwrap_or_else(|| unit.quantity().canonical_unit());
@@ -102,16 +135,19 @@ pub(crate) fn key_lit_to_rational(lit: &Lit, axis: &TableAxis) -> Result<ExactRa
             value,
             quantity,
             unit,
-        } => match axis.unit {
-            Some(target) => Ok(convert_exact(value, *unit, target)?),
-            None if is_dimless_or_count(*quantity) => {
-                Ok(unit.to_canonical_affine().to_canonical(value))
+        } => {
+            check_qty_unit(*quantity, *unit)?;
+            match axis.unit {
+                Some(target) => Ok(convert_exact(value, *unit, target)?),
+                None if is_dimless_or_count(*quantity) => {
+                    Ok(unit.to_canonical_affine().to_canonical(value))
+                }
+                None => Err(type_err(
+                    "axis_key",
+                    format!("размерный ключ на безразмерной оси `{}`", axis.name),
+                )),
             }
-            None => Err(type_err(
-                "axis_key",
-                format!("размерный ключ на безразмерной оси `{}`", axis.name),
-            )),
-        },
+        }
         _ => Err(type_err(
             "axis_key",
             format!("нечисловой ключ на оси `{}`", axis.name),
@@ -147,20 +183,20 @@ pub(crate) fn in_rational_range(
     lo && hi
 }
 
-/// Применяет числовой `ModifierOp` к `ExactRational` без лишних клонов и с Fail-Closed проверками.
+/// Применяет числовой `ModifierOp` к `ExactRational` с Fail-Closed проверками и лимитом битности.
 pub(crate) fn apply_rational_modifier(
     table_id: &str,
     v: &ExactRational,
     op: &Op,
 ) -> Result<ExactRational, E> {
-    match op {
+    let out = match op {
         Op::Scale(k) => {
             if !k.is_positive() {
                 return Err(E::NonPositiveScale);
             }
-            Ok(v * k)
+            v * k
         }
-        Op::Add(d) => Ok(v + d),
+        Op::Add(d) => v + d,
         Op::Clamp { min, max } => {
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
@@ -175,13 +211,15 @@ pub(crate) fn apply_rational_modifier(
                 Some(hi) if after_lo > hi => hi,
                 _ => after_lo,
             };
-            Ok(after_hi.clone())
+            after_hi.clone()
         }
-        Op::OverrideCell(_) => Ok(v.clone()),
-    }
+        Op::OverrideCell(_) => v.clone(),
+    };
+    check_rational_bits(&out)?;
+    Ok(out)
 }
 
-/// Применяет числовой `ModifierOp` к границам `Range` без лишних клонов и с Fail-Closed проверками.
+/// Применяет числовой `ModifierOp` к границам `Range` с Fail-Closed проверками и лимитом битности.
 pub(crate) fn apply_range_modifier(
     table_id: &str,
     min: ExactRational,
@@ -218,41 +256,96 @@ pub(crate) fn apply_range_modifier(
     if lo > hi {
         return Err(E::EmptyClampedRange(table_id.to_owned()));
     }
+    check_rational_bits(&lo)?;
+    check_rational_bits(&hi)?;
     Ok((lo, hi))
 }
 
-/// Проверяет семантическую эквивалентность двух ключей одной не-интерполируемой оси.
-pub(crate) fn axis_keys_equivalent(a: &AxisKey, b: &AxisKey, axis: &TableAxis) -> Result<bool, E> {
-    if a == b {
-        return Ok(true);
+/// Преднормализованный ключ не-интерполируемой оси для `O(1)`/`O(K)` сравнения без повторных сортировок.
+pub(crate) enum AnchorAxisKey<'a> {
+    Num(ExactRational),
+    Str(&'a str),
+    Scope {
+        include: Vec<ClassId>,
+        exclude: Vec<ClassId>,
+        include_subclasses: bool,
+    },
+    Raw(&'a AxisKey),
+}
+
+impl<'a> AnchorAxisKey<'a> {
+    /// Строит нормализованный якорь ключа оси один раз на срез.
+    pub(crate) fn from_key(key: &'a AxisKey, axis: &TableAxis) -> Result<Self, E> {
+        match key {
+            AxisKey::Exact(lit)
+                if matches!(
+                    axis.domain,
+                    Dom::RationalRange { .. } | Dom::IntRange { .. }
+                ) =>
+            {
+                Ok(Self::Num(key_lit_to_rational(lit, axis)?))
+            }
+            AxisKey::Exact(Lit::Enum(s) | Lit::String(s)) => Ok(Self::Str(s.as_str())),
+            AxisKey::Exact(Lit::Class(c)) => Ok(Self::Scope {
+                include: vec![*c],
+                exclude: Vec::new(),
+                include_subclasses: true,
+            }),
+            AxisKey::OntologyScope(sc) => Ok(Self::Scope {
+                include: norm_classes(&sc.include_classes),
+                exclude: norm_classes(&sc.exclude_classes),
+                include_subclasses: sc.include_subclasses,
+            }),
+            other => Ok(Self::Raw(other)),
+        }
     }
-    match (a, b) {
-        (AxisKey::Exact(la), AxisKey::Exact(lb))
-            if matches!(
-                axis.domain,
-                Dom::RationalRange { .. } | Dom::IntRange { .. }
-            ) =>
-        {
-            Ok(key_lit_to_rational(la, axis)? == key_lit_to_rational(lb, axis)?)
+
+    /// Проверяет семантическую эквивалентность ключа `key` преднормализованному якорю.
+    pub(crate) fn matches(&self, key: &AxisKey, axis: &TableAxis) -> Result<bool, E> {
+        match (self, key) {
+            (Self::Raw(a), b) => Ok(*a == b),
+            (Self::Num(a), AxisKey::Exact(lb)) => Ok(*a == key_lit_to_rational(lb, axis)?),
+            (Self::Str(a), AxisKey::Exact(Lit::Enum(b) | Lit::String(b))) => Ok(*a == b.as_str()),
+            (
+                Self::Scope {
+                    include,
+                    exclude,
+                    include_subclasses,
+                },
+                AxisKey::Exact(Lit::Class(c)),
+            ) => Ok(*include_subclasses && exclude.is_empty() && include.as_slice() == [*c]),
+            (
+                Self::Scope {
+                    include,
+                    exclude,
+                    include_subclasses,
+                },
+                AxisKey::OntologyScope(sc),
+            ) => Ok(*include_subclasses == sc.include_subclasses
+                && classes_eq_norm(include, &sc.include_classes)
+                && classes_eq_norm(exclude, &sc.exclude_classes)),
+            _ => Ok(false),
         }
-        (AxisKey::OntologyScope(sa), AxisKey::OntologyScope(sb)) => {
-            Ok(scopes_structurally_eq(sa, sb))
-        }
-        _ => Ok(false),
     }
 }
 
-/// Сравнивает два `OntologyScope` с точностью до перестановки списков классов.
-fn scopes_structurally_eq(a: &OntologyScope, b: &OntologyScope) -> bool {
-    if a.include_subclasses != b.include_subclasses {
-        return false;
-    }
-    let norm = |xs: &[ClassId]| {
-        let mut v = xs.to_vec();
+/// Нормализует список `ClassId` сортировкой и дедупликацией (один раз при создании якоря).
+fn norm_classes(xs: &[ClassId]) -> Vec<ClassId> {
+    let mut v = xs.to_vec();
+    if v.len() > 1 {
         v.sort_unstable();
         v.dedup();
-        v
-    };
-    norm(&a.include_classes) == norm(&b.include_classes)
-        && norm(&a.exclude_classes) == norm(&b.exclude_classes)
+    }
+    v
+}
+
+/// Сравнивает отсортированный уникальный срез `norm` со срезом `raw` с zero-alloc fast-path.
+fn classes_eq_norm(norm: &[ClassId], raw: &[ClassId]) -> bool {
+    if raw == norm {
+        return true;
+    }
+    if raw.len() <= 1 && norm.len() <= 1 {
+        return false;
+    }
+    norm_classes(raw) == norm
 }

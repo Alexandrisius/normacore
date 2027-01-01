@@ -8,8 +8,8 @@ use crate::ir::{
     MAX_TABLE_AXES, SmartTable, TableDomain as Dom, TableEntry, TableEvalOutcome as Out,
 };
 use crate::tables::axis_ops::{
-    axis_arg_to_int, axis_arg_to_rational, axis_keys_equivalent, entry_axis_coord,
-    in_rational_range, key_lit_to_rational, type_err,
+    AnchorAxisKey, axis_arg_to_int, axis_arg_to_rational, entry_axis_coord, in_rational_range,
+    key_lit_to_rational, type_err,
 };
 use crate::tables::interp::{Grid2DMode, GridHit, eval_1d_slice, eval_2d_slice};
 
@@ -28,6 +28,9 @@ enum NormArg<'a> {
 /// Стековый буфер нормализованных аргументов таблицы (`0` heap-аллокаций `Vec`).
 type StackNormArgs<'a> = ([Option<NormArg<'a>>; MAX_TABLE_AXES], usize);
 
+/// Преднормализованный якорь не-интерполируемых осей одного среза (кэшируется 1 раз на срез).
+type SliceAnchor<'a> = Vec<(usize, AnchorAxisKey<'a>)>;
+
 /// Контекст вычисления одной таблицы `SmartTable`.
 pub(super) struct TableCtx<'a> {
     /// Вычисляемая таблица.
@@ -38,18 +41,20 @@ pub(super) struct TableCtx<'a> {
     pub(super) depth: usize,
 }
 
-/// Вычисляет таблицу `SmartTable` со стандартным бюджетом шагов `EvalBudget::default()`.
+/// Вычисляет таблицу `SmartTable` для корневого нерекурсивного вызова (`depth = 0`).
+///
+/// Рекурсивные оценщики выражений (`Expr::TableLookup`, `RuleBody::TableCheck`) обязаны
+/// вызывать [`evaluate_table_with_budget`], передавая общий сквозной [`EvalBudget`].
 #[must_use]
 pub fn evaluate_table(
     table: &SmartTable,
     args: &[Rv],
     closure: Option<&OntologyClosure>,
     eval_expr: &mut dyn FnMut(&Expr, usize) -> V<Rv>,
-    depth: usize,
 ) -> V<Out> {
     let mut budget = EvalBudget::default();
     let mut wrapped = |expr: &Expr, d: usize, _b: &mut EvalBudget| eval_expr(expr, d);
-    evaluate_table_with_budget(table, args, closure, &mut wrapped, depth, &mut budget)
+    evaluate_table_with_budget(table, args, closure, &mut wrapped, 0, &mut budget)
 }
 
 /// Вычисляет таблицу `SmartTable` со сквозным бюджетом шагов `budget` (защита от DAG `DoS`).
@@ -185,7 +190,7 @@ impl TableCtx<'_> {
         }
     }
 
-    /// Точный поиск (`ExactMatch`) с ранним выходом на 2-м совпадении и `0` промежуточных `Vec`.
+    /// Точный поиск (`ExactMatch`) с ранним выходом на 2-м совпадении и списанием `EvalBudget`.
     fn eval_exact(
         &self,
         norm: &[Option<NormArg<'_>>],
@@ -193,7 +198,12 @@ impl TableCtx<'_> {
         budget: &mut EvalBudget,
     ) -> V<Out> {
         let mut found: Option<&TableEntry> = None;
-        for entry in &self.t.entries {
+        for (scanned, entry) in self.t.entries.iter().enumerate() {
+            if scanned & 63 == 63
+                && let Err(e) = budget.consume()
+            {
+                return V::Err(e);
+            }
             match self.entry_matches_slice(entry, norm, &[]) {
                 Ok(true) => {
                     if found.is_some() {
@@ -211,7 +221,7 @@ impl TableCtx<'_> {
         }
     }
 
-    /// 1D-интерполяция по срезу с детектом перекрытия ключей не-интерполируемых осей.
+    /// 1D-интерполяция по срезу с пропорциональным `EvalBudget` и детектом перекрытия срезов.
     fn eval_1d(
         &self,
         norm: &[Option<NormArg<'_>>],
@@ -219,6 +229,9 @@ impl TableCtx<'_> {
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
+        if let Err(e) = budget.consume_units(1 + self.t.entries.len() / 64) {
+            return V::Err(e);
+        }
         let Some(axis) = self.t.axes.get(ax) else {
             return V::Err(E::TableGap(self.id()));
         };
@@ -229,7 +242,7 @@ impl TableCtx<'_> {
             ));
         };
         let skip = [ax];
-        let mut anchor: Option<&TableEntry> = None;
+        let mut anchor: Option<SliceAnchor<'_>> = None;
         let iter = self.t.entries.iter().filter_map(|entry| {
             match self.entry_matches_slice(entry, norm, &skip) {
                 Ok(false) => None,
@@ -252,7 +265,7 @@ impl TableCtx<'_> {
         }
     }
 
-    /// 2D-интерполяция по срезу с детектом перекрытия ключей не-интерполируемых осей.
+    /// 2D-интерполяция по срезу с пропорциональным `EvalBudget` и детектом перекрытия срезов.
     fn eval_2d(
         &self,
         norm: &[Option<NormArg<'_>>],
@@ -261,6 +274,9 @@ impl TableCtx<'_> {
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
+        if let Err(e) = budget.consume_units(1 + self.t.entries.len() / 64) {
+            return V::Err(e);
+        }
         let (Some(axis_x), Some(axis_y)) = (self.t.axes.get(ax), self.t.axes.get(ay)) else {
             return V::Err(E::TableGap(self.id()));
         };
@@ -276,7 +292,7 @@ impl TableCtx<'_> {
             ));
         };
         let skip = [ax, ay];
-        let mut anchor: Option<&TableEntry> = None;
+        let mut anchor: Option<SliceAnchor<'_>> = None;
         let iter = self.t.entries.iter().filter_map(|entry| {
             match self.entry_matches_slice(entry, norm, &skip) {
                 Ok(false) => None,
@@ -302,23 +318,25 @@ impl TableCtx<'_> {
         }
     }
 
-    /// Проверяет, что все записи среза имеют эквивалентные ключи на не-интерполируемых осях
-    /// (запрещает ложную интерполяцию между перекрывающимися срезами).
+    /// Проверяет согласованность ключей не-интерполируемых осей по преднормализованному якорю.
     fn check_slice_consistency<'e>(
         &self,
-        anchor: &mut Option<&'e TableEntry>,
+        anchor: &mut Option<SliceAnchor<'e>>,
         entry: &'e TableEntry,
         skip: &[usize],
     ) -> Result<(), E> {
-        let Some(first) = *anchor else {
-            *anchor = Some(entry);
+        let Some(ref first) = *anchor else {
+            let mut keys = Vec::with_capacity(self.t.axes.len().saturating_sub(skip.len()));
+            for (idx, axis) in self.t.axes.iter().enumerate() {
+                if !skip.contains(&idx) {
+                    keys.push((idx, AnchorAxisKey::from_key(&entry.keys[idx], axis)?));
+                }
+            }
+            *anchor = Some(keys);
             return Ok(());
         };
-        for (idx, axis) in self.t.axes.iter().enumerate() {
-            if skip.contains(&idx) {
-                continue;
-            }
-            if !axis_keys_equivalent(&first.keys[idx], &entry.keys[idx], axis)? {
+        for (idx, a_key) in first {
+            if !a_key.matches(&entry.keys[*idx], &self.t.axes[*idx])? {
                 return Err(E::TableOverlap(self.id()));
             }
         }

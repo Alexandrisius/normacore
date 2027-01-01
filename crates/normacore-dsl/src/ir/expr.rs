@@ -10,7 +10,7 @@ use crate::ir::expr_raw::RawExpr;
 use crate::ir::types::{
     AggregationScope, IrValidationError, LiteralValue, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
     MAX_IN_SET_ITEMS, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, ProjectContextField, SiteContextField,
-    SpatialLocality, SpatialPredicateKind, check_limit, validate_ontology_scope,
+    SpatialLocality, SpatialPredicateKind, check_limit, validate_ident, validate_ontology_scope,
 };
 
 /// Унарный оператор выражения `Core IR`.
@@ -220,11 +220,7 @@ pub(crate) fn validate_aggregate_header(
     group_by: Option<PropId>,
     has_body: bool,
 ) -> Result<(), IrValidationError> {
-    if var.trim().is_empty() {
-        return Err(IrValidationError::EmptyIdentifier {
-            kind: "aggregate.var",
-        });
-    }
+    validate_ident("aggregate.var", var)?;
     if group_by.is_some() && !matches!(op, AggregateOp::All | AggregateOp::Any) {
         return Err(IrValidationError::InvalidExpr(
             "group_by поддерживается только для логических агрегатов All/Any",
@@ -290,7 +286,8 @@ impl Expr {
                     }
                     stack.push((expr, next));
                 }
-                Self::TableLookup { args, .. } => {
+                Self::TableLookup { table_id, args } => {
+                    validate_ident("table_lookup.table_id", table_id)?;
                     check_limit("table_lookup_args", args.len(), MAX_TABLE_AXES)?;
                     for arg in args.iter().rev() {
                         stack.push((arg, next));
@@ -322,13 +319,14 @@ impl Expr {
                     if let Some(sc) = target_scope {
                         validate_ontology_scope(sc)?;
                     }
-                    for (_, p) in params.iter().rev() {
+                    for (name, p) in params.iter().rev() {
+                        validate_ident("spatial_call.param", name)?;
                         stack.push((p, next));
                     }
                 }
+                Self::VarProp { var, .. } => validate_ident("var_prop.var", var)?,
                 Self::SelfProp(_)
                 | Self::SelfClass
-                | Self::VarProp { .. }
                 | Self::RelatedProp { .. }
                 | Self::ProjectField(_)
                 | Self::SiteField(_)
@@ -340,34 +338,90 @@ impl Expr {
     }
 }
 
-/// Итеративный `Drop` для `Expr` (защита от stack overflow при освобождении глубоких деревьев).
+/// Итеративный `Drop` для `Expr` без stack overflow и повторных аллокаций `Vec`.
 impl Drop for Expr {
     fn drop(&mut self) {
+        if !self.needs_drain() {
+            return;
+        }
         let mut stack = Vec::new();
         drain_expr_children(self, &mut stack);
         while let Some(mut node) = stack.pop() {
-            drain_expr_children(&mut node, &mut stack);
+            if node.needs_drain() {
+                drain_expr_children(&mut node, &mut stack);
+            }
         }
     }
 }
 
-/// Переносит дочерние узлы `Expr` в стек освобождения, заменяя их лёгким `SelfClass`.
+impl Expr {
+    /// Возвращает `true` для листового узла, не содержащего вложенных `Expr`.
+    const fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::Literal(_)
+                | Self::SelfProp(_)
+                | Self::SelfClass
+                | Self::VarProp { .. }
+                | Self::RelatedProp { .. }
+                | Self::ProjectField(_)
+                | Self::SiteField(_)
+                | Self::HasRole(_)
+                | Self::IsClass(_)
+        )
+    }
+
+    /// Возвращает `true`, если у узла есть не-листовые дети или непустые дочерние контейнеры.
+    fn needs_drain(&self) -> bool {
+        match self {
+            Self::Unary { expr, .. } | Self::Round { expr, .. } | Self::InSet { expr, .. } => {
+                !expr.is_leaf()
+            }
+            Self::Binary { left, right, .. } => !left.is_leaf() || !right.is_leaf(),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => !cond.is_leaf() || !then_branch.is_leaf() || !else_branch.is_leaf(),
+            Self::InRange { expr, min, max, .. } => {
+                !expr.is_leaf() || !min.is_leaf() || !max.is_leaf()
+            }
+            Self::TableLookup { args, .. } => !args.is_empty(),
+            Self::Aggregate { filter, body, .. } => filter.is_some() || body.is_some(),
+            Self::SpatialCall { params, .. } => !params.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// Переносит не-листовых детей `Expr` в стек, оставляя на месте листья/пустые контейнеры.
 fn drain_expr_children(node: &mut Expr, stack: &mut Vec<Expr>) {
-    let take_box = |b: &mut Box<Expr>| std::mem::replace(b.as_mut(), Expr::SelfClass);
+    let mut take_box = |b: &mut Box<Expr>| {
+        if !b.is_leaf() {
+            stack.push(std::mem::replace(b.as_mut(), Expr::SelfClass));
+        }
+    };
     match node {
         Expr::Unary { expr, .. } | Expr::Round { expr, .. } | Expr::InSet { expr, .. } => {
-            stack.push(take_box(expr));
+            take_box(expr);
         }
-        Expr::Binary { left, right, .. } => stack.extend([take_box(left), take_box(right)]),
+        Expr::Binary { left, right, .. } => {
+            take_box(left);
+            take_box(right);
+        }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            stack.extend([take_box(cond), take_box(then_branch), take_box(else_branch)]);
+            take_box(cond);
+            take_box(then_branch);
+            take_box(else_branch);
         }
         Expr::InRange { expr, min, max, .. } => {
-            stack.extend([take_box(expr), take_box(min), take_box(max)]);
+            take_box(expr);
+            take_box(min);
+            take_box(max);
         }
         Expr::TableLookup { args, .. } => stack.extend(std::mem::take(args)),
         Expr::Aggregate { filter, body, .. } => {

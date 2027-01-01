@@ -10,7 +10,7 @@ use crate::ir::expr::{AggregateOp, BinaryOp, Expr, UnaryOp, validate_aggregate_h
 use crate::ir::types::{
     AggregationScope, IrValidationError, LiteralValue, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
     MAX_IN_SET_ITEMS, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, ProjectContextField, SiteContextField,
-    SpatialLocality, SpatialPredicateKind, check_limit, validate_ontology_scope,
+    SpatialLocality, SpatialPredicateKind, check_limit, validate_ident, validate_ontology_scope,
 };
 
 /// Непроверенный DTO для линейной $O(N)$ валидирующей десериализации `Expr` без $O(N^2)$.
@@ -143,62 +143,99 @@ pub(crate) enum RawExpr {
     },
 }
 
-/// Итеративный `Drop` для `RawExpr` (защита от stack overflow при сбросе отклонённых деревьев).
+/// Итеративный `Drop` для `RawExpr` без stack overflow и повторных аллокаций `Vec`.
 impl Drop for RawExpr {
     fn drop(&mut self) {
+        if !self.needs_drain() {
+            return;
+        }
         let mut stack = Vec::new();
         drain_raw_children(self, &mut stack);
         while let Some(mut node) = stack.pop() {
-            drain_raw_children(&mut node, &mut stack);
+            if node.needs_drain() {
+                drain_raw_children(&mut node, &mut stack);
+            }
         }
     }
 }
 
-/// Переносит дочерние узлы `RawExpr` в стек освобождения, заменяя их лёгким `SelfClass`.
+impl RawExpr {
+    /// Возвращает `true` для листового узла без вложенных `RawExpr`.
+    const fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::Literal(_)
+                | Self::SelfProp(_)
+                | Self::SelfClass
+                | Self::VarProp { .. }
+                | Self::RelatedProp { .. }
+                | Self::ProjectField(_)
+                | Self::SiteField(_)
+                | Self::HasRole(_)
+                | Self::IsClass(_)
+        )
+    }
+
+    /// Возвращает `true`, если у узла есть не-листовые дети или непустые дочерние контейнеры.
+    fn needs_drain(&self) -> bool {
+        match self {
+            Self::Unary { expr, .. } | Self::Round { expr, .. } | Self::InSet { expr, .. } => {
+                !expr.is_leaf()
+            }
+            Self::Binary { left, right, .. } => !left.is_leaf() || !right.is_leaf(),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => !cond.is_leaf() || !then_branch.is_leaf() || !else_branch.is_leaf(),
+            Self::InRange { expr, min, max, .. } => {
+                !expr.is_leaf() || !min.is_leaf() || !max.is_leaf()
+            }
+            Self::TableLookup { args, .. } => !args.is_empty(),
+            Self::Aggregate { filter, body, .. } => filter.is_some() || body.is_some(),
+            Self::SpatialCall { params, .. } => !params.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// Переносит не-листовых детей `RawExpr` в стек, оставляя на месте листья/пустые контейнеры.
 fn drain_raw_children(node: &mut RawExpr, stack: &mut Vec<RawExpr>) {
+    let mut take_box = |b: &mut Box<RawExpr>| {
+        if !b.is_leaf() {
+            stack.push(std::mem::replace(b.as_mut(), RawExpr::SelfClass));
+        }
+    };
     match node {
         RawExpr::Unary { expr, .. } | RawExpr::Round { expr, .. } | RawExpr::InSet { expr, .. } => {
-            stack.push(std::mem::replace(expr.as_mut(), RawExpr::SelfClass));
+            take_box(expr);
         }
         RawExpr::Binary { left, right, .. } => {
-            stack.push(std::mem::replace(left.as_mut(), RawExpr::SelfClass));
-            stack.push(std::mem::replace(right.as_mut(), RawExpr::SelfClass));
+            take_box(left);
+            take_box(right);
         }
         RawExpr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            stack.push(std::mem::replace(cond.as_mut(), RawExpr::SelfClass));
-            stack.push(std::mem::replace(then_branch.as_mut(), RawExpr::SelfClass));
-            stack.push(std::mem::replace(else_branch.as_mut(), RawExpr::SelfClass));
+            take_box(cond);
+            take_box(then_branch);
+            take_box(else_branch);
         }
         RawExpr::InRange { expr, min, max, .. } => {
-            stack.push(std::mem::replace(expr.as_mut(), RawExpr::SelfClass));
-            stack.push(std::mem::replace(min.as_mut(), RawExpr::SelfClass));
-            stack.push(std::mem::replace(max.as_mut(), RawExpr::SelfClass));
+            take_box(expr);
+            take_box(min);
+            take_box(max);
         }
         RawExpr::TableLookup { args, .. } => stack.extend(std::mem::take(args)),
         RawExpr::Aggregate { filter, body, .. } => {
-            if let Some(f) = filter.take() {
-                stack.push(*f);
-            }
-            if let Some(b) = body.take() {
-                stack.push(*b);
-            }
+            stack.extend(filter.take().into_iter().chain(body.take()).map(|b| *b));
         }
         RawExpr::SpatialCall { params, .. } => {
             stack.extend(std::mem::take(params).into_iter().map(|(_, e)| e));
         }
-        RawExpr::Literal(_)
-        | RawExpr::SelfProp(_)
-        | RawExpr::SelfClass
-        | RawExpr::VarProp { .. }
-        | RawExpr::RelatedProp { .. }
-        | RawExpr::ProjectField(_)
-        | RawExpr::SiteField(_)
-        | RawExpr::HasRole(_)
-        | RawExpr::IsClass(_) => {}
+        _ => {}
     }
 }
 
@@ -253,7 +290,8 @@ fn validate_raw_expr(root: &RawExpr) -> Result<(), IrValidationError> {
                 }
                 stack.push((expr, next));
             }
-            RawExpr::TableLookup { args, .. } => {
+            RawExpr::TableLookup { table_id, args } => {
+                validate_ident("table_lookup.table_id", table_id)?;
                 check_limit("table_lookup_args", args.len(), MAX_TABLE_AXES)?;
                 for arg in args.iter().rev() {
                     stack.push((arg, next));
@@ -285,13 +323,14 @@ fn validate_raw_expr(root: &RawExpr) -> Result<(), IrValidationError> {
                 if let Some(sc) = target_scope {
                     validate_ontology_scope(sc)?;
                 }
-                for (_, p) in params.iter().rev() {
+                for (name, p) in params.iter().rev() {
+                    validate_ident("spatial_call.param", name)?;
                     stack.push((p, next));
                 }
             }
+            RawExpr::VarProp { var, .. } => validate_ident("var_prop.var", var)?,
             RawExpr::SelfProp(_)
             | RawExpr::SelfClass
-            | RawExpr::VarProp { .. }
             | RawExpr::RelatedProp { .. }
             | RawExpr::ProjectField(_)
             | RawExpr::SiteField(_)
@@ -303,8 +342,12 @@ fn validate_raw_expr(root: &RawExpr) -> Result<(), IrValidationError> {
 }
 
 /// Преобразует уже проверенный по глубине (`<= MAX_EXPR_DEPTH`) `RawExpr` в `Expr` за $O(N)$
-/// без перемещения полей из `Drop`-типа (`&mut RawExpr` + `std::mem::take`).
+/// с опустошением контейнеров и заменой `Box`-детей на `SelfClass` (`0` аллокаций при `Drop`).
 fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
+    let conv_box = |b: &mut Box<RawExpr>| {
+        let mut child = std::mem::replace(b.as_mut(), RawExpr::SelfClass);
+        Box::new(convert_validated_raw(&mut child))
+    };
     match raw {
         RawExpr::Literal(v) => Expr::Literal(std::mem::replace(v, LiteralValue::Bool(false))),
         RawExpr::SelfProp(p) => Expr::SelfProp(*p),
@@ -323,12 +366,12 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
         RawExpr::IsClass(c) => Expr::IsClass(*c),
         RawExpr::Unary { op, expr } => Expr::Unary {
             op: *op,
-            expr: Box::new(convert_validated_raw(expr.as_mut())),
+            expr: conv_box(expr),
         },
         RawExpr::Binary { op, left, right } => Expr::Binary {
             op: *op,
-            left: Box::new(convert_validated_raw(left.as_mut())),
-            right: Box::new(convert_validated_raw(right.as_mut())),
+            left: conv_box(left),
+            right: conv_box(right),
         },
         RawExpr::Round {
             expr,
@@ -336,7 +379,7 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
             unit,
             mode,
         } => Expr::Round {
-            expr: Box::new(convert_validated_raw(expr.as_mut())),
+            expr: conv_box(expr),
             step: std::mem::take(step),
             unit: *unit,
             mode: *mode,
@@ -346,9 +389,9 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
             then_branch,
             else_branch,
         } => Expr::If {
-            cond: Box::new(convert_validated_raw(cond.as_mut())),
-            then_branch: Box::new(convert_validated_raw(then_branch.as_mut())),
-            else_branch: Box::new(convert_validated_raw(else_branch.as_mut())),
+            cond: conv_box(cond),
+            then_branch: conv_box(then_branch),
+            else_branch: conv_box(else_branch),
         },
         RawExpr::InRange {
             expr,
@@ -357,19 +400,22 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
             inclusive_min,
             inclusive_max,
         } => Expr::InRange {
-            expr: Box::new(convert_validated_raw(expr.as_mut())),
-            min: Box::new(convert_validated_raw(min.as_mut())),
-            max: Box::new(convert_validated_raw(max.as_mut())),
+            expr: conv_box(expr),
+            min: conv_box(min),
+            max: conv_box(max),
             inclusive_min: *inclusive_min,
             inclusive_max: *inclusive_max,
         },
         RawExpr::InSet { expr, values } => Expr::InSet {
-            expr: Box::new(convert_validated_raw(expr.as_mut())),
+            expr: conv_box(expr),
             values: std::mem::take(values),
         },
         RawExpr::TableLookup { table_id, args } => Expr::TableLookup {
             table_id: std::mem::take(table_id),
-            args: args.iter_mut().map(convert_validated_raw).collect(),
+            args: std::mem::take(args)
+                .into_iter()
+                .map(|mut a| convert_validated_raw(&mut a))
+                .collect(),
         },
         RawExpr::Aggregate {
             op,
@@ -388,12 +434,8 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
             via_relation: *via_relation,
             agg_scope: *agg_scope,
             group_by: *group_by,
-            filter: filter
-                .as_mut()
-                .map(|e| Box::new(convert_validated_raw(e.as_mut()))),
-            body: body
-                .as_mut()
-                .map(|e| Box::new(convert_validated_raw(e.as_mut()))),
+            filter: filter.take().map(|mut b| conv_box(&mut b)),
+            body: body.take().map(|mut b| conv_box(&mut b)),
             result_unit: *result_unit,
         },
         RawExpr::SpatialCall {
@@ -405,9 +447,9 @@ fn convert_validated_raw(raw: &mut RawExpr) -> Expr {
             predicate: *predicate,
             locality: *locality,
             target_scope: target_scope.take(),
-            params: params
-                .iter_mut()
-                .map(|(k, v)| (std::mem::take(k), convert_validated_raw(v)))
+            params: std::mem::take(params)
+                .into_iter()
+                .map(|(k, mut v)| (k, convert_validated_raw(&mut v)))
                 .collect(),
         },
     }

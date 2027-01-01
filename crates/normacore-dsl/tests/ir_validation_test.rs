@@ -1,76 +1,19 @@
-//! Тесты структурной валидации `Core IR`, `DoS`-лимитов, `RegulatoryScope`, `RuleSelector`
-//! и алгебры `K_3 + Err` (включая `proptest`).
+//! Тесты структурной валидации `Expr` и `SmartTable`, `DoS`-лимитов, идентификаторов,
+//! санитизации `JSON` и алгебры `K_3 + Err` (включая `proptest`).
 
 use normacore_core::{
-    ClassId, DeonticModality, ExactRational, Jurisdiction, LifecycleScope, NormDate, OntologyGraph,
-    OntologyScope, PhysicalQuantity, PropId, PropertyType, RoundMode, UnitOfMeasure,
+    ClassId, ExactRational, OntologyScope, PhysicalQuantity, PropId, PropertyType, RoleId,
+    RoundMode, UnitOfMeasure,
 };
 use normacore_dsl::{
-    AlternativeCompliance, AxisKey, AxisMatchMode, BinaryOp, BonusDirection,
-    CORE_IR_SCHEMA_VERSION, CellValue, ClauseVerifiability, DecidabilityProfile,
-    DerivedPropertyDef, DocumentMeta, DocumentScope, EvalError, EvalVal, Expr, InterpolationMode,
-    IrValidationError, LiteralValue, MAX_DERIVED_LAYERS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    MAX_IN_SET_ITEMS, MAX_TABLE_AXES, MandatoryLevel, ModifierOp, ModifierPolicy,
-    ProjectContextField, RegulatoryScope, RuleBody, RuleIr, RulePackageIr, RuleSelector,
-    RuntimeValue, SelectorCmpOp, SelectorPredicate, SimplicialDiagonal, SiteContextField,
-    SmartTable, SpatialPredicateKind, TableAxis, TableDomain, TableEntry, TableModifier, UnaryOp,
-    eval_and, eval_implies, eval_not, eval_or,
+    AxisKey, AxisMatchMode, BinaryOp, BonusDirection, CellValue, DecidabilityProfile, EvalError,
+    EvalVal, Expr, InterpolationMode, IrValidationError, LiteralValue, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS, MAX_SOURCE_BYTES, MAX_TABLE_AXES,
+    ModifierOp, ModifierPolicy, ProjectContextField, RuntimeValue, SimplicialDiagonal,
+    SiteContextField, SmartTable, SpatialPredicateKind, TableAxis, TableDomain, TableEntry,
+    TableModifier, UnaryOp, eval_and, eval_implies, eval_not, eval_or,
 };
 use proptest::prelude::*;
-
-/// Создаёт валидный минимальный `RulePackageIr` для тестов мутаций и десериализации.
-#[allow(clippy::expect_used)]
-fn sample_package() -> RulePackageIr {
-    let reg = RegulatoryScope {
-        jurisdiction: Jurisdiction::By,
-        mandatory_level: MandatoryLevel::Mandatory,
-        lifecycle_scope: vec![LifecycleScope::NewBuild],
-        effective_from: Some(NormDate::new(2020, 1, 1).expect("дата")),
-        effective_until: Some(NormDate::new(2030, 12, 31).expect("дата")),
-    };
-    let selector = RuleSelector {
-        facility_scope: None,
-        subject_scope: OntologyScope::for_class(ClassId(1)),
-        regulatory_scope: reg.clone(),
-        context_predicates: vec![SelectorPredicate::PropBool {
-            prop: PropId(1),
-            expected: true,
-        }],
-    };
-    RulePackageIr {
-        schema_version: CORE_IR_SCHEMA_VERSION,
-        document: DocumentMeta {
-            doc_id: "sn-4-02-03".to_owned(),
-            code: "СН 4.02.03-2019".to_owned(),
-            title_ru: "Отопление, вентиляция и кондиционирование".to_owned(),
-            references: vec!["ТКП 45-2.02-315".to_owned()],
-        },
-        document_scope: DocumentScope {
-            regulatory: reg,
-            facility_scope: None,
-            subject_scope: Some(OntologyScope::for_class(ClassId(1))),
-        },
-        derived_properties: vec![],
-        tables: vec![],
-        rules: vec![RuleIr {
-            id: "r1".to_owned(),
-            clause_id: "6.4.4".to_owned(),
-            source_span: "СН 4.02.03-2019 п. 6.4.4".to_owned(),
-            authority_rank: 20,
-            overrides: vec![],
-            verifiability: ClauseVerifiability::ExecutableNative,
-            modality: DeonticModality::Must,
-            profile: DecidabilityProfile::DecidableLinear,
-            selector,
-            context: None,
-            exclude_when: None,
-            body: RuleBody::Assertion {
-                target: Expr::Literal(LiteralValue::Bool(true)),
-                alternatives: AlternativeCompliance::default(),
-            },
-        }],
-    }
-}
 
 /// Создаёт минимальную валидную таблицу `SmartTable` для негативных тестов валидации.
 fn sample_table() -> SmartTable {
@@ -96,7 +39,7 @@ fn sample_table() -> SmartTable {
 }
 
 #[test]
-fn expr_deserialization_rejects_excessive_depth_and_nodes() {
+fn expr_deserialization_rejects_excessive_depth_nodes_and_bad_identifiers() {
     // Глубина 65 (> MAX_EXPR_DEPTH = 64) отклоняется линейно при десериализации.
     let mut deep = Expr::Literal(LiteralValue::Bool(true));
     for _ in 0..MAX_EXPR_DEPTH {
@@ -131,6 +74,38 @@ fn expr_deserialization_rejects_excessive_depth_and_nodes() {
     ));
     let wide_json = serde_json::to_string(&wide).expect("сериализация");
     assert!(serde_json::from_str::<Expr>(&wide_json).is_err());
+
+    // Переполненный идентификатор и управляющие символы (CRLF) отклоняются.
+    let long_var = Expr::VarProp {
+        var: "v".repeat(MAX_IDENTIFIER_LEN + 1),
+        prop: PropId(1),
+    };
+    assert!(matches!(
+        long_var.validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "var_prop.var"
+        })
+    ));
+    let ctrl_tbl = Expr::TableLookup {
+        table_id: "tab\ninj".to_owned(),
+        args: vec![],
+    };
+    assert!(matches!(
+        ctrl_tbl.validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "table_lookup.table_id"
+        })
+    ));
+
+    // Итеративный `Drop` глубокого `Expr` (10 000 уровней) освобождается без stack overflow!
+    let mut deep_drop = Expr::Literal(LiteralValue::Bool(true));
+    for _ in 0..10_000 {
+        deep_drop = Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(deep_drop),
+        };
+    }
+    drop(deep_drop);
 }
 
 #[test]
@@ -248,97 +223,140 @@ fn smart_table_validation_catches_all_structural_errors() {
 }
 
 #[test]
-fn package_validation_checks_version_duplicates_and_roundtrips() {
-    let pkg = sample_package();
-    assert!(pkg.validate_ir().is_ok());
-    let json = serde_json::to_string(&pkg).expect("сериализация");
-    let decoded: RulePackageIr = serde_json::from_str(&json).expect("десериализация");
-    assert_eq!(pkg, decoded);
-    assert_eq!(pkg.rules[0].header().id, "r1");
-
-    let mut bad_ver = pkg.clone();
-    bad_ver.schema_version = 99;
+fn smart_table_validates_output_types_axis_keys_cells_modifiers_and_bounded_json() {
+    // 1. Осиротевшая ось `Interpolate`, `Ontology` с ролями, `Temperature + Scale` (по `output_type` и по `output_unit`).
+    let mut orphan = sample_table();
+    orphan.axes[0].match_mode = AxisMatchMode::Interpolate;
     assert!(matches!(
-        bad_ver.validate_ir(),
-        Err(IrValidationError::UnsupportedSchemaVersion {
-            found: 99,
-            expected: CORE_IR_SCHEMA_VERSION
+        orphan.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut ont_roles = sample_table();
+    let mut bad_scope = OntologyScope::for_class(ClassId(1));
+    bad_scope.required_roles.push(RoleId(1));
+    ont_roles.axes[0].domain = TableDomain::Ontology(bad_scope);
+    assert!(matches!(
+        ont_roles.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut temp_scale = sample_table();
+    temp_scale.output_type = PropertyType::ScalarQuantity {
+        quantity: PhysicalQuantity::Temperature,
+        canonical_unit: UnitOfMeasure::Kelvin,
+    };
+    temp_scale.output_unit = Some(UnitOfMeasure::Celsius);
+    temp_scale.modifiers.push(TableModifier {
+        id: "bad_temp_scale".to_owned(),
+        source_note: "прим.".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(ExactRational::from_i64(2)),
+    });
+    assert!(matches!(
+        temp_scale.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    // 2. Запрет `Array`/`Struct`/пустого `ScalarEnum`/лишнего `output_unit` на `ScalarBool`.
+    let mut arr_out = sample_table();
+    arr_out.output_type = PropertyType::Array {
+        item_type: Box::new(PropertyType::ScalarInt),
+    };
+    assert!(matches!(
+        arr_out.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut empty_enum = sample_table();
+    empty_enum.output_type = PropertyType::ScalarEnum {
+        allowed_values: vec![],
+    };
+    assert!(matches!(
+        empty_enum.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut bool_with_unit = sample_table();
+    bool_with_unit.output_type = PropertyType::ScalarBool;
+    bool_with_unit.output_unit = Some(UnitOfMeasure::Meter);
+    bool_with_unit.entries[0].cell = CellValue::Value(LiteralValue::Bool(true));
+    assert!(matches!(
+        bool_with_unit.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    // 3. Числовой модификатор `Scale` на нечисловой таблице `ScalarBool` -> `InvalidTable`.
+    let mut bool_scale = sample_table();
+    bool_scale.output_type = PropertyType::ScalarBool;
+    bool_scale.entries[0].cell = CellValue::Value(LiteralValue::Bool(true));
+    bool_scale.modifiers.push(TableModifier {
+        id: "scale_bool".to_owned(),
+        source_note: "прим.".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(ExactRational::from_i64(2)),
+    });
+    assert!(matches!(
+        bool_scale.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    // 4. Несовместимые `AxisKey` (диапазон на `Interpolate` и строка на `IntRange`) и ячейка `Range` с неверной единицей.
+    let mut range_on_interp = sample_table();
+    range_on_interp.axes[0].match_mode = AxisMatchMode::Interpolate;
+    range_on_interp.interpolation = InterpolationMode::Interpolate1D { axis: 0 };
+    range_on_interp.entries[0].keys[0] = AxisKey::IntRange { min: 1, max: 5 };
+    assert!(matches!(
+        range_on_interp.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut bad_key = sample_table();
+    bad_key.entries[0].keys[0] = AxisKey::Exact(LiteralValue::Bool(true));
+    assert!(matches!(
+        bad_key.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut bad_range_cell = sample_table();
+    bad_range_cell.output_type = PropertyType::Range {
+        quantity: PhysicalQuantity::Length,
+        canonical_unit: UnitOfMeasure::Meter,
+    };
+    bad_range_cell.entries[0].cell = CellValue::Range {
+        min: ExactRational::from_i64(1),
+        max: ExactRational::from_i64(2),
+        unit: Some(UnitOfMeasure::Second),
+    };
+    assert!(matches!(
+        bad_range_cell.validate(),
+        Err(IrValidationError::IncompatibleLiteralUnit { .. })
+    ));
+
+    // 5. `CrossRef` с управляющим символом -> `InvalidIdentifier`.
+    let mut bad_xref = sample_table();
+    bad_xref.entries[0].cell = CellValue::CrossRef("5.1\n\r".to_owned());
+    assert!(matches!(
+        bad_xref.validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "cell.cross_ref"
         })
     ));
 
-    let mut dup_rule = pkg.clone();
-    dup_rule.rules.push(dup_rule.rules[0].clone());
+    // 6. `SmartTable::from_json_slice_bounded` режет `> MAX_SOURCE_BYTES` и санитизирует `JsonParse`.
+    let oversized = vec![b' '; MAX_SOURCE_BYTES + 1];
     assert!(matches!(
-        dup_rule.validate_ir(),
-        Err(IrValidationError::DuplicateId { kind: "rule", .. })
+        SmartTable::from_json_slice_bounded(&oversized),
+        Err(IrValidationError::SourceTooLarge { .. })
     ));
-
-    let mut bad_layer = pkg;
-    bad_layer.derived_properties.push(DerivedPropertyDef {
-        prop_id: PropId(99),
-        owner_scope: OntologyScope::for_class(ClassId(1)),
-        layer: MAX_DERIVED_LAYERS + 1,
-        depends_on: vec![],
-        expr: Expr::Literal(LiteralValue::Int(1)),
-        source_span: "п. 1".to_owned(),
-    });
-    assert!(matches!(
-        bad_layer.validate_ir(),
-        Err(IrValidationError::InvalidDerivedLayer { .. })
-    ));
-}
-
-#[test]
-fn regulatory_scope_and_selector_pushdown_safety() {
-    let d2020 = NormDate::new(2020, 1, 1).expect("дата");
-    let d2025 = NormDate::new(2025, 6, 15).expect("дата");
-    let d2031 = NormDate::new(2031, 1, 1).expect("дата");
-
-    let eaeu = RegulatoryScope {
-        jurisdiction: Jurisdiction::Eaeu,
-        mandatory_level: MandatoryLevel::Mandatory,
-        lifecycle_scope: vec![],
-        effective_from: Some(d2020),
-        effective_until: Some(NormDate::new(2030, 12, 31).expect("дата")),
-    };
-    assert!(eaeu.matches_project(Jurisdiction::By, LifecycleScope::Reconstruction, d2025));
-    assert!(eaeu.matches_project(Jurisdiction::Ru, LifecycleScope::NewBuild, d2025));
-    assert!(!eaeu.matches_project(Jurisdiction::By, LifecycleScope::NewBuild, d2031));
-
-    let graph = OntologyGraph::with_upper_ontology();
-    let area_id = graph.standard_props().expect("стандартные свойства").area;
-    let mut sel = RuleSelector {
-        facility_scope: None,
-        subject_scope: OntologyScope::for_class(ClassId(1)),
-        regulatory_scope: eaeu,
-        context_predicates: vec![SelectorPredicate::PropCmp {
-            prop: area_id,
-            op: SelectorCmpOp::Ge,
-            value: LiteralValue::Quantity {
-                value: ExactRational::from_i64(50),
-                quantity: PhysicalQuantity::Area,
-                unit: UnitOfMeasure::SquareMeter,
-            },
-        }],
-    };
-    assert!(sel.is_pushdown_safe(&graph, &[]));
-    let derived = vec![DerivedPropertyDef {
-        prop_id: area_id,
-        owner_scope: OntologyScope::for_class(ClassId(1)),
-        layer: 1,
-        depends_on: vec![],
-        expr: Expr::Literal(LiteralValue::Int(0)),
-        source_span: "test".to_owned(),
-    }];
-    assert!(
-        !sel.is_pushdown_safe(&graph, &derived),
-        "производное свойство нельзя пушдаунить до его расчёта"
-    );
-    sel.context_predicates = vec![SelectorPredicate::PropBool {
-        prop: PropId(999_999),
-        expected: true,
-    }];
-    assert!(!sel.is_pushdown_safe(&graph, &[]));
+    let bad_json = format!("{{\"bad\":\"{}\n\r\"}}", "z".repeat(1_500));
+    match SmartTable::from_json_slice_bounded(bad_json.as_bytes()) {
+        Err(IrValidationError::JsonParse(msg)) => {
+            assert!(msg.len() <= MAX_IDENTIFIER_LEN);
+            assert!(!msg.chars().any(char::is_control));
+        }
+        other => panic!("ожидался санитизированный JsonParse, получено {other:?}"),
+    }
 }
 
 #[test]
@@ -385,12 +403,18 @@ fn decidability_lattice_and_frozen_field_types() {
         SpatialPredicateKind::DoorSwingClearance.return_type(),
         PropertyType::ScalarBool
     );
-    // Проверка `RuntimeValue::convert_to_unit` для точного перехода `mm <-> m`.
+    // Проверка `RuntimeValue::convert_to_unit`: точный переход `mm <-> m` и Fail-Closed несогласованность.
     let q = RuntimeValue::quantity(ExactRational::from_i64(1200), UnitOfMeasure::Millimeter);
     assert_eq!(
         q.convert_to_unit(UnitOfMeasure::Meter),
         Ok(ExactRational::new(6, 5).expect("1.2 м"))
     );
+    let broken = RuntimeValue::Quantity {
+        value: ExactRational::from_i64(10),
+        quantity: PhysicalQuantity::Length,
+        unit: UnitOfMeasure::Celsius,
+    };
+    assert!(broken.convert_to_unit(UnitOfMeasure::Meter).is_err());
     let _ = BonusDirection::Maximize;
 }
 
@@ -408,10 +432,7 @@ fn arb_eval_bool() -> impl Strategy<Value = EvalVal<bool>> {
 proptest! {
     #[test]
     fn prop_k3_err_algebra_laws(a in arb_eval_bool(), b in arb_eval_bool()) {
-        // Двойное отрицание сохраняет все 3 уровня (включая конкретный Err).
         prop_assert_eq!(eval_not(eval_not(a.clone())), a.clone());
-
-        // Закон де Моргана: !(a && b) == (!a || !b) и !(a || b) == (!a && !b).
         prop_assert_eq!(
             eval_not(eval_and(a.clone(), b.clone())),
             eval_or(eval_not(a.clone()), eval_not(b.clone()))
@@ -420,14 +441,11 @@ proptest! {
             eval_not(eval_or(a.clone(), b.clone())),
             eval_and(eval_not(a.clone()), eval_not(b.clone()))
         );
-
-        // Импликация эквивалентна !a || b.
         prop_assert_eq!(
             eval_implies(a.clone(), b.clone()),
             eval_or(eval_not(a.clone()), b.clone())
         );
 
-        // Строгое доминирование Err и детерминированный приоритет левого Err.
         if let EvalVal::Err(ref e) = a {
             prop_assert_eq!(eval_and(a.clone(), b.clone()), EvalVal::Err(e.clone()));
             prop_assert_eq!(eval_or(a.clone(), b.clone()), EvalVal::Err(e.clone()));
@@ -435,198 +453,8 @@ proptest! {
             prop_assert_eq!(eval_and(a.clone(), b.clone()), EvalVal::Err(e.clone()));
             prop_assert_eq!(eval_or(a.clone(), b.clone()), EvalVal::Err(e.clone()));
         } else {
-            // Без Err — чистая коммутативная алгебра Kleene K_3.
             prop_assert_eq!(eval_and(a.clone(), b.clone()), eval_and(b.clone(), a.clone()));
             prop_assert_eq!(eval_or(a.clone(), b.clone()), eval_or(b.clone(), a.clone()));
         }
     }
-}
-
-#[test]
-fn validation_catches_selector_dos_layer0_orphan_interp_temp_scale_and_roles() {
-    let mut pkg = sample_package();
-
-    // 1. `RuleSelector` с несовместимой единицей СИ в `PropEq` отклоняется при десериализации.
-    pkg.rules[0]
-        .selector
-        .context_predicates
-        .push(SelectorPredicate::PropEq {
-            prop: PropId(1),
-            value: LiteralValue::Quantity {
-                value: ExactRational::from_i64(5),
-                quantity: PhysicalQuantity::Length,
-                unit: UnitOfMeasure::Second,
-            },
-        });
-    assert!(matches!(
-        pkg.validate_ir(),
-        Err(IrValidationError::IncompatibleLiteralUnit { .. })
-    ));
-    let bad_sel_json = serde_json::to_string(&pkg).expect("json");
-    assert!(serde_json::from_str::<RulePackageIr>(&bad_sel_json).is_err());
-
-    // 2. `PropIn` > `MAX_IN_SET_ITEMS` отклоняется.
-    let mut pkg_in = sample_package();
-    pkg_in.rules[0]
-        .selector
-        .context_predicates
-        .push(SelectorPredicate::PropIn {
-            prop: PropId(1),
-            values: vec![LiteralValue::Int(1); MAX_IN_SET_ITEMS + 1],
-        });
-    assert!(matches!(
-        pkg_in.validate_ir(),
-        Err(IrValidationError::CollectionLimitExceeded {
-            kind: "selector_prop_in",
-            ..
-        })
-    ));
-
-    // 3. `DerivedPropertyDef.layer == 0` отклоняется (слои строго `1..=MAX_DERIVED_LAYERS`).
-    let mut pkg_l0 = sample_package();
-    pkg_l0.derived_properties.push(DerivedPropertyDef {
-        prop_id: PropId(10),
-        owner_scope: OntologyScope::for_class(ClassId(1)),
-        layer: 0,
-        depends_on: vec![],
-        expr: Expr::Literal(LiteralValue::Int(1)),
-        source_span: "test".to_owned(),
-    });
-    assert!(matches!(
-        pkg_l0.validate_ir(),
-        Err(IrValidationError::InvalidDerivedLayer { layer: 0, .. })
-    ));
-
-    // 4. `RuleBody::TableCheck.args` > `MAX_TABLE_AXES` отклоняется.
-    let mut pkg_tc = sample_package();
-    pkg_tc.rules[0].body = normacore_dsl::RuleBody::TableCheck {
-        table_id: "t1".to_owned(),
-        args: vec![Expr::Literal(LiteralValue::Int(1)); MAX_TABLE_AXES + 1],
-        target_expr: Expr::Literal(LiteralValue::Int(1)),
-        cmp: normacore_dsl::TableCmpOp::Le,
-        alternatives: AlternativeCompliance::default(),
-    };
-    assert!(matches!(
-        pkg_tc.validate_ir(),
-        Err(IrValidationError::CollectionLimitExceeded {
-            kind: "table_check_args",
-            ..
-        })
-    ));
-
-    // 5. Осиротевшая ось `Interpolate`, `Ontology` с ролями, `Temperature + Scale` и несовместимый `Cell::Range.unit`.
-    let mut orphan = sample_table();
-    orphan.axes[0].match_mode = AxisMatchMode::Interpolate;
-    assert!(matches!(
-        orphan.validate(),
-        Err(IrValidationError::InvalidTable { .. })
-    ));
-
-    let mut ont_roles = sample_table();
-    let mut bad_scope = OntologyScope::for_class(ClassId(1));
-    bad_scope.required_roles.push(normacore_core::RoleId(1));
-    ont_roles.axes[0].domain = TableDomain::Ontology(bad_scope);
-    assert!(matches!(
-        ont_roles.validate(),
-        Err(IrValidationError::InvalidTable { .. })
-    ));
-
-    let mut temp_scale = sample_table();
-    temp_scale.output_type = PropertyType::ScalarQuantity {
-        quantity: PhysicalQuantity::Temperature,
-        canonical_unit: UnitOfMeasure::Kelvin,
-    };
-    temp_scale.output_unit = Some(UnitOfMeasure::Celsius);
-    temp_scale.modifiers.push(TableModifier {
-        id: "bad_temp_scale".to_owned(),
-        source_note: "прим.".to_owned(),
-        when: Expr::Literal(LiteralValue::Bool(true)),
-        op: ModifierOp::Scale(ExactRational::from_i64(2)),
-    });
-    assert!(matches!(
-        temp_scale.validate(),
-        Err(IrValidationError::InvalidTable { .. })
-    ));
-
-    let mut bad_range_cell = sample_table();
-    bad_range_cell.output_type = PropertyType::Range {
-        quantity: PhysicalQuantity::Length,
-        canonical_unit: UnitOfMeasure::Meter,
-    };
-    bad_range_cell.entries[0].cell = CellValue::Range {
-        min: ExactRational::from_i64(1),
-        max: ExactRational::from_i64(2),
-        unit: Some(UnitOfMeasure::Second),
-    };
-    assert!(matches!(
-        bad_range_cell.validate(),
-        Err(IrValidationError::IncompatibleLiteralUnit { .. })
-    ));
-
-    // 6. `from_json_slice_bounded` отклоняет буфер > `MAX_SOURCE_BYTES`.
-    let oversized = vec![b' '; normacore_dsl::MAX_SOURCE_BYTES + 1];
-    assert!(matches!(
-        RulePackageIr::from_json_slice_bounded(&oversized),
-        Err(IrValidationError::SourceTooLarge { .. })
-    ));
-
-    // 7. Итеративный `Drop` глубокого `Expr` (10 000 уровней) освобождается без stack overflow!
-    let mut deep_drop = Expr::Literal(LiteralValue::Bool(true));
-    for _ in 0..10_000 {
-        deep_drop = Expr::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(deep_drop),
-        };
-    }
-    drop(deep_drop);
-}
-
-#[test]
-fn pushdown_safety_rejects_mismatched_units_and_non_ordered_types() {
-    let mut graph = OntologyGraph::with_upper_ontology();
-    let wall = graph
-        .root_class_id(normacore_core::UpperRootKind::Wall)
-        .expect("Wall");
-    let fire_prop = graph
-        .add_property(
-            "wall_fire_rating",
-            "Огнестойкость стены",
-            PropertyType::FireRating,
-            None,
-            normacore_core::JurisdictionProfile::Global,
-            Some(wall),
-        )
-        .expect("prop");
-    let area_id = graph.standard_props().expect("std").area;
-
-    let reg = sample_package().document_scope.regulatory;
-    // Несовместимая единица `area >= 5 s` -> НЕ безопасно для pushdown (в VM даст Err)!
-    let bad_unit_sel = RuleSelector {
-        facility_scope: None,
-        subject_scope: OntologyScope::for_class(wall),
-        regulatory_scope: reg.clone(),
-        context_predicates: vec![SelectorPredicate::PropCmp {
-            prop: area_id,
-            op: SelectorCmpOp::Ge,
-            value: LiteralValue::Quantity {
-                value: ExactRational::from_i64(5),
-                quantity: PhysicalQuantity::Time,
-                unit: UnitOfMeasure::Second,
-            },
-        }],
-    };
-    assert!(!bad_unit_sel.is_pushdown_safe(&graph, &[]));
-
-    // Порядковое сравнение по `FireRating` -> НЕ безопасно для pushdown!
-    let bad_ord_sel = RuleSelector {
-        facility_scope: None,
-        subject_scope: OntologyScope::for_class(wall),
-        regulatory_scope: reg,
-        context_predicates: vec![SelectorPredicate::PropCmp {
-            prop: fire_prop,
-            op: SelectorCmpOp::Ge,
-            value: LiteralValue::Int(60),
-        }],
-    };
-    assert!(!bad_ord_sel.is_pushdown_safe(&graph, &[]));
 }

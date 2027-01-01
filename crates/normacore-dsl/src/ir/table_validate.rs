@@ -7,12 +7,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::ir::table::{
-    AxisMatchMode, CellValue, InterpolationMode, ModifierOp, ModifierPolicy, SmartTable, TableAxis,
-    TableDomain, TableEntry, TableModifier,
+    AxisKey, AxisMatchMode, CellValue, InterpolationMode, ModifierOp, ModifierPolicy, SmartTable,
+    TableAxis, TableDomain, TableEntry, TableModifier,
 };
 use crate::ir::types::{
-    IrValidationError, LiteralValue, MAX_MODIFIERS_PER_TABLE, MAX_TABLE_AXES, MAX_TABLE_ENTRIES,
-    check_limit,
+    IrValidationError, LiteralValue, MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS, MAX_MODIFIERS_PER_TABLE,
+    MAX_SOURCE_BYTES, MAX_TABLE_AXES, MAX_TABLE_ENTRIES, check_limit, sanitize_error_snippet,
+    validate_ident,
 };
 
 /// Непроверенный DTO для валидирующей десериализации `SmartTable`.
@@ -40,6 +41,19 @@ pub(crate) struct RawSmartTable {
 }
 
 impl SmartTable {
+    /// Десериализует `SmartTable` из среза `JSON`-байтов с Fail-Closed лимитом `MAX_SOURCE_BYTES`.
+    pub fn from_json_slice_bounded(bytes: &[u8]) -> Result<Self, IrValidationError> {
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Err(IrValidationError::SourceTooLarge {
+                actual: bytes.len(),
+                max: MAX_SOURCE_BYTES,
+            });
+        }
+        serde_json::from_slice(bytes).map_err(|e| {
+            IrValidationError::JsonParse(sanitize_error_snippet(&e.to_string(), MAX_IDENTIFIER_LEN))
+        })
+    }
+
     /// Проверяет все структурные инварианты, единицы СИ и `DoS`-лимиты таблицы `SmartTable`.
     pub fn validate(&self) -> Result<(), IrValidationError> {
         self.validate_inner(true)
@@ -47,13 +61,11 @@ impl SmartTable {
 
     /// Проверяет структуру таблицы; `validate_exprs = false` пропускает повторный обход `Expr`.
     pub(crate) fn validate_inner(&self, validate_exprs: bool) -> Result<(), IrValidationError> {
+        validate_ident("table.id", &self.id)?;
         let invalid = |reason: String| IrValidationError::InvalidTable {
             table_id: self.id.clone(),
             reason,
         };
-        if self.id.trim().is_empty() {
-            return Err(invalid("пустой идентификатор таблицы".to_owned()));
-        }
         if self.axes.is_empty() {
             return Err(invalid("таблица обязана иметь хотя бы одну ось".to_owned()));
         }
@@ -64,17 +76,9 @@ impl SmartTable {
             self.modifiers.len(),
             MAX_MODIFIERS_PER_TABLE,
         )?;
-        if !self.output_type.has_valid_units() {
-            return Err(invalid("некорректные единицы СИ в output_type".to_owned()));
-        }
-        let out_qty = output_quantity(&self.output_type);
-        if let Some(unit) = self.output_unit
-            && let Some(quantity) = out_qty
-            && !unit.is_compatible_with(quantity)
-        {
-            return Err(IrValidationError::IncompatibleLiteralUnit { quantity, unit });
-        }
+        validate_output_type_and_unit(&self.id, &self.output_type, self.output_unit)?;
         for axis in &self.axes {
+            validate_ident("table_axis.name", &axis.name)?;
             axis.domain.validate(&self.id)?;
             validate_axis_unit(&self.id, axis)?;
         }
@@ -87,18 +91,15 @@ impl SmartTable {
                     self.axes.len()
                 )));
             }
-            for key in &entry.keys {
+            for (axis, key) in self.axes.iter().zip(&entry.keys) {
                 key.validate()?;
+                validate_axis_key_for_axis(&self.id, axis, key)?;
             }
-            validate_cell_for_output(&entry.cell, out_qty, validate_exprs)?;
+            validate_cell_for_output(&self.id, &entry.cell, &self.output_type, validate_exprs)?;
         }
         let mut mod_ids = HashSet::with_capacity(self.modifiers.len());
         for modifier in &self.modifiers {
-            if modifier.id.trim().is_empty() {
-                return Err(IrValidationError::EmptyIdentifier {
-                    kind: "table_modifier.id",
-                });
-            }
+            validate_ident("table_modifier.id", &modifier.id)?;
             if !mod_ids.insert(modifier.id.as_str()) {
                 return Err(IrValidationError::DuplicateId {
                     kind: "table_modifier",
@@ -108,7 +109,13 @@ impl SmartTable {
             if validate_exprs {
                 modifier.when.validate()?;
             }
-            validate_modifier_op(&self.id, &modifier.op, out_qty, validate_exprs)?;
+            validate_modifier_op(
+                &self.id,
+                &modifier.op,
+                &self.output_type,
+                self.output_unit,
+                validate_exprs,
+            )?;
         }
         Ok(())
     }
@@ -119,16 +126,14 @@ impl SmartTable {
             table_id: self.id.clone(),
             reason,
         };
-        let check_interp_axis = |idx: usize| -> Result<(), IrValidationError> {
+        let check_axis = |idx: usize| -> Result<(), IrValidationError> {
             let Some(axis) = self.axes.get(idx) else {
                 return Err(invalid(format!(
                     "индекс оси интерполяции {idx} вне диапазона"
                 )));
             };
             if axis.match_mode != AxisMatchMode::Interpolate {
-                return Err(invalid(format!(
-                    "ось {idx} должна иметь режим AxisMatchMode::Interpolate"
-                )));
+                return Err(invalid(format!("ось {idx} должна иметь режим Interpolate")));
             }
             if !matches!(
                 axis.domain,
@@ -143,7 +148,7 @@ impl SmartTable {
         let expected: Vec<usize> = match self.interpolation {
             InterpolationMode::ExactMatch => Vec::new(),
             InterpolationMode::Interpolate1D { axis } => {
-                check_interp_axis(axis)?;
+                check_axis(axis)?;
                 vec![axis]
             }
             InterpolationMode::Interpolate2DSimplicial { axis_x, axis_y, .. }
@@ -153,12 +158,11 @@ impl SmartTable {
                         "оси 2D-интерполяции axis_x и axis_y обязаны различаться".to_owned(),
                     ));
                 }
-                check_interp_axis(axis_x)?;
-                check_interp_axis(axis_y)?;
+                check_axis(axis_x)?;
+                check_axis(axis_y)?;
                 vec![axis_x, axis_y]
             }
         };
-        // Осиротевшие `Interpolate`-оси, не указанные в `interpolation`, запрещены (Fail-Closed).
         for (idx, axis) in self.axes.iter().enumerate() {
             if axis.match_mode == AxisMatchMode::Interpolate && !expected.contains(&idx) {
                 return Err(invalid(format!(
@@ -170,13 +174,63 @@ impl SmartTable {
     }
 }
 
-/// Извлекает физическую размерность из `output_type`, если выход таблицы размерный.
-const fn output_quantity(output_type: &PropertyType) -> Option<PhysicalQuantity> {
+/// Проверяет допустимость `output_type` (скаляр/`Range`/`FireRating`, лимиты `Enum`) и `output_unit`.
+fn validate_output_type_and_unit(
+    table_id: &str,
+    output_type: &PropertyType,
+    output_unit: Option<UnitOfMeasure>,
+) -> Result<(), IrValidationError> {
+    let invalid = |reason: String| IrValidationError::InvalidTable {
+        table_id: table_id.to_owned(),
+        reason,
+    };
+    if !output_type.has_valid_units() {
+        return Err(invalid("некорректные единицы СИ в output_type".to_owned()));
+    }
     match output_type {
         PropertyType::ScalarQuantity { quantity, .. } | PropertyType::Range { quantity, .. } => {
-            Some(*quantity)
+            if let Some(unit) = output_unit
+                && !unit.is_compatible_with(*quantity)
+            {
+                return Err(IrValidationError::IncompatibleLiteralUnit {
+                    quantity: *quantity,
+                    unit,
+                });
+            }
+            Ok(())
         }
-        _ => None,
+        PropertyType::ScalarInt => match output_unit {
+            None | Some(UnitOfMeasure::Piece) => Ok(()),
+            Some(u) => Err(invalid(format!(
+                "ScalarInt несовместим с output_unit {u:?}"
+            ))),
+        },
+        PropertyType::ScalarEnum { allowed_values } => {
+            if allowed_values.is_empty() {
+                return Err(invalid(
+                    "output_type ScalarEnum не может быть пустым".to_owned(),
+                ));
+            }
+            check_limit("output_enum_values", allowed_values.len(), MAX_IN_SET_ITEMS)?;
+            if output_unit.is_some() {
+                return Err(invalid("output_unit запрещён для ScalarEnum".to_owned()));
+            }
+            Ok(())
+        }
+        PropertyType::ScalarBool
+        | PropertyType::ScalarString
+        | PropertyType::ScalarDate
+        | PropertyType::FireRating => {
+            if output_unit.is_some() {
+                return Err(invalid(
+                    "output_unit запрещён для неразмерного output_type".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        PropertyType::Array { .. } | PropertyType::Struct { .. } => Err(invalid(
+            "SmartTable поддерживает только скалярный output_type, Range и FireRating".to_owned(),
+        )),
     }
 }
 
@@ -193,45 +247,157 @@ fn validate_axis_unit(table_id: &str, axis: &TableAxis) -> Result<(), IrValidati
         (_, Some(u)) => Err(IrValidationError::InvalidTable {
             table_id: table_id.to_owned(),
             reason: format!(
-                "нечисловая ось `{}` не может иметь единицу измерения {u:?}",
+                "нечисловая ось `{}` не может иметь единицу {u:?}",
                 axis.name
             ),
         }),
     }
 }
 
-/// Проверяет `CellValue` на локальные инварианты и совместимость единиц СИ с `output_type`.
+/// Проверяет соответствие ключа `key` домену, режиму и единице оси `axis`.
+fn validate_axis_key_for_axis(
+    table_id: &str,
+    axis: &TableAxis,
+    key: &AxisKey,
+) -> Result<(), IrValidationError> {
+    let bad = |msg: &str| IrValidationError::InvalidTable {
+        table_id: table_id.to_owned(),
+        reason: format!("ось `{}`: {msg}", axis.name),
+    };
+    if axis.match_mode == AxisMatchMode::Interpolate && !matches!(key, AxisKey::Exact(_)) {
+        return Err(bad("ось Interpolate требует строго AxisKey::Exact"));
+    }
+    match (&axis.domain, key) {
+        (TableDomain::RationalRange { .. }, AxisKey::RationalRange { .. })
+        | (
+            TableDomain::RationalRange { .. },
+            AxisKey::Exact(LiteralValue::Rational(_) | LiteralValue::Int(_)),
+        )
+        | (TableDomain::IntRange { .. }, AxisKey::IntRange { .. })
+        | (TableDomain::IntRange { .. }, AxisKey::Exact(LiteralValue::Int(_)))
+        | (
+            TableDomain::EnumSet { .. },
+            AxisKey::Exact(LiteralValue::Enum(_) | LiteralValue::String(_)),
+        )
+        | (TableDomain::BoolDomain, AxisKey::Exact(LiteralValue::Bool(_)))
+        | (
+            TableDomain::Ontology(_),
+            AxisKey::OntologyScope(_) | AxisKey::Exact(LiteralValue::Class(_)),
+        ) => Ok(()),
+        (
+            TableDomain::RationalRange { .. },
+            AxisKey::Exact(LiteralValue::Quantity { quantity, unit, .. }),
+        ) => match axis.unit {
+            Some(u) if !unit.is_compatible_with(u.quantity()) => {
+                Err(IrValidationError::IncompatibleLiteralUnit {
+                    quantity: u.quantity(),
+                    unit: *unit,
+                })
+            }
+            None if !matches!(
+                quantity,
+                PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope | PhysicalQuantity::Count
+            ) =>
+            {
+                Err(bad("размерный ключ на безразмерной оси"))
+            }
+            _ => Ok(()),
+        },
+        (TableDomain::IntRange { .. }, AxisKey::Exact(LiteralValue::Rational(r)))
+            if r.is_integer() =>
+        {
+            Ok(())
+        }
+        (
+            TableDomain::IntRange { .. },
+            AxisKey::Exact(LiteralValue::Quantity { quantity, unit, .. }),
+        ) if matches!(
+            quantity,
+            PhysicalQuantity::Dimensionless | PhysicalQuantity::Count
+        ) && axis
+            .unit
+            .is_none_or(|u| unit.is_compatible_with(u.quantity())) =>
+        {
+            Ok(())
+        }
+        _ => Err(bad("несовместимый тип ключа для домена оси")),
+    }
+}
+
+/// Проверяет `CellValue` на локальные инварианты и полную совместимость с `output_type`.
 fn validate_cell_for_output(
+    table_id: &str,
     cell: &CellValue,
-    out_qty: Option<PhysicalQuantity>,
+    output_type: &PropertyType,
     validate_exprs: bool,
 ) -> Result<(), IrValidationError> {
+    let bad = |msg: &str| IrValidationError::InvalidTable {
+        table_id: table_id.to_owned(),
+        reason: msg.to_owned(),
+    };
     match cell {
         CellValue::Value(lit) => {
             lit.validate()?;
-            if let (Some(expected), LiteralValue::Quantity { unit, .. }) = (out_qty, lit)
-                && !unit.is_compatible_with(expected)
-            {
-                return Err(IrValidationError::IncompatibleLiteralUnit {
-                    quantity: expected,
-                    unit: *unit,
-                });
+            match (output_type, lit) {
+                (
+                    PropertyType::ScalarQuantity { quantity, .. },
+                    LiteralValue::Quantity { unit, .. },
+                ) => {
+                    if !unit.is_compatible_with(*quantity) {
+                        return Err(IrValidationError::IncompatibleLiteralUnit {
+                            quantity: *quantity,
+                            unit: *unit,
+                        });
+                    }
+                    Ok(())
+                }
+                (
+                    PropertyType::ScalarQuantity { .. },
+                    LiteralValue::Rational(_) | LiteralValue::Int(_),
+                )
+                | (PropertyType::ScalarInt, LiteralValue::Int(_))
+                | (PropertyType::ScalarBool, LiteralValue::Bool(_))
+                | (PropertyType::ScalarString, LiteralValue::String(_))
+                | (PropertyType::ScalarDate, LiteralValue::Date(_))
+                | (PropertyType::FireRating, LiteralValue::FireRating(_)) => Ok(()),
+                (
+                    PropertyType::ScalarEnum { allowed_values },
+                    LiteralValue::Enum(s) | LiteralValue::String(s),
+                ) => {
+                    if allowed_values.iter().any(|v| v == s) {
+                        Ok(())
+                    } else {
+                        Err(bad(
+                            "значение Enum ячейки не входит в output_type.allowed_values",
+                        ))
+                    }
+                }
+                (PropertyType::Range { .. }, _) => {
+                    Err(bad("ячейка Value недопустима при output_type = Range"))
+                }
+                _ => Err(bad("тип литерала ячейки несовместим с output_type")),
             }
-            Ok(())
         }
         CellValue::Range { min, max, unit } => {
             if min > max {
                 return Err(IrValidationError::InvalidRangeBounds);
             }
-            if let (Some(expected), Some(u)) = (out_qty, unit)
-                && !u.is_compatible_with(expected)
-            {
-                return Err(IrValidationError::IncompatibleLiteralUnit {
-                    quantity: expected,
-                    unit: *u,
-                });
+            match output_type {
+                PropertyType::Range { quantity, .. } => {
+                    if let Some(u) = unit
+                        && !u.is_compatible_with(*quantity)
+                    {
+                        return Err(IrValidationError::IncompatibleLiteralUnit {
+                            quantity: *quantity,
+                            unit: *u,
+                        });
+                    }
+                    Ok(())
+                }
+                _ => Err(bad(
+                    "ячейка CellValue::Range требует output_type = PropertyType::Range",
+                )),
             }
-            Ok(())
         }
         CellValue::Formula(expr) => {
             if validate_exprs {
@@ -239,23 +405,45 @@ fn validate_cell_for_output(
             }
             Ok(())
         }
-        CellValue::NotRegulated | CellValue::Prohibited | CellValue::CrossRef(_) => Ok(()),
+        CellValue::CrossRef(clause) => validate_ident("cell.cross_ref", clause),
+        CellValue::NotRegulated | CellValue::Prohibited => Ok(()),
     }
 }
 
-/// Проверяет `ModifierOp`, включая запрет `Scale` для аффинной температуры.
+/// Проверяет `ModifierOp`, включая числовой `output_type` и запрет `Scale` для температуры.
 fn validate_modifier_op(
     table_id: &str,
     op: &ModifierOp,
-    out_qty: Option<PhysicalQuantity>,
+    output_type: &PropertyType,
+    output_unit: Option<UnitOfMeasure>,
     validate_exprs: bool,
 ) -> Result<(), IrValidationError> {
+    let is_numeric_out = matches!(
+        output_type,
+        PropertyType::ScalarQuantity { .. } | PropertyType::Range { .. } | PropertyType::ScalarInt
+    );
+    let is_temp = matches!(
+        output_type,
+        PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Temperature,
+            ..
+        } | PropertyType::Range {
+            quantity: PhysicalQuantity::Temperature,
+            ..
+        }
+    ) || output_unit.is_some_and(|u| u.quantity() == PhysicalQuantity::Temperature);
     match op {
+        ModifierOp::Scale(_) | ModifierOp::Add(_) | ModifierOp::Clamp { .. } if !is_numeric_out => {
+            Err(IrValidationError::InvalidTable {
+                table_id: table_id.to_owned(),
+                reason: "числовой модификатор недопустим для нечислового output_type".to_owned(),
+            })
+        }
         ModifierOp::Scale(k) => {
             if !k.is_positive() {
                 return Err(IrValidationError::NonPositiveModifierScale);
             }
-            if out_qty == Some(PhysicalQuantity::Temperature) {
+            if is_temp {
                 return Err(IrValidationError::InvalidTable {
                     table_id: table_id.to_owned(),
                     reason: "модификатор Scale запрещён для аффинной температуры".to_owned(),
@@ -264,7 +452,9 @@ fn validate_modifier_op(
             Ok(())
         }
         ModifierOp::Add(_) => Ok(()),
-        ModifierOp::OverrideCell(cell) => validate_cell_for_output(cell, out_qty, validate_exprs),
+        ModifierOp::OverrideCell(cell) => {
+            validate_cell_for_output(table_id, cell, output_type, validate_exprs)
+        }
         ModifierOp::Clamp { .. } => op.validate(),
     }
 }
@@ -284,7 +474,6 @@ impl TryFrom<RawSmartTable> for SmartTable {
             modifier_policy: raw.modifier_policy,
             modifiers: raw.modifiers,
         };
-        // `Expr` внутри `raw` уже провалидированы `TryFrom<RawExpr>`, повторный обход не нужен.
         table.validate_inner(false)?;
         Ok(table)
     }

@@ -93,6 +93,12 @@ pub enum EvalError {
     /// Некорректные границы интервала (`min > max`) в рантайме (`Fail-Closed`).
     #[error("некорректные границы диапазона в рантайме (min > max)")]
     InvalidRangeBounds,
+    /// Превышена максимальная битовая длина `BigRational` в модификаторе таблицы (защита от `DoS`).
+    #[error("превышен лимит битности рационального числа ({max_bits} бит)")]
+    RationalBitLimitExceeded {
+        /// Верхняя граница битности числителя/знаменателя.
+        max_bits: u64,
+    },
     /// Онтологическая ось таблицы содержит непустые фильтры ролей (`Fail-Closed`).
     #[error(
         "онтологическая ось таблицы `{0}` не поддерживает фильтры ролей (используйте отдельную ось HasRole)"
@@ -150,10 +156,16 @@ impl EvalBudget {
 
     /// Списывает 1 шаг из бюджета или возвращает `EvalError::EvalBudgetExceeded`.
     pub fn consume(&mut self) -> Result<(), EvalError> {
-        if let Some(next) = self.remaining.checked_sub(1) {
+        self.consume_units(1)
+    }
+
+    /// Списывает `units` шагов из бюджета (для пропорционального учёта обхода записей таблиц).
+    pub fn consume_units(&mut self, units: usize) -> Result<(), EvalError> {
+        if let Some(next) = self.remaining.checked_sub(units) {
             self.remaining = next;
             Ok(())
         } else {
+            self.remaining = 0;
             Err(EvalError::EvalBudgetExceeded { limit: self.limit })
         }
     }
@@ -288,17 +300,42 @@ impl RuntimeValue {
         }
     }
 
-    /// Переводит `Quantity` в указанную целевую единицу СИ (или возвращает `EvalError::Unit`).
+    /// Переводит `Quantity` в указанную целевую единицу СИ (Fail-Closed проверка пары `(quantity, unit)`).
     pub fn convert_to_unit(&self, target: UnitOfMeasure) -> Result<ExactRational, EvalError> {
         match self {
-            Self::Quantity { value, unit, .. } => Ok(convert_exact(value, *unit, target)?),
-            Self::Rational(v) if target.quantity() == PhysicalQuantity::Dimensionless => {
+            Self::Quantity {
+                value,
+                quantity,
+                unit,
+            } => {
+                if !unit.is_compatible_with(*quantity) {
+                    return Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+                        from: *quantity,
+                        to: unit.quantity(),
+                    }));
+                }
+                if !target.is_compatible_with(*quantity) {
+                    return Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+                        from: *quantity,
+                        to: target.quantity(),
+                    }));
+                }
+                Ok(convert_exact(value, *unit, target)?)
+            }
+            Self::Rational(v)
+                if matches!(
+                    target.quantity(),
+                    PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope
+                ) =>
+            {
                 convert_exact(v, UnitOfMeasure::Ratio, target).map_err(EvalError::Unit)
             }
             Self::Int(n)
                 if matches!(
                     target.quantity(),
-                    PhysicalQuantity::Dimensionless | PhysicalQuantity::Count
+                    PhysicalQuantity::Dimensionless
+                        | PhysicalQuantity::Slope
+                        | PhysicalQuantity::Count
                 ) =>
             {
                 let r = ExactRational::from_i128(i128::from(*n));
