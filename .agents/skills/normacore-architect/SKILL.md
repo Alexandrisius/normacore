@@ -19,7 +19,7 @@ description: "Компактный техплан сложных кросс-кр
 
 ### Фаза 1. Разведка фактов (`verify, don't trust`)
 1. Прочитай `docs/architecture/invariants.md`, `docs/architecture/adr/0002-mega-bim-federation-and-out-of-core.md` и затронутые `crates/` (реальные сигнатуры и `Cargo.toml`).
-2. **Незнакомые API Rust-крейтов** (`ifc-lite`, `parry3d-f64`, `rstar`, `rerecast`, `rkyv`, `roaring`, `ascent`, `ort`) **обязательно проверь через Context7 / Exa ДО проектирования** — не полагайся на память о версиях.
+2. **Незнакомые API Rust-крейтов** (`ifc-lite-core`/`geometry`, `parry3d-f64`, `glamx`, `rstar`, `polyanya`, `rerecast`, `roaring`, `ascent`, `rmcp`, `ort`) **обязательно проверь через Context7 / Exa ДО проектирования** — не полагайся на память о версиях.
 3. Зафиксируй 3–5 строк: какие крейты/контракты затрагиваются и есть ли расхождения с текущим кодом.
 
 ### Фаза 2. Сверка бизнес-сценариев (только если есть развилка для владельца)

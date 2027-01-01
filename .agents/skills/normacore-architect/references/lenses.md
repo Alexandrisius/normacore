@@ -4,7 +4,7 @@
 
 ## Линза 1. Численная и 3D-геометрическая робастность (I8)
 - Есть ли скрытый `f32` (включая входные `Mesh.positions` и per-element `Mesh::origin` в `ifc-lite-geometry`) до сдвига на единый `federation_origin: DVec3`?
-- Закрыты ли ловушки грязных IFC (`IfcRelAggregates`, гибридный фильтр портов, `budget::tripped()`, полый `TriMesh` через GWN, `Cylinder` вместо `Capsule`, Fail-Closed `Indeterminate`)?
+- Закрыты ли ловушки грязных IFC (`IfcRelAggregates`, `process_element_with_voids_parts`, гибридный фильтр портов, дренаж `take_csg_failures()`/`take_budget_refusal_report()`, двусторонний `|GWN|` полого `TriMesh`, `Cylinder` вместо `Capsule`, Fail-Closed `Indeterminate`)?
 - Запланированы ли `proptest` на SO(3)-вращение, госкоординаты `(500_000, 6_000_000, 150)` и «серую зону» хорды?
 
 ## Линза 2. Масштаб мега-BIM и память (ADR-0002)

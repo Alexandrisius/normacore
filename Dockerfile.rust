@@ -3,10 +3,10 @@
 FROM rust:1.92-bookworm AS builder
 WORKDIR /app
 
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin normacore-api --bin normacore-worker
+RUN cargo build --locked --release --bin normacore-api --bin normacore-worker
 
 # --- Лёгкий образ HTTP API ---
 FROM debian:bookworm-slim AS api

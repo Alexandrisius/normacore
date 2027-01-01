@@ -49,19 +49,28 @@ function getChangedFiles() {
   }
 }
 
+/** Прямые обратные зависимости крейтов по DAG (`docs/architecture/modules.md`) для scoped-тестов. */
+const REVERSE_DAG = {
+  'normacore-geo': ['normacore-engine'],
+  'normacore-dsl': ['normacore-engine', 'normacore-formal'],
+  'normacore-engine': ['normacore-formal'],
+  'normacore-formal': ['normacore-ai'],
+};
+
 /** Определяет затронутые крейты (`null` = полный `--workspace`, `[]` = Rust не затронут). */
 function detectScope(files, forceFull) {
   if (forceFull || files === null || files.length === 0) {
     return { touchedCrates: null, needDeny: true };
   }
-  const needDeny = files.some((f) => f === 'Cargo.toml' || f === 'Cargo.lock' || f === 'deny.toml');
+  const needDeny = files.some((f) => f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || f === 'Cargo.lock' || f === 'deny.toml');
   if (
     files.some(
       (f) =>
         f === 'Cargo.toml' ||
         f === 'Cargo.lock' ||
         f === 'clippy.toml' ||
-        f.startsWith('crates/normacore-core/'),
+        f.startsWith('crates/normacore-core/') ||
+        f.startsWith('golden-datasets/'),
     )
   ) {
     return { touchedCrates: null, needDeny };
@@ -70,6 +79,17 @@ function detectScope(files, forceFull) {
   for (const f of files) {
     const m = f.match(/^crates\/([^/]+)\//);
     if (m) crates.add(m[1]);
+  }
+  // Транзитивно добавляем зависимые библиотечные крейты по DAG, чтобы ловить семантические регрессии и DRT.
+  const queue = [...crates];
+  while (queue.length > 0) {
+    const curr = queue.pop();
+    for (const dep of REVERSE_DAG[curr] ?? []) {
+      if (!crates.has(dep)) {
+        crates.add(dep);
+        queue.push(dep);
+      }
+    }
   }
   return { touchedCrates: crates.size > 0 ? [...crates].sort() : [], needDeny };
 }
@@ -173,7 +193,7 @@ function main() {
     const headSha = git(['rev-parse', 'HEAD']);
     const treeSha = git(['rev-parse', 'HEAD^{tree}']);
     const isClean = git(['status', '--porcelain']) === '';
-    if (!isClean || stamp.commitSha !== headSha || stamp.treeSha !== treeSha || !stamp.allPassed) {
+    if (!isClean || stamp.version !== STAMP_VERSION || stamp.commitSha !== headSha || stamp.treeSha !== treeSha || !stamp.allPassed) {
       console.error('❌ Штамп устарел или рабочее дерево не чистое — перепрогони `pnpm gate:verify`.');
       process.exit(1);
     }

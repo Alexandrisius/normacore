@@ -17,8 +17,8 @@ model: inherit
 1. **Численная, геометрическая строгость и реальные IFC (I8, ADR-0002):**
    - Отсутствие `f32` в расчётах, сложение `Mesh::origin (f64) + positions` и единый `federation_origin: DVec3`; `glamx::DPose3` в `parry3d-f64`.
    - Точность без грубой фасетизации: Tier A строго `Cylinder` (НЕ `Capsule`!) / `Cuboid` при `!has_voids && !source_modified`; учёт реального `chord_error_m`; защита «серой зоны» (локальная перетесселяция / опциональный `ExternalBrepFallback` с таймаутом и OS-kill / `Indeterminate`).
-   - Принцип **Fail-Closed**: `GeometryQuality::Failed` и `kernel::budget::tripped()` → `INDETERMINATE`, никогда `PASS`.
-   - **Защита полого `TriMesh`:** при пересечении AABB и `distance > 0` проверять вложенность опорной точки через `GWN (f64)`; запрет `contains_point` на дырявых мешах.
+   - Принцип **Fail-Closed**: `GeometryQuality::Failed`, `process_element_with_voids_parts` для проёмов и дренаж диагностик роутера `ifc-lite` (`take_csg_failures()` / `take_budget_refusal_report()` / `take_host_opening_diagnostics()`) → `INDETERMINATE`, никогда `PASS`.
+   - **Защита полого `TriMesh`:** при пересечении AABB (вкл. `TriMesh × Analytic`) двусторонне проверять вложенность 1 реальной вершины каждой связной компоненты через `|GWN| (f64)` (полоса `0.25..0.75 → Indeterminate`); запрет `contains_point` на дырявых мешах; Tier C — строго по знаковому `signed_d` (глубокие пересечения не уходят в Tier C).
    - Грязные IFC: разбор `IfcRelAggregates`, гибридный фильтр стыков (`IfcRelConnectsPorts`/`IfcRelNests` + геометрический fallback), 3D-проверка открывания дверей, `finish_allowance_mm`; в эвакуации — 2.5D CDT + `polyanya` (двери 800 мм, вычет дверных полотен, 3D-длина лестниц, Z-up→Y-up при `rerecast 1.0`).
 2. **Масштаб мега-BIM (1–3M элементов × 50–100M параметров × 100K правил, ADR-0002):**
    - Поэлементный 100% safe `BlasStore` (`le_bytes`+`zstd`+`pread` адаптивный LRU, без `rkyv`/`memmap2`), **Sparse Typed CSC** (`ScaledI64` + `RoaringBitmap`, 0 строк A-Box в PG18).

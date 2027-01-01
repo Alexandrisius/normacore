@@ -16,7 +16,7 @@ description: "Высокопроизводительный Rust для мега-
 - **100% Safe Out-of-Core `BlasStore` БЕЗ `rkyv` и БЕЗ `memmap2`:**
   - `#[derive(rkyv::Archive)]` генерирует `unsafe impl Portable` и несовместим с `unsafe_code = "forbid"` в `Cargo.toml`, а `ArchivedTriMesh` не реализует `parry3d::Shape`.
   - Храни дедуплицированные шаблоны в pack-файлах ≤ 256 МБ в **100% safe бинарном формате (`to_le_bytes`/`from_le_bytes` + `zstd`)** с индексом `BlasId → (pack_id, offset_u64, len_u32, xxh3_u64)`.
-  - Читай через safe `pread` (`seek_read` на Windows / `read_exact_at` на Unix) **конкретный `BlasEntry` (1–100 КБ, НЕ весь 256 МБ файл!)**, проверяй `xxh3`, собирай `Arc<TriMesh>` и клади в адаптивный LRU (`MemoryBudget`).
+  - Читай через safe `pread` (на Windows — per-thread read-only хэндлы `File` в `thread_local!`, чтобы `seek_read` не сериализовался ядром) **конкретный `BlasEntry` (1–100 КБ, НЕ весь 256 МБ файл!)**, проверяй `xxh3`, собирай `Arc<TriMesh>` и клади в адаптивный LRU (`MemoryBudget`).
 
 ## 2. Исполнение 1M × 100K правил, sound pushdown и детерминизм
 
@@ -35,4 +35,4 @@ description: "Высокопроизводительный Rust для мега-
 
 ## Gotchas
 - **[rkyv + forbid(unsafe)]** `#[derive(rkyv::Archive)]` не компилируется при `unsafe_code = "forbid"` → использовать 100% safe `le_bytes` + `zstd` pack-файлы с поэлементным `pread` (`docs/architecture/adr/0002-mega-bim-federation-and-out-of-core.md`).
-- **[Windows]** `FileExt::read_exact_at` — POSIX-трейт; на Windows использовать цикл поверх `std::os::windows::fs::FileExt::seek_read` (или крейт `positioned-io`) до полного чтения буфера.
+- **[Windows]** `FileExt::read_exact_at` отсутствует на Windows, а многопоточный `FileExt::seek_read` на одном хэндле `File` сериализуется ядром Windows (`FILE_OBJECT`, ~5× просадка SSD) → открывать read-only хэндлы pack-файлов per-thread (`thread_local!` / пул воркера `rayon`) и читать циклом `seek_read` до полного буфера.

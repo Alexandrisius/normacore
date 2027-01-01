@@ -40,15 +40,12 @@ panic = "deny"
 todo = "warn"
 unimplemented = "deny"
 module_name_repetitions = "allow"
-# Шумные для 3D-геометрии и HPC числовые касты и длины функций не должны тормозить разработку.
-cast_precision_loss = "allow"
-cast_possible_truncation = "allow"
-cast_sign_loss = "allow"
-cast_possible_wrap = "allow"
+# Документирование ошибок/паник и длина функций не должны тормозить геометрическое ядро;
+# сужающие касты (cast_possible_truncation/sign_loss/wrap) оставлены включёнными для защиты I8.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 too_many_lines = "allow"
 
-# Оптимизация зависимостей в dev/test профиле ускоряет parry3d-f64/rerecast/roaring в 10–30×.
-[profile.test.package."*"]
+# Оптимизация зависимостей в dev/test профиле (test наследует dev и делит с ним target-кэш).
+[profile.dev.package."*"]
 opt-level = 2

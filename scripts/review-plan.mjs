@@ -28,7 +28,7 @@ const RULES = {
     /\bz3\b|cvc5|smt-?lib|unsat|remus|marco|ascent|SmartTable|CoreIr|Deontic|DisjointWith|ExactRational|RuleSelector|RegulatoryScope/i,
 
   dataSecurityPath:
-    /^crates\/normacore-(?:api|worker|mcp)\/|^Cargo\.toml$|^Cargo\.lock$|^deny\.toml$|^clippy\.toml$|^lefthook\.yml$|^\.gitleaks\.toml$|Dockerfile|compose|\.github\/workflows\/|^scripts\//,
+    /^crates\/normacore-(?:api|worker|mcp)\/|(?:^|\/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$|^clippy\.toml$|^lefthook\.yml$|^\.gitleaks\.toml$|^\.gitignore$|Dockerfile|compose|\.github\/workflows\/|^scripts\//,
   dataSecurityContent:
     /sqlx::query|SELECT\s+|INSERT\s+|UPDATE\s+|DELETE\s+|JWT|Command::new|reqwest|presigned|s3/i,
 

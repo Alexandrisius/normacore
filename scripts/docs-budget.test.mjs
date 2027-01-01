@@ -147,3 +147,22 @@ test('validateDocsBudget: ловит ошибки навыков, регистр
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('validateDocsBudget: отклоняет > MAX_SKILLS_COUNT (8) и description > 400 символов', () => {
+  const repo = makeTempRepo();
+  try {
+    for (let i = 1; i <= 9; i += 1) {
+      const dir = path.join(repo, `.agents/skills/skill-${i}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const desc = i === 1 ? 'д'.repeat(405) : 'Короткое описание.';
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: skill-${i}\ndescription: "${desc}"\n---\n# Body\n`, 'utf8');
+    }
+    const res = validateDocsBudget(repo);
+    assert.equal(res.ok, false);
+    const joined = res.failures.join('\n');
+    assert.match(joined, /\.agents\/skills: 9 > 8/);
+    assert.match(joined, /skill-1\/SKILL\.md: description 405 > 400 символов/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

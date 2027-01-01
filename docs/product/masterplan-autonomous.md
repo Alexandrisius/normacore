@@ -20,7 +20,7 @@
 
 ## 4. Универсальная 3D-геометрия и мега-BIM без потери точности (`ADR-0002`, `geo-algebra-solibri.md`)
 
-- **Федерация + Tier A/B/C + 0% `unsafe`:** пошардовый `ifc-lite-core`/`geometry` ingest (`f64`, `federation_origin: DVec3`, `IfcRelAggregates`, контроль `budget::tripped()`), Tier A строго `Cylinder`/`Cuboid` (при `!has_voids && !source_modified`), Tier B поэлементный **100% safe бинарный `BlasStore` (`le_bytes`+`zstd`+`pread` адаптивный LRU без `rkyv`/`memmap2`)** + `TLAS` (`glamx::DPose3`) + GWN-защита полого `TriMesh`, Tier C локальная перетесселяция до 0,05 мм / опциональный `ExternalBrepFallback` (`IfcConvert` на минимальном STEP-подграфе) / `Indeterminate(ToleranceBoundary)`.
+- **Федерация + Tier A/B/C + 0% `unsafe`:** пошардовый `ifc-lite-core`/`geometry` ingest (`f64`, `federation_origin: DVec3`, `process_element_with_voids_parts`, `IfcRelAggregates`, дренаж диагностик CSG/бюджета роутера), Tier A строго `Cylinder`/`Cuboid` (при `!has_voids && !source_modified`), Tier B поэлементный **100% safe бинарный `BlasStore` (`le_bytes`+`zstd`+`pread` адаптивный LRU без `rkyv`/`memmap2`)** + `TLAS` (`glamx::DPose3`) + двусторонний `|GWN|` полого `TriMesh`, Tier C по знаковому `signed_d` (локальная перетесселяция до 0,05 мм / опциональный `ExternalBrepFallback` в `.obj` `f64` с `--model-offset` / `Indeterminate(ToleranceBoundary)`).
 - **Реальный BIM и СН/СП РБ/РФ:** **IDS 1.0 Pre-Check**, `ClashMatrix`, гибридный фильтр портов, `finish_allowance_mm`, 2D/2.5D CDT + `polyanya` для эвакуации через двери 800 мм + вычет дверных полотен + рассредоточенность выходов ($1.5\sqrt{P}$, $0.33D$) + 3D-лестницы в `MacroTopologyGraph`.
 
 ## 5. Сквозная очередь автономного рывка (сначала вертикальный срез `#3 → #4 → #5A → #6 → #7`, затем `#5B`)

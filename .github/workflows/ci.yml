@@ -97,7 +97,7 @@ jobs:
       - name: Аудит лицензий и банов (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
 
   # Параллельная ветка 2: тесты Rust workspace (вкл. Z3 formal и DRT).
   rust-test:
