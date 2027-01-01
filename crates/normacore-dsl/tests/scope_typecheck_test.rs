@@ -4088,13 +4088,37 @@ fn typecheck_scalar_int_table_lookup_interpolation_modifiers_target_scope_and_cs
             args: vec![rounded_piece],
         }),
     );
+    let rounded_int_ok = Expr::Round {
+        expr: Box::new(mk_lookup("t_int_interp")),
+        step: ExactRational::one(),
+        unit: None,
+        mode: RoundMode::Ceil,
+    };
+    let rounded_half_err = Expr::Round {
+        expr: Box::new(mk_lookup("t_int_interp")),
+        step: ExactRational::new(1, 2).expect("1/2"),
+        unit: None,
+        mode: RoundMode::Ceil,
+    };
     assert!(
         typecheck_package(
-            &env.make_pkg(vec![], vec![t_interp, t_int_axis], vec![ok_axis_rule]),
+            &env.make_pkg(
+                vec![mk_der(rounded_int_ok)],
+                vec![t_interp.clone(), t_int_axis],
+                vec![ok_axis_rule],
+            ),
             &env.graph,
             &env.closure,
         )
         .is_ok()
+    );
+    assert!(
+        typecheck_package(
+            &env.make_pkg(vec![mk_der(rounded_half_err)], vec![t_interp], vec![]),
+            &env.graph,
+            &env.closure,
+        )
+        .is_err()
     );
     assert!(
         typecheck_package(

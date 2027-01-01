@@ -443,7 +443,7 @@ pub(crate) fn validate_round_type(
         NumKind::Int | NumKind::Rat => match unit {
             Some(dst) if scalar_compat_qty(dst.quantity()) => Ok(qty(dst.quantity())),
             Some(dst) => Err(bad_u(dst)),
-            None if matches!(num, NumKind::Int) && step.is_integer() => Ok(ty.clone()),
+            None if step.is_integer() => Ok(ExprType::Property(PropertyType::ScalarInt)),
             None => Ok(ExprType::Rational),
         },
     }

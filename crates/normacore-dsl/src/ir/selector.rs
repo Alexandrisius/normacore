@@ -149,7 +149,9 @@ impl SelectorPredicate {
             Self::PropEq { value: v, .. } | Self::PropNeq { value: v, .. } => ok(v, false),
             Self::PropCmp { value: v, .. } => ok(v, true),
             Self::PropRange { min, max, .. } => ok(min, true) && ok(max, true),
-            Self::PropIn { values, .. } => values.iter().all(|lit| ok(lit, false)),
+            Self::PropIn { values, .. } => {
+                !values.is_empty() && values.iter().all(|lit| ok(lit, false))
+            }
         }
     }
 }
