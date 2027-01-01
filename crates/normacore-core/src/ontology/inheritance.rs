@@ -171,6 +171,9 @@ pub(super) fn sync_equiv_reverse(
         for &target in prev {
             if let Some(rev) = equiv_reverse.get_mut(&target) {
                 rev.retain(|&src| src != id);
+                if rev.is_empty() {
+                    equiv_reverse.remove(&target);
+                }
             }
         }
     }

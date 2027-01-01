@@ -363,6 +363,9 @@ impl OntologyGraph {
                     list.push(dst);
                 }
             }
+            if equiv {
+                sync_equiv_reverse(&mut self.equiv_reverse, src, None, &[dst]);
+            }
         }
         Ok(())
     }

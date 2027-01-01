@@ -4816,4 +4816,44 @@ fn equivalent_classes_idempotency_triangle_len1_cycle_and_asymmetric_symmetry() 
         g_asym.add_parent_edge(ClassId(10), ClassId(11), false),
         Err(OntologyError::CycleDetected(ClassId(10)))
     );
+
+    // 4. Инвариант вторичного индекса `equiv_reverse` после `add_equivalent_classes` + перезаписи `add_class_unchecked`.
+    let mut g_idx = OntologyGraph::empty();
+    let p_idx = g_idx
+        .add_property(
+            "p_idx",
+            "Свойство индекса",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            None,
+        )
+        .unwrap();
+    let a_id = g_idx
+        .add_class("IdxA", "А", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let b_id = g_idx
+        .add_class("IdxB", "Б", UpperRootKind::Wall, None, false)
+        .unwrap();
+    g_idx
+        .bind_class_property(
+            a_id,
+            ClassPropertyBinding {
+                prop_id: p_idx,
+                required: true,
+                default_value: Some(PropertyValue::Int(42)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    g_idx.add_equivalent_classes(a_id, b_id).unwrap();
+    // Перезаписываем `b_id` с пустым `equivalent_to`, но ссылка `a_id -> b_id` остаётся в `equiv_reverse[b_id]`.
+    g_idx.add_class_unchecked(raw_class(b_id, "IdxB".to_owned(), Vec::new()));
+    let eff_b_idx = g_idx.effective_properties(b_id).unwrap();
+    assert_eq!(eff_b_idx.len(), 1);
+    assert_eq!(eff_b_idx[0].binding.prop_id, p_idx);
+    assert_eq!(
+        g_idx.add_parent_edge(a_id, b_id, false),
+        Err(OntologyError::CycleDetected(a_id))
+    );
 }
