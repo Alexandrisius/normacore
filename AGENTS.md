@@ -77,7 +77,9 @@
 4. **Стоп-кран:** баг не понятен за 2–3 итерации → СТОП, логирование/поиск/вопрос владельцу. Вслепую не чинить.
 5. **Гейт и параллельная валидация до push/PR:** коммит на локальной ветке → `pnpm gate:verify` (штамп на `HEAD`) → `pnpm review:plan` → параллельный запуск всех назначенных валидаторов (`.agents/agents/`, плагин `normacore-antigravity`: `nc-code-reviewer`, `nc-rust-geo-perf-reviewer`, `nc-formal-dsl-reviewer`, `nc-data-security-reviewer`, `nc-frontend-state-reviewer`) с заданием-минимум (`issue + ветка + база`, без подсказок).
 6. **Ревалидация (Волна 2+):** **ТОЛЬКО** при блокерах и подтверждённых security-дырах, и **ВСЕГДА новой чистой сессией с нулевым контекстом** (`send_message` в старую сессию для вердикта запрещён). Стоп-кран на 3-й волне.
-7. **PR и мерж (админ-режим):** проверка отсутствия конфликтов с `main` (без лишнего rebase и перезапуска CI при `BEHIND` без пересечений) → `git push` → `gh pr create` (`Closes #N`) → зелёный CI → `gh pr merge <N> --squash --delete-branch --admin` → удаление ветки/worktree → `git pull --ff-only` → короткий отчёт и ретроспектива в issue.
+7. **PR и мерж (админ-режим):**
+   - **Кодовые изменения:** проверка отсутствия конфликтов с `main` (без лишнего rebase и перезапуска CI при `BEHIND` без пересечений) → `git push` → `gh pr create` (`Closes #N`) → зелёный CI → `gh pr merge <N> --squash --delete-branch --admin` → удаление ветки/worktree → `git pull --ff-only` → короткий отчёт и ретроспектива в issue.
+   - **Документация (docs-only: `docs/**`, `README.md`, `AGENTS.md` по прямому указанию владельца):** коммит и `git push origin main` **напрямую в `main`**, без создания PR и без ожидания CI (`lefthook` проверяет `docs-budget`, `local-only` и `secrets` за < 1 сек). Валидация субагентами нужна только при изменении канона процесса/инвариантов по инициативе агента.
 
 ## STOP & ASK — спроси владельца перед:
 

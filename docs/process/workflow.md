@@ -37,7 +37,8 @@ GitHub Issues — единственный трекер задач. Нет ра�
    - **ВСЕГДА новая чистая сессия** (`invoke_subagent` с нулевым контекстом; `send_message` в старую сессию для вердикта запрещён).
    - Стоп-кран на 3-й волне: эскалация корневой причины владельцу.
 7. **Push, PR и автономный админ-мерж:**
-   - Проверить отсутствие конфликтов с `main` через `git fetch origin main` и `git merge-tree --write-tree origin/main HEAD`. Если конфликтов и пересечений по файлам/контрактам нет — не делать лишний rebase.
+   - **Docs-only правки** (`docs/**`, `README.md`, запись прямых решений владельца): в админ-режиме коммитятся и пушатся **напрямую в `main`** (`git push origin main` сразу тем же шагом), без создания PR и ожидания CI (`lefthook` прогоняет `docs-budget`, `local-only` и `secrets` за < 1 сек).
+   - **Кодовые ветки:** проверить отсутствие конфликтов с `main` через `git fetch origin main` и `git merge-tree --write-tree origin/main HEAD`. Если конфликтов и пересечений по файлам/контрактам нет — не делать лишний rebase.
    - `git push -u origin <ветка>` → `gh pr create --body-file ...` с `Closes #N`.
    - Дождаться полностью зелёного CI (`quality-gate`). **Запрещено останавливаться на `pending` CI.**
    - Выполнить `gh pr merge <PR> --squash --delete-branch --admin`.
