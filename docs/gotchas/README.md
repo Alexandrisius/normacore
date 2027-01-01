@@ -10,3 +10,4 @@
 | Файл | Область |
 |---|---|
 | [windows-host.md](windows-host.md) | Windows 11, PowerShell (`pwsh`), `gh` CLI, Docker на хосте с `nodus`, Git worktree |
+| [rust-workspace.md](rust-workspace.md) | Rust `clippy`, `benches/`, `proptest`, `cargo-deny`, `glam`/`schemars`, бюджет `review-plan` |

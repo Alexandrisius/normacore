@@ -1,0 +1,8 @@
+# Ловушки Rust-воркспейса (`clippy`, `benches`, `proptest`, `cargo-deny`, `review-plan`)
+
+- **`benches/` и `clippy.toml`:** `allow-unwrap-in-tests = true` в `clippy.toml` **не действует** на цели `benches/*.rs` → в бенчмарках запрещены `.unwrap()`, `.expect()` и `panic!()` (использовать `if let`, `unwrap_or` и ранний выход).
+- **Строгие линты `clippy` (Rust `1.99+` + `-D warnings`):** `doc_markdown` требует бэктиков даже вокруг `` `DoS` ``, `` `HashDoS` ``, `` `T-Box` ``, `` `CSR` `` в doc-комментариях; `assert_is_empty` (использовать `assert_eq!(v.len(), 0)`), `chunks_exact_to_as_chunks` (`as_chunks::<N>().0`), `explicit_counter_loop` и `struct_excessive_bools` (≤ 2 `bool` на структуру).
+- **Учёт прод-строк в `scripts/review-plan.mjs`:** inline-модули `#[cfg(test)]` внутри `src/*.rs` и `Cargo.lock` считаются как `productLines` (AI-бюджет PR ≤ 5 000 прод-строк) → держать тесты в `tests/*_test.rs`, которые не входят в лимит прод-строк.
+- **`proptest` и `matches!`:** фигурные скобки внутри `prop_assert!(matches!(val, Enum::Var { .. }))` ломают макрос форматирования → выносить в `let ok = matches!(...); prop_assert!(ok);`.
+- **`cargo-deny` локально vs CI:** `pnpm gate:verify` проверяет `bans licenses sources`, а CI дополнительно гоняет `advisories` → при любом изменении `Cargo.toml`/`Cargo.lock` явно прогонять `cargo deny check advisories licenses bans sources` и синхронизировать `num-bigint`/`num-rational`/`glam` в `[workspace.dependencies]` против дублей версий.
+- **`glam 0.33` + `schemars 1`:** у `glam 0.33` нет фичи `schemars` → на полях `DVec3` использовать `#[schemars(with = "[f64; 3]")]`.
