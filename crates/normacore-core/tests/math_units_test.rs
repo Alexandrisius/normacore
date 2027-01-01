@@ -128,9 +128,10 @@ mod support {
             |(num, den, invert)| {
                 let base = rat(num, den);
                 // Сдвиг `2^130` выводит ненулевые дроби за пределы `i128` в ветку `Big`.
-                let shift = ExactRational::from_big_canonical(BigRational::from_integer(
+                let shift = ExactRational::try_from_big(BigRational::from_integer(
                     BigInt::from(1u8) << 130usize,
-                ));
+                ))
+                .expect("знаменатель 1 не равен нулю");
                 if invert {
                     base.checked_div(&shift)
                         .expect("делитель 2^130 строго ненулевой")
@@ -326,9 +327,10 @@ fn exact_rational_big_to_small_narrowing() {
 
     // 3. Деление двух больших дробей с общим множителем `2^200` сужается в `Small` (`5/3`).
     let factor = BigInt::from(1u8) << 200usize;
-    let big_a =
-        ExactRational::from_big_canonical(BigRational::new(factor.clone(), BigInt::from(3)));
-    let big_b = ExactRational::from_big_canonical(BigRational::new(factor, BigInt::from(5)));
+    let big_a = ExactRational::try_from_big(BigRational::new(factor.clone(), BigInt::from(3)))
+        .expect("знаменатель 3 не равен нулю");
+    let big_b = ExactRational::try_from_big(BigRational::new(factor, BigInt::from(5)))
+        .expect("знаменатель 5 не равен нулю");
     assert!(!big_a.is_small());
     assert!(!big_b.is_small());
     let quotient = big_a.checked_div(&big_b).expect("делитель не равен нулю");
@@ -343,8 +345,8 @@ fn exact_rational_big_to_small_narrowing() {
     assert_eq!(doubled, rat(-1, 1i128 << 126));
 
     // 5. Прямая канонизация `BigRational` с малым сокращённым значением.
-    let canonical =
-        ExactRational::from_big_canonical(BigRational::new(BigInt::from(6), BigInt::from(8)));
+    let canonical = ExactRational::try_from_big(BigRational::new(BigInt::from(6), BigInt::from(8)))
+        .expect("знаменатель 8 не равен нулю");
     assert!(canonical.is_small());
     assert_eq!(canonical, rat(3, 4));
 }
@@ -2494,9 +2496,10 @@ proptest! {
         }
 
         // Масштабирование на `Big`-множитель и обратное деление сохраняют каноническую форму и хеш.
-        let big_factor = ExactRational::from_big_canonical(BigRational::from_integer(
+        let big_factor = ExactRational::try_from_big(BigRational::from_integer(
             BigInt::from(1u8) << 135usize,
-        ));
+        ))
+        .expect("знаменатель 1 не равен нулю");
         let roundtrip = (&a * &big_factor)
             .checked_div(&big_factor)
             .expect("делитель 2^135 строго ненулевой");
@@ -2553,8 +2556,10 @@ proptest! {
     fn prop_exact_rational_rounding_invariants(x in arb_exact_rational()) {
         let floor_i = x.round_to_integer(RoundMode::Floor);
         let ceil_i = x.round_to_integer(RoundMode::Ceil);
-        let floor_r = ExactRational::from_big_canonical(BigRational::from_integer(floor_i.clone()));
-        let ceil_r = ExactRational::from_big_canonical(BigRational::from_integer(ceil_i.clone()));
+        let floor_r = ExactRational::try_from_big(BigRational::from_integer(floor_i.clone()))
+            .expect("знаменатель 1 не равен нулю");
+        let ceil_r = ExactRational::try_from_big(BigRational::from_integer(ceil_i.clone()))
+            .expect("знаменатель 1 не равен нулю");
 
         prop_assert!(floor_r <= x);
         prop_assert!(x <= ceil_r);

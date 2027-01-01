@@ -191,10 +191,14 @@ impl ModelShard {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "ModelFederation")]
 struct RawModelFederation {
+    /// Внешний идентификатор федерации (проекта/ревизии).
     federation_id: String,
+    /// Единая базовая точка сдвига всех координат федерации (метры, `f64`).
     #[schemars(with = "[f64; 3]")]
     federation_origin: DVec3,
+    /// Зарегистрированные шарды в порядке возрастания `ShardId` и `entity_offset`.
     shards: Vec<ModelShard>,
+    /// Суммарное число элементов во всех шардах федерации.
     total_entities: u32,
 }
 
@@ -224,7 +228,7 @@ impl TryFrom<RawModelFederation> for ModelFederation {
         if !raw.federation_origin.is_finite() {
             return Err(FederationError::NonFiniteCoordinates);
         }
-        if raw.shards.len() > usize::from(u16::MAX) {
+        if raw.shards.len() > usize::from(u16::MAX) + 1 {
             return Err(FederationError::ShardLimitExceeded);
         }
 

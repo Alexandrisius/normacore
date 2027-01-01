@@ -28,13 +28,13 @@ impl ExactRational {
     /// Проход через `f64` полностью исключён; действуют жёсткие лимиты длины строки (`<= 2048`),
     /// числа цифр (`<= 1000`) и экспоненты (`±1000`) против алгоритмического `DoS`.
     pub fn from_decimal_str(raw: &str) -> Result<Self, MathError> {
-        let s = raw.trim();
-        if s.len() > MAX_DECIMAL_STR_LEN {
+        if raw.len() > MAX_DECIMAL_STR_LEN {
             return Err(MathError::InputTooLong {
-                len: s.len(),
+                len: raw.len(),
                 max: MAX_DECIMAL_STR_LEN,
             });
         }
+        let s = raw.trim();
         if s.is_empty() {
             return Err(MathError::InvalidNumberFormat(truncate_snippet(raw)));
         }

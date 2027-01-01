@@ -51,11 +51,17 @@ impl ColumnScale {
         self.0
     }
 
+    /// Возвращает `10^|scale|` как `u64` (для `|scale| <= 18` всегда `<= 10^18 < u64::MAX`).
+    #[must_use]
+    pub const fn factor_u64(self) -> u64 {
+        let exp = self.0.unsigned_abs() as u32;
+        10u64.pow(exp)
+    }
+
     /// Возвращает `10^|scale|` как `u128` (для гарантированного `|scale| <= 18` всегда `<= 10^18`).
     #[must_use]
     pub const fn factor_u128(self) -> u128 {
-        let exp = self.0.unsigned_abs() as u32;
-        10u128.pow(exp)
+        self.factor_u64() as u128
     }
 }
 
@@ -111,30 +117,19 @@ impl ScaledI64 {
         if self.0 == 0 {
             return ExactRational::zero();
         }
-        let factor = scale.factor_u128();
-        let neg = self.0 < 0;
-        let mag = u128::from(self.0.unsigned_abs());
+        let factor = scale.factor_u64();
         if scale.exponent() >= 0 {
-            // `|i64::MIN| * 10^18 <= 9.23e36 < 1.7e38 == i128::MAX`: без переполнения и без кучи.
-            let prod = mag * factor;
-            let signed = if neg {
-                -i128::try_from(prod).unwrap_or(0)
-            } else {
-                i128::try_from(prod).unwrap_or(0)
-            };
-            ExactRational::from_i128(signed)
-        } else {
-            let g = gcd_u128(mag, factor);
-            let n_red = mag / g;
-            let d_red = factor / g;
-            // `n_red <= |i64::MIN|`, `1 <= d_red <= 10^18 <= i128::MAX`.
-            let n_i128 = i128::try_from(n_red).unwrap_or(0);
-            let signed_n = if neg { -n_i128 } else { n_i128 };
-            let d_i128 = i128::try_from(d_red).unwrap_or(1);
-            match NonZeroI128::new(d_i128) {
-                Some(nz) => ExactRational::from_small_reduced_unchecked(signed_n, nz),
-                None => ExactRational::zero(),
-            }
+            // `|i64::MIN| * 10^18 <= 9.23e36 < 1.7e38 == i128::MAX`: без переполнения и без `u128`-делений.
+            return ExactRational::from_i128(i128::from(self.0) * i128::from(factor));
+        }
+        let mag = self.0.unsigned_abs();
+        let g = gcd_u64(mag, factor);
+        let n_red = i128::from(mag / g);
+        let signed_n = if self.0 < 0 { -n_red } else { n_red };
+        let d_red = i128::from(factor / g);
+        match NonZeroI128::new(d_red) {
+            Some(nz) => ExactRational::from_small_reduced_unchecked(signed_n, nz),
+            None => ExactRational::zero(),
         }
     }
 
@@ -271,6 +266,17 @@ fn signed_u128_to_i64(negative: bool, mag: u128) -> Result<i64, MathError> {
     } else {
         i64::try_from(mag).map_err(|_| MathError::ScaledOverflow)
     }
+}
+
+/// Вычисляет НОД двух `u64` без программного 128-битного деления (быстрый путь CSC).
+#[must_use]
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 /// Умножает `value` на `10^(-scale)` в `BigRational` (fallback для `Big` и переполнений `i128`).

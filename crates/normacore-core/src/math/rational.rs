@@ -163,9 +163,20 @@ impl ExactRational {
         Ok(Self::from_big_canonical(BigRational::new(big_n, big_d)))
     }
 
-    /// Создаёт каноническое `ExactRational` из `BigRational`, сужая в `Small`, когда влезает в `i128`.
+    /// Безопасно создаёт каноническое `ExactRational` из произвольного `BigRational`
+    /// (включая несокращённый `BigRational::new_raw`), проверяя `denom != 0` и выполняя редукцию.
+    pub fn try_from_big(big: BigRational) -> Result<Self, MathError> {
+        if big.denom().is_zero() {
+            return Err(MathError::DivisionByZero);
+        }
+        let (n, d) = big.into_raw();
+        Ok(Self::from_big_canonical(BigRational::new(n, d)))
+    }
+
+    /// Внутренний конструктор из заведомо редуцированного `BigRational` (`denom > 0`, `gcd == 1`),
+    /// сужающий значение обратно в `Small`, когда оно помещается в `i128`.
     #[must_use]
-    pub fn from_big_canonical(big: BigRational) -> Self {
+    pub(crate) fn from_big_canonical(big: BigRational) -> Self {
         if big.is_zero() {
             return Self::zero();
         }

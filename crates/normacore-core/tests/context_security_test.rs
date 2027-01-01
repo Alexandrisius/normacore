@@ -284,9 +284,52 @@ fn norm_date_rejects_plus_sign_and_geometry_quality_helpers() {
     assert!(GeometryQuality::Failed.is_failed());
     assert!(!GeometryQuality::Approximate.is_failed());
 
-    // Проверка стекового fast-path `ScaledI64` на граничных значениях.
+    // Проверка стекового fast-path `ScaledI64` на граничных значениях и `scale > 0` / `Big -> Inline`.
     let s = ColumnScale::new(-3).unwrap();
     let v = ScaledI64::from_exact_lossless(&ExactRational::new(15, 2).unwrap(), s).unwrap();
     assert_eq!(v, ScaledI64(7_500));
     assert_eq!(v.to_exact(s), ExactRational::new(15, 2).unwrap());
+
+    let pos_scale = ColumnScale::new(3).unwrap();
+    let rounded_pos = ScaledI64::from_exact_rounded(
+        &ExactRational::from_i64(2_500),
+        pos_scale,
+        RoundMode::HalfUp,
+    )
+    .unwrap();
+    assert_eq!(rounded_pos, ScaledI64(3));
+
+    let big_scale = ColumnScale::new(18).unwrap();
+    let big_val = ExactRational::from_decimal_str("42000000000000000000000000").unwrap();
+    assert_eq!(
+        ScaledI64::from_exact_lossless(&big_val, big_scale).unwrap(),
+        ScaledI64(42_000_000)
+    );
+    assert_eq!(
+        ScaledI64::from_exact_rounded(&big_val, big_scale, RoundMode::HalfEven).unwrap(),
+        ScaledI64(42_000_000)
+    );
+
+    // Защита от сырого несокращённого/нулевого `BigRational::new_raw` и пробельного padding > 2048.
+    let raw_zero_den = num_rational::BigRational::new_raw(
+        num_bigint::BigInt::from(1),
+        num_bigint::BigInt::from(0),
+    );
+    assert_eq!(
+        ExactRational::try_from_big(raw_zero_den),
+        Err(MathError::DivisionByZero)
+    );
+    let raw_unreduced = num_rational::BigRational::new_raw(
+        num_bigint::BigInt::from(6),
+        num_bigint::BigInt::from(8),
+    );
+    assert_eq!(
+        ExactRational::try_from_big(raw_unreduced).unwrap(),
+        ExactRational::new(3, 4).unwrap()
+    );
+    let padded_huge = format!("{}1", " ".repeat(2_049));
+    assert!(matches!(
+        ExactRational::from_decimal_str(&padded_huge),
+        Err(MathError::InputTooLong { .. })
+    ));
 }
