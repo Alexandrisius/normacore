@@ -1783,27 +1783,27 @@ fn units_all_quantities_canonical_unit_consistency() {
         let canonical = quantity.canonical_unit();
         assert!(canonical.is_compatible_with(quantity));
         let affine = canonical.to_canonical_affine();
-        assert_eq!(affine.factor, ExactRational::one());
-        assert_eq!(affine.offset, ExactRational::zero());
+        assert_eq!(affine.factor(), &ExactRational::one());
+        assert_eq!(affine.offset(), &ExactRational::zero());
     }
 }
 
-/// Проверяет прямой API `AffineConversion` (`linear`, `to_canonical`, `from_canonical`).
+/// Проверяет прямой API `AffineConversion` (`linear`, `new`, `to_canonical`, `from_canonical`).
 #[test]
 fn units_affine_conversion_direct_api() {
-    let conv = AffineConversion::linear(5, 2);
+    let conv = AffineConversion::linear(5, 2).unwrap();
     let val = rat(4, 3);
     let canonical = conv.to_canonical(&val);
     assert_eq!(canonical, rat(10, 3));
-    assert_eq!(conv.from_canonical(&canonical), val);
+    assert_eq!(conv.from_canonical(&canonical).unwrap(), val);
 
-    let affine = AffineConversion {
-        factor: rat(9, 5),
-        offset: ExactRational::from_i64(32),
-    };
+    let affine = AffineConversion::new(rat(9, 5), ExactRational::from_i64(32)).unwrap();
     let shifted = affine.to_canonical(&ExactRational::from_i64(20));
     assert_eq!(shifted, ExactRational::from_i64(68));
-    assert_eq!(affine.from_canonical(&shifted), ExactRational::from_i64(20));
+    assert_eq!(
+        affine.from_canonical(&shifted).unwrap(),
+        ExactRational::from_i64(20)
+    );
 }
 
 // =================================================================================================

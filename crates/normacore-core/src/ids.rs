@@ -1,5 +1,6 @@
 //! Плотные `u32`/`u16` идентификаторы мега-BIM и структуры федерации моделей (`ADR-0002`).
 
+use std::collections::HashSet;
 use std::fmt;
 
 use glam::DVec3;
@@ -110,7 +111,7 @@ pub enum IfcSchemaVersion {
     Unknown,
 }
 
-/// Ошибки построения и координатных преобразований федерации моделей.
+/// Ошибки построения, десериализации и координатных преобразований федерации моделей.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FederationError {
     /// Переданы неконечные координаты (`NaN` или `Inf`) в Fail-Closed расчёте.
@@ -128,6 +129,9 @@ pub enum FederationError {
     /// Запрошен несуществующий шард или выход локального сдвига за границы шарда.
     #[error("ключ элемента {0} выходит за границы зарегистрированных шардов")]
     EntityKeyOutOfBounds(GlobalEntityKey),
+    /// Нарушен структурный инвариант шардов или `total_entities` при десериализации снапшота.
+    #[error("нарушен структурный инвариант федерации: {0}")]
+    InconsistentSnapshot(&'static str),
 }
 
 /// Параметры регистрации нового шарда в федерации.
@@ -183,18 +187,87 @@ impl ModelShard {
     }
 }
 
+/// Непроверенный DTO-снапшот для валидирующей десериализации `ModelFederation`.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ModelFederation")]
+struct RawModelFederation {
+    federation_id: String,
+    #[schemars(with = "[f64; 3]")]
+    federation_origin: DVec3,
+    shards: Vec<ModelShard>,
+    total_entities: u32,
+}
+
 /// Федерация нескольких IFC-шардов с единым `federation_origin: DVec3` (`f64`, инвариант I8).
+///
+/// Все структурные инварианты (конечность `federation_origin` и `local_origin_offset`,
+/// плотная нумерация `ShardId(0..n)`, уникальность имён, смежность `entity_offset` без
+/// переполнения `u32` и равенство `total_entities`) гарантируются при создании и десериализации.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawModelFederation")]
 pub struct ModelFederation {
     /// Внешний идентификатор федерации (проекта/ревизии).
     pub federation_id: String,
     /// Единая базовая точка сдвига всех координат федерации (метры, `f64`).
     #[schemars(with = "[f64; 3]")]
-    pub federation_origin: DVec3,
+    federation_origin: DVec3,
     /// Зарегистрированные шарды в порядке возрастания `ShardId` и `entity_offset`.
     shards: Vec<ModelShard>,
     /// Суммарное число элементов во всех шардах федерации.
     total_entities: u32,
+}
+
+impl TryFrom<RawModelFederation> for ModelFederation {
+    type Error = FederationError;
+
+    fn try_from(raw: RawModelFederation) -> Result<Self, Self::Error> {
+        if !raw.federation_origin.is_finite() {
+            return Err(FederationError::NonFiniteCoordinates);
+        }
+        if raw.shards.len() > usize::from(u16::MAX) {
+            return Err(FederationError::ShardLimitExceeded);
+        }
+
+        let mut seen_names = HashSet::with_capacity(raw.shards.len());
+        let mut running_offset = 0u32;
+
+        for (idx, shard) in raw.shards.iter().enumerate() {
+            let expected_id =
+                u16::try_from(idx).map_err(|_| FederationError::ShardLimitExceeded)?;
+            if shard.id != ShardId(expected_id) {
+                return Err(FederationError::InconsistentSnapshot(
+                    "несогласованный ShardId относительно позиции шарда",
+                ));
+            }
+            if !shard.local_origin_offset.is_finite() {
+                return Err(FederationError::NonFiniteCoordinates);
+            }
+            if !seen_names.insert(shard.name.as_str()) {
+                return Err(FederationError::DuplicateShardName(shard.name.clone()));
+            }
+            if shard.entity_offset != running_offset {
+                return Err(FederationError::InconsistentSnapshot(
+                    "нарушена смежность entity_offset между шардами",
+                ));
+            }
+            running_offset = running_offset
+                .checked_add(shard.entity_count)
+                .ok_or(FederationError::EntityCountOverflow)?;
+        }
+
+        if raw.total_entities != running_offset {
+            return Err(FederationError::InconsistentSnapshot(
+                "total_entities не совпадает с суммой элементов шардов",
+            ));
+        }
+
+        Ok(Self {
+            federation_id: raw.federation_id,
+            federation_origin: raw.federation_origin,
+            shards: raw.shards,
+            total_entities: raw.total_entities,
+        })
+    }
 }
 
 impl ModelFederation {
@@ -212,6 +285,12 @@ impl ModelFederation {
             shards: Vec::new(),
             total_entities: 0,
         })
+    }
+
+    /// Возвращает неизменяемую единую базовую точку сдвига федерации (`f64`, метры).
+    #[must_use]
+    pub const fn federation_origin(&self) -> DVec3 {
+        self.federation_origin
     }
 
     /// Регистрирует новый шард и выделяет ему смежный диапазон сквозных `EntityId`.
@@ -269,8 +348,7 @@ impl ModelFederation {
         if entity_id.0 >= self.total_entities {
             return None;
         }
-        // Бинарный поиск по непустым шардам: ищем последний шард с `entity_offset <= entity_id.0`,
-        // затем сдвигаемся назад при пустых шардах с одинаковым `entity_offset`.
+        // Ищем последний шард с `entity_offset <= entity_id.0`, пропуская пустые шарды.
         let pos = self
             .shards
             .partition_point(|s| s.entity_offset <= entity_id.0);
@@ -298,7 +376,11 @@ impl ModelFederation {
         if key.local_offset >= shard.entity_count {
             return Err(FederationError::EntityKeyOutOfBounds(key));
         }
-        Ok(EntityId(shard.entity_offset + key.local_offset))
+        let entity_idx = shard
+            .entity_offset
+            .checked_add(key.local_offset)
+            .ok_or(FederationError::EntityKeyOutOfBounds(key))?;
+        Ok(EntityId(entity_idx))
     }
 
     /// Переводит мировые госкоординаты (`f64`, метры) в локальную систему федерации.

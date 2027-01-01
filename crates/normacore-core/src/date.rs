@@ -6,6 +6,9 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+/// Максимальная длина фрагмента сырого ввода в сообщении об ошибке (защита логов).
+const MAX_ERROR_SNIPPET_BYTES: usize = 64;
+
 /// Ошибка создания или разбора календарной даты нормы.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DateError {
@@ -59,26 +62,30 @@ impl NormDate {
         Ok(Self { year, month, day })
     }
 
-    /// Разбирает дату из канонической строки формата `YYYY-MM-DD`.
+    /// Разбирает дату из строго канонической строки формата `YYYY-MM-DD` (только ASCII-цифры).
     pub fn parse_iso(raw: &str) -> Result<Self, DateError> {
+        let fmt_err = || DateError::InvalidFormat(truncate_snippet(raw));
+        if raw.len() != 10 {
+            return Err(fmt_err());
+        }
         let mut parts = raw.split('-');
         let (Some(y_str), Some(m_str), Some(d_str), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return Err(DateError::InvalidFormat(raw.to_owned()));
+            return Err(fmt_err());
         };
-        if y_str.len() != 4 || m_str.len() != 2 || d_str.len() != 2 {
-            return Err(DateError::InvalidFormat(raw.to_owned()));
+        if y_str.len() != 4
+            || m_str.len() != 2
+            || d_str.len() != 2
+            || !y_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+            || !d_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(fmt_err());
         }
-        let year = y_str
-            .parse::<u16>()
-            .map_err(|_| DateError::InvalidFormat(raw.to_owned()))?;
-        let month = m_str
-            .parse::<u8>()
-            .map_err(|_| DateError::InvalidFormat(raw.to_owned()))?;
-        let day = d_str
-            .parse::<u8>()
-            .map_err(|_| DateError::InvalidFormat(raw.to_owned()))?;
+        let year = y_str.parse::<u16>().map_err(|_| fmt_err())?;
+        let month = m_str.parse::<u8>().map_err(|_| fmt_err())?;
+        let day = d_str.parse::<u8>().map_err(|_| fmt_err())?;
         Self::new(year, month, day)
     }
 
@@ -105,6 +112,18 @@ impl NormDate {
     pub const fn to_yyyymmdd(self) -> u32 {
         (self.year as u32) * 10_000 + (self.month as u32) * 100 + (self.day as u32)
     }
+}
+
+/// Усекает произвольную строку для диагностики до 64 байт по границе символа UTF-8.
+fn truncate_snippet(raw: &str) -> String {
+    if raw.len() <= MAX_ERROR_SNIPPET_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = MAX_ERROR_SNIPPET_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &raw[..end])
 }
 
 /// Проверяет, является ли год високосным по григорианскому календарю.

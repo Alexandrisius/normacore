@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::math::ExactRational;
+use crate::math::{ExactRational, MathError};
 
 /// Ошибки проверки и конвертации единиц измерения СИ.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -17,6 +17,12 @@ pub enum UnitError {
         /// Целевая размерность.
         to: PhysicalQuantity,
     },
+    /// Попытка создать аффинное преобразование с нулевым масштабным множителем.
+    #[error("масштабный множитель конвертации единиц не может быть равен нулю")]
+    ZeroConversionFactor,
+    /// Ошибка точной рациональной арифметики при построении коэффициента.
+    #[error("ошибка точной арифметики при конвертации единиц: {0}")]
+    Math(#[from] MathError),
 }
 
 /// Физическая размерность величины в онтологии и тайпчекере Core IR.
@@ -25,9 +31,9 @@ pub enum UnitError {
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PhysicalQuantity {
-    /// Безразмерная доля или коэффициент.
+    /// Безразмерная доля, процент или коэффициент.
     Dimensionless,
-    /// Процентная или промилльная величина (вкл. уклон в `%`/`‰`).
+    /// Уклон (пандусы, кровли, трубопроводы; использует безразмерные `Ratio`/`Percent`/`Permille`).
     Slope,
     /// Линейный размер, длина, высота, зазор.
     Length,
@@ -204,41 +210,69 @@ pub enum UnitOfMeasure {
 }
 
 /// Точное аффинное преобразование единицы в каноническую единицу размерности:
-/// `canonical = value * factor + offset`.
+/// `canonical = value * factor + offset` (инвариант `factor != 0` защищён инкапсуляцией).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AffineConversion {
     /// Строго ненулевой рациональный масштабный множитель.
-    pub factor: ExactRational,
+    factor: ExactRational,
     /// Рациональный сдвиг начала шкалы (ненулевой только для аффинных шкал вроде `°C`/`°F`).
-    pub offset: ExactRational,
+    offset: ExactRational,
 }
 
 impl AffineConversion {
-    /// Создаёт чисто линейное преобразование (`offset = 0`).
-    #[must_use]
-    pub fn linear(num: i128, den: i128) -> Self {
-        let factor = ExactRational::new(num, den).unwrap_or_else(|_| ExactRational::one());
+    /// Создаёт аффинное преобразование с Fail-Closed проверкой `factor != 0`.
+    pub fn new(factor: ExactRational, offset: ExactRational) -> Result<Self, UnitError> {
+        if factor.is_zero() {
+            return Err(UnitError::ZeroConversionFactor);
+        }
+        Ok(Self { factor, offset })
+    }
+
+    /// Создаёт чисто линейное преобразование (`offset = 0`) с проверкой `num != 0` и `den != 0`.
+    pub fn linear(num: i128, den: i128) -> Result<Self, UnitError> {
+        let factor = ExactRational::new(num, den)?;
+        Self::new(factor, ExactRational::zero())
+    }
+
+    /// Внутренний конструктор для заведомо корректных встроенных констант СИ.
+    fn builtin_linear(num: i128, den: i128) -> Self {
         Self {
-            factor,
+            factor: ExactRational::new(num, den).unwrap_or_else(|_| ExactRational::one()),
             offset: ExactRational::zero(),
         }
+    }
+
+    /// Возвращает масштабный множитель `factor` (гарантированно ненулевой).
+    #[must_use]
+    pub const fn factor(&self) -> &ExactRational {
+        &self.factor
+    }
+
+    /// Возвращает аддитивный сдвиг `offset`.
+    #[must_use]
+    pub const fn offset(&self) -> &ExactRational {
+        &self.offset
     }
 
     /// Переводит значение из исходной единицы в каноническую.
     #[must_use]
     pub fn to_canonical(&self, value: &ExactRational) -> ExactRational {
-        value
-            .checked_mul_exact(&self.factor)
-            .checked_add_exact(&self.offset)
+        let scaled = value.checked_mul_exact(&self.factor);
+        if self.offset.is_zero() {
+            scaled
+        } else {
+            scaled.checked_add_exact(&self.offset)
+        }
     }
 
-    /// Переводит значение из канонической единицы в целевую.
-    #[must_use]
-    pub fn from_canonical(&self, canonical: &ExactRational) -> ExactRational {
-        let shifted = canonical.checked_add_exact(&(-&self.offset));
-        shifted
-            .checked_div(&self.factor)
-            .unwrap_or_else(|_| ExactRational::zero())
+    /// Переводит значение из канонической единицы в целевую (Fail-Closed).
+    pub fn from_canonical(&self, canonical: &ExactRational) -> Result<ExactRational, UnitError> {
+        let shifted = if self.offset.is_zero() {
+            canonical.clone()
+        } else {
+            canonical.checked_add_exact(&(-&self.offset))
+        };
+        Ok(shifted.checked_div(&self.factor)?)
     }
 }
 
@@ -276,10 +310,14 @@ impl PhysicalQuantity {
 
 impl UnitOfMeasure {
     /// Возвращает физическую размерность единицы измерения.
+    ///
+    /// Для `Ratio`, `Percent` и `Permille` возвращается `PhysicalQuantity::Dimensionless`
+    /// (сохраняя инвариант `Dimensionless.canonical_unit().quantity() == Dimensionless`
+    /// и двустороннюю совместимость с `PhysicalQuantity::Slope` через `is_compatible_with`).
     #[must_use]
     pub const fn quantity(self) -> PhysicalQuantity {
         match self {
-            Self::Ratio | Self::Percent | Self::Permille => PhysicalQuantity::Slope,
+            Self::Ratio | Self::Percent | Self::Permille => PhysicalQuantity::Dimensionless,
             Self::Meter | Self::Millimeter | Self::Centimeter | Self::Kilometer => {
                 PhysicalQuantity::Length
             }
@@ -317,7 +355,7 @@ impl UnitOfMeasure {
 
     /// Проверяет, совместима ли единица с указанной физической размерностью.
     ///
-    /// Единицы доли (`Ratio`/`Percent`/`Permille`) совместимы как с `Slope`, так и с `Dimensionless`.
+    /// Единицы доли (`Ratio`/`Percent`/`Permille`) совместимы как с `Dimensionless`, так и с `Slope`.
     #[must_use]
     pub const fn is_compatible_with(self, quantity: PhysicalQuantity) -> bool {
         let own = self.quantity();
@@ -355,44 +393,44 @@ impl UnitOfMeasure {
             | Self::Lux
             | Self::Decibel
             | Self::PersonPerSquareMeter
-            | Self::Piece => AffineConversion::linear(1, 1),
+            | Self::Piece => AffineConversion::builtin_linear(1, 1),
 
-            Self::Percent | Self::Centimeter => AffineConversion::linear(1, 100),
+            Self::Percent | Self::Centimeter => AffineConversion::builtin_linear(1, 100),
             Self::Permille | Self::Millimeter | Self::Liter | Self::Gram | Self::LiterPerSecond => {
-                AffineConversion::linear(1, 1_000)
+                AffineConversion::builtin_linear(1, 1_000)
             }
             Self::Kilometer
             | Self::Tonne
             | Self::Kilopascal
             | Self::Kilonewton
-            | Self::Kilowatt => AffineConversion::linear(1_000, 1),
-            Self::SquareMillimeter => AffineConversion::linear(1, 1_000_000),
-            Self::SquareCentimeter => AffineConversion::linear(1, 10_000),
-            Self::Hectare => AffineConversion::linear(10_000, 1),
-            Self::CubicMillimeter => AffineConversion::linear(1, 1_000_000_000),
+            | Self::Kilowatt => AffineConversion::builtin_linear(1_000, 1),
+            Self::SquareMillimeter => AffineConversion::builtin_linear(1, 1_000_000),
+            Self::SquareCentimeter => AffineConversion::builtin_linear(1, 10_000),
+            Self::Hectare => AffineConversion::builtin_linear(10_000, 1),
+            Self::CubicMillimeter => AffineConversion::builtin_linear(1, 1_000_000_000),
 
-            Self::ArcMinute | Self::MeterPerMinute => AffineConversion::linear(1, 60),
-            Self::ArcSecond | Self::CubicMeterPerHour => AffineConversion::linear(1, 3_600),
-            Self::Grad => AffineConversion::linear(9, 10),
-            Self::Turn => AffineConversion::linear(360, 1),
+            Self::ArcMinute | Self::MeterPerMinute => AffineConversion::builtin_linear(1, 60),
+            Self::ArcSecond | Self::CubicMeterPerHour => AffineConversion::builtin_linear(1, 3_600),
+            Self::Grad => AffineConversion::builtin_linear(9, 10),
+            Self::Turn => AffineConversion::builtin_linear(360, 1),
 
-            Self::Minute => AffineConversion::linear(60, 1),
-            Self::Hour => AffineConversion::linear(3_600, 1),
+            Self::Minute => AffineConversion::builtin_linear(60, 1),
+            Self::Hour => AffineConversion::builtin_linear(3_600, 1),
 
             // K = C + 273.15 = C + 27315/100
             Self::Celsius => AffineConversion {
                 factor: ExactRational::one(),
-                offset: ExactRational::new(27_315, 100).unwrap_or_else(|_| ExactRational::zero()),
+                offset: ExactRational::new(27_315, 100).unwrap_or_default(),
             },
             // K = (F - 32) * 5/9 + 27315/100 = F * 5/9 + 45967/180
             Self::Fahrenheit => AffineConversion {
                 factor: ExactRational::new(5, 9).unwrap_or_else(|_| ExactRational::one()),
-                offset: ExactRational::new(45_967, 180).unwrap_or_else(|_| ExactRational::zero()),
+                offset: ExactRational::new(45_967, 180).unwrap_or_default(),
             },
 
-            Self::Megapascal => AffineConversion::linear(1_000_000, 1),
-            Self::Bar => AffineConversion::linear(100_000, 1),
-            Self::KilowattHour => AffineConversion::linear(3_600_000, 1),
+            Self::Megapascal => AffineConversion::builtin_linear(1_000_000, 1),
+            Self::Bar => AffineConversion::builtin_linear(100_000, 1),
+            Self::KilowattHour => AffineConversion::builtin_linear(3_600_000, 1),
         }
     }
 }
@@ -416,5 +454,5 @@ pub fn convert_exact(
         return Ok(value.clone());
     }
     let canonical = from.to_canonical_affine().to_canonical(value);
-    Ok(to.to_canonical_affine().from_canonical(&canonical))
+    to.to_canonical_affine().from_canonical(&canonical)
 }

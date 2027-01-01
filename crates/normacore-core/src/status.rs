@@ -115,18 +115,33 @@ pub enum DeonticModality {
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum GeometryQuality {
-    /// Точная геометрия (аналитический примитив или корректный CSG-меш).
+    /// Точная геометрия с нулевой ошибкой хорды (Tier A аналитика или плоскогранный CSG-меш).
     Exact,
-    /// Приближённая геометрия с контролируемой погрешностью хорды.
+    /// Приближённая геометрия Tier B с известной верхней границей погрешности `chord_error_m`.
     Approximate,
     /// Не удалось построить корректную геометрию (CSG-сбой, превышение бюджета или дырявый меш).
     Failed,
 }
 
 impl GeometryQuality {
-    /// Возвращает `true`, если геометрию допустимо использовать в строгой проверке.
+    /// Возвращает `true`, если геометрия имеет нулевую ошибку хорды и пригодна для строгой
+    /// проверки без поправки на `chord_error_m` и Tier C (`ADR-0002`).
+    ///
+    /// Для `Approximate` (Tier B) строгий вердикт допустим вне «серой зоны» `|signed_d - thr| > err`.
     #[must_use]
     pub const fn is_usable_for_strict_check(self) -> bool {
         matches!(self, Self::Exact)
+    }
+
+    /// Возвращает `true`, если геометрия имеет нулевую ошибку хорды (эквивалент `Exact`).
+    #[must_use]
+    pub const fn has_zero_chord_error(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    /// Возвращает `true`, если геометрия не построена и обязана давать Fail-Closed `Indeterminate`.
+    #[must_use]
+    pub const fn is_failed(self) -> bool {
+        matches!(self, Self::Failed)
     }
 }
