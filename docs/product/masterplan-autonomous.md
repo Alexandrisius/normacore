@@ -22,11 +22,11 @@
   - проверка `domain`/`range`, кардинальности и совместимости единиц СИ;
   - импорт/экспорт в открытый стандарт **OWL 2 EL / JSON-LD / SKOS** (совместимость с Protégé и bSDD).
 
-## 3. Универсальная 3D-геометрия на Rust (`normacore-geo`, Solibri-класс)
+## 4. Универсальная 3D-геометрия на Rust (`normacore-geo`, Solibri-класс)
 
 Полная спецификация 6 ортогональных параметрических ядер (вкл. 8 режимов расстояний `SOL/222`: `Shortest3D`, `Centerline3D`, `AxisAligned(X|Y|Z)`, `VerticalAbove/Below`, `FootprintOffset`, `HorizontalAlongside/Facing`, `LocalHostBasis`, а также `SOL/1` clashes/openings/transit, `SOL/202/212` GWN containment/envelope, `SOL/207–211` maneuvering zones/stairs/ramps/doors, `SOL/179/190` 3D egress `rerecast`+`polyanya`, `SOL/206` model diff) — в **[docs/specs/geo-algebra-solibri.md](../specs/geo-algebra-solibri.md)**.
 
-## 4. Очередь автономного рывка (Приоритет P0: Rust-ядро `#3` → `#7`)
+## 5. Очередь автономного рывка (Приоритет P0: Rust-ядро `#3` → `#7`)
 
 | Приоритет | Issue | Крейты | Фокус и измеримый DoD |
 |---|---|---|---|
@@ -37,3 +37,10 @@
 | **P0** | **#7 — Волна 5** | `normacore-formal` | Транслятор `Core IR → SMT-LIB2` (`QF_UFLIRA`), тёплый пул `z3`, **ReMUS/MARCO** (MUS/MCS), `qe` генератор виртуальных контрпримеров, геометрический верификатор SmartTables, `ascent` Datalog ссылок/циклов, diff редакций СП, **Differential Random Testing (`Rust VM == Z3`, 10 000 кейсов в CI)**. **DoD:** 0 расхождений DRT + 10+ доказанных конфликтов с контрпримерами. |
 | **P1 (Если останется запас)** | **#8 — Волна 6** | `normacore-ai` | **MCP-First (`normacore-mcp` + CLI):** полный набор инструментов управления платформой для внешних топ-агентов (Antigravity и др.) + DOCX XML / VLM PDF парсер + Clause Tree + Staging & Deduplication Gate + сменные провайдеры эмбеддингов/реранкеров/Decision Models (`Local ONNX ort/bosk` **или** `External HTTP API`). |
 | **Отложено (`waiting-trigger`)** | **#9 — Волна 7** | `normacore-api`, `worker`, `apps/web` | PostgreSQL 18 + Axum + OpenAPI + 4-экранный React UI. **Не трогать в 48-часовом рывке** — стартует после приёмки Rust-ядра владельцем. |
+
+## 6. Правила автономной скорости и самосовершенствования
+
+- **AI-бюджет PR:** один кодовый PR — крупная логическая подсистема до **≤ 60 прод-файлов / ≤ 5 000 прод-строк** (тесты без лимита), без искусственного дробления под «человеческий код-ревью».
+- **Параллельная разработка:** запускай `self`-субагентов (`model: inherit`) в параллель по непересекающимся модулям/крейтам с чётким контрактом и списком файлов каждого исполнителя; валидацию веди всеми назначенными `nc-*` субагентами (`model: inherit`).
+- **Скорость гейтов:** локальный `pnpm gate:verify` гоняет `clippy`/`test` только по затронутым крейтам (`-p`), CI разделяет `rust-lint` и `rust-test` параллельно с `changes`-детектором; docs-only правки пушатся напрямую в `main` без PR.
+- **Принцип зеркала:** после каждой волны/PR агент оценивает узкие места процесса и имеет полное право сам улучшать `AGENTS.md`, `workflow.md`, `ci.yml`, `gate-verify.mjs` и (через ADR + проверку свежим `nc-code-reviewer`) даже инварианты, если правило мешает качеству или жжёт время впустую.
