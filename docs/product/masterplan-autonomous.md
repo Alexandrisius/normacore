@@ -1,46 +1,34 @@
-# NormaCore — Продуктовый канон и Мастер-план автономного рывка
+# NormaCore — Продуктовый канон и Мастер-план автономного рывка (Фокус: Вечное Rust-ядро)
 
-> **Назначение:** единый источник правды для автономной реализации ядра NormaCore (Волны 1–7). Описывает перенесённые решения из архива, целевой AI-first UX из 4 экранов, каталог 12 геометрических предикатов Solibri-класса в `normacore-geo` и поэтапный план с жёсткими тестами, бенчмарками и формальной верификацией.
+> **Стратегический принцип 48-часового рывка:** **100% усилий и лимитов направляются в 5 полностью изолированных от UI и БД крейтов Rust-ядра (`#3`–`#7`)** — фундамент, который никогда не придётся переписывать при смене экранов, папок или схемы БД. UI (`apps/web`) и CRUD API (`#9`) сознательно отложены (`status:waiting-trigger`) до готовности ядра.
 
 ## 1. Политика работы с архивом (`D:\Project\AI\Архив\normacore-legacy-2026`)
 
 Агентам **запрещено** автономно открывать архивную папку legacy (только по прямому точечному запросу владельца).
+- **Переносим (10 решений):** полииерархия DAG (множественные родители + `isPrimary` + non-cascading soft-delete), детерминированное наследование атрибутов, `OntologyScope` (`include_descendants`, `include_root`), аффинная конвертация единиц СИ, `SmartTables` (с диапазонами и 1D/2D интерполяцией), блоковая привязка норм с трассировкой до пункта, разделение T-Box и маппинга A-Box, иммутабельные релизы, `inverse`-связи + O(1) индексы, двухуровневые права инструментов ИИ.
+- **Запрещено копировать:** ReactFlow `GraphJson` как SSOT, раздвоение `Classifier`/`Category`, Repository Pattern поверх ORM, реалтайм-коллаборацию (OCC/SSE/Yjs), ручной TipTap с лимитом `1 блок = 1 правило`, догму «без внешних URI» и глобальную уникальность `name`, преждевременный enterprise (22-типовый ABAC, инвайты без почты, партиционирование аудита, PgBouncer, Jaeger).
 
-- **Переносим из legacy (10 решений):** полииерархия DAG (множественные родители + `isPrimary` + non-cascading soft-delete), детерминированное наследование атрибутов, `OntologyScope` (`include_descendants`, `include_root`), аффинная конвертация единиц СИ, `SmartTables` (с диапазонами и 1D/2D интерполяцией), блоковая структура документов с трассировкой до пункта, отделение T-Box от маппинга A-Box, иммутабельные релизы, `inverse`-связи + O(1) индексы, двухуровневый контроль прав инструментов ИИ.
-- **Запрещено копировать из legacy:** ReactFlow `GraphJson` как SSOT правил, раздвоение `Classifier` vs `Category`, Repository Pattern поверх ORM, реалтайм-коллаборация (OCC `lockVersion`, SSE Presence, Yjs), ручной TipTap с ограничением `1 блок = 1 правило`, догма «без внешних URI» и глобальная уникальность `name`, преждевременный enterprise (22-типовый ABAC, инвайты без почты, партиционирование аудита, PgBouncer, Jaeger).
+## 2. Формальная валидация самой онтологии (урок Protégé для 100 000+ классов)
 
-## 2. Целевой AI-first UX (4 сфокусированных экрана)
+Из Protégé берём **сильную математическую сторону без его тяжеловесного UI и экспоненциальных тормозов OWL 2 DL**:
+- Реализуем в Rust профиль **OWL 2 EL** (полиномиальный алгоритм **ELK** / `ascent` Datalog — валидирует и классифицирует **100 000+ классов за секунды**):
+  - поиск невыполнимых классов (*unsatisfiable classes*, когда два родителя взаимоисключающие `DisjointWith`);
+  - поиск циклов наследования/эквивалентности и избыточных рёбер (**transitive reduction**);
+  - проверка `domain`/`range`, кардинальности и совместимости единиц СИ;
+  - импорт/экспорт в открытый стандарт **OWL 2 EL / JSON-LD / SKOS** (совместимость с Protégé и bSDD).
 
-1. **Онтология и Staging ИИ:** дерево/граф полииерархии DAG с подвкладками Атрибуты (наследование), Связи (`domain`/`range`, `inverse`), Единицы СИ и Справочники; разделение *Физический объект* vs *Нормативная роль*; вкладка «Staging / Предложения ИИ» для пакетного утверждения новых терминов и синонимов через `ChangeSet`.
-2. **Умный норматив с рентгеном:** импорт PDF/DOCX → дерево разделов, пунктов, примечаний, настоящих таблиц и граф ссылок; привязка `1:N` правил к пункту, деонтика, обратный перевод, тесты и красная подсветка противоречий Z3; очередь Review только для ~15% спорных/критичных пунктов.
-3. **Аудитор противоречий норм (киллер-фича):** проверка корпуса документов (Z3/CVC5 + ReMUS + `ascent`) → минимальные конфликтные наборы (MUS), минимальные правки (MCS), виртуальный контрпример помещения, дыры/перекрытия таблиц, битые/циклические ссылки, diff редакций СП и экспорт `.smt2`-доказательств.
-4. **Кабинет BIM-менеджера (3 клика):** загрузка `.ifc` → авто-маппинг Decision Models (`ort` ONNX + `bosk`) с подтверждением только 10–20 спорных *уникальных типоразмеров* → проверка за 0,5–4 сек → 3D-отчёт (`@ifc-lite/wasm`) с 3D Evidence, цитатой пункта нормы и экспортом **BCF 2.1/3.0 / Excel / PDF**.
+## 3. Универсальная 3D-геометрия на Rust (`normacore-geo`, Solibri-класс)
 
-## 3. Каталог 12 геометрических и топологических предикатов (`normacore-geo`)
+Полная спецификация 6 ортогональных параметрических ядер (вкл. 8 режимов расстояний `SOL/222`: `Shortest3D`, `Centerline3D`, `AxisAligned(X|Y|Z)`, `VerticalAbove/Below`, `FootprintOffset`, `HorizontalAlongside/Facing`, `LocalHostBasis`, а также `SOL/1` clashes/openings/transit, `SOL/202/212` GWN containment/envelope, `SOL/207–211` maneuvering zones/stairs/ramps/doors, `SOL/179/190` 3D egress `rerecast`+`polyanya`, `SOL/206` model diff) — в **[docs/specs/geo-algebra-solibri.md](../specs/geo-algebra-solibri.md)**.
 
-Работают строго в `f64` со сдвигом `model_origin` и Fail-Closed (`GeometryQuality::Failed` → `Indeterminate`):
+## 4. Очередь автономного рывка (Приоритет P0: Rust-ядро `#3` → `#7`)
 
-1. **Containment** (внутри помещения — инвертированный R-tree + 2.5D / Generalized Winding Number `f64` + пересечение оболочки корпуса).
-2. **Transit / Pass-Through** (транзитное прохождение трассы через помещение без обслуживания терминалов внутри).
-3. **Wall-Basis Projection** (радиатор ≥ 70% окна в локальном базисе host-стены `(u, v, w)`).
-4. **Clearance 3D** (точные зазоры между трубами/сетями: `Capsule` + OBB + `TriMesh` + отсев стыков `IfcRelConnectsPorts`).
-5. **Clash Detection** (жёсткие и мягкие коллизии с глубиной проникновения `> ε`).
-6. **Clearance Volume / Swing** (свободные зоны: разворот коляски Ø 1,5 м, открывание двери, обслуживание щита).
-7. **Clear Headroom** (фактическая высота в свету над полом до балок/воздуховодов).
-8. **Adjacency & Vertical Alignment** (смежность через общую стену, наружный контур, «этажом выше/ниже» через `i_overlay`).
-9. **Slope & Orientation** (уклоны пандусов/труб и ориентация по сторонам света).
-10. **Network Connectivity** (связность инженерных систем и наличие арматуры на ответвлении через `petgraph`).
-11. **Fire Barrier Penetration** (пересечение противопожарной преграды с проверкой наличия ОЗК/муфты).
-12. **3D Egress Path** (точные any-angle пути эвакуации через `rerecast` 1.0 + `polyanya` + `petgraph`).
-
-**Обязательные property-based инварианты (`proptest`):** инвариантность вердикта и расстояний к случайному 3D-вращению $\theta$, к сдвигу на госкоординаты `+500 000 м` и устойчивость GWN к вывернутым нормалям / микрощелям мешей.
-
-## 4. Семь волн автономной разработки (GitHub Issues `#3`–`#9`, каждая волна дробится на PR в рамках бюджета)
-
-- **Волна 1 (`#3`, `normacore-core`):** DAG-онтология (множественные родители, `isPrimary`, защита от циклов), `PhysicalEntity` vs `RegulatoryRole`, детерминированное наследование атрибутов, `OntologyScope`, аффинные единицы СИ (`Decimal`), `Struct`/`Range`/`Array`, 40 корней Upper Ontology, аксиомы $C(x)$ + 100+ unit/`proptest` тестов.
-- **Волна 2 (`#4`, `normacore-dsl`, `contracts/`):** текстовый Rule DSL + парсер + Typed Core IR без циклов (`context`/`target`, `when`/`except`, `and`/`or`/`not`, ленивый `if`, кванторы, `group_by`, деонтика, приоритеты), SmartTables v2 (диапазоны, `IN`, 1D/2D интерполяция), тайпчекер размерностей и разрешимости, экспорт `contracts/core-ir.schema.json` + 150+ тестов.
-- **Волна 3 (`#5`, `normacore-geo`, `golden-datasets/`):** канонический снапшот (`rkyv` + `f64` + `model_origin` + Fail-Closed), `ifc-lite` + `IfcConvert` fallback, генератор сложных синтетических 3D-зданий, **все 12 предикатов** + 200+ 3D/`proptest` тестов + Criterion-бенчмарки на 50K–200K элементов.
-- **Волна 4 (`#6`, `normacore-engine`):** Bytecode VM, Witness Inverted Index, SoA, детерминированный `rayon`, инверсия пространственных джойнов, 3D Evidence, экспорт **BCF 2.1/3.0 (`.bcfzip`)** и отчётов + сквозной прогон 4 пилотных норм + бенчмарк **200K элементов × 100K правил < 4 сек**.
-- **Волна 5 (`#7`, `normacore-formal`):** транслятор `Core IR → SMT-LIB2` (`QF_UFLIRA`), тёплый пул `z3`, **ReMUS/MARCO** (MUS/MCS), генератор виртуальных контрпримеров (`qe`), геометрический верификатор SmartTables, `ascent` Datalog ссылок/циклов, diff редакций СП, **Differential Random Testing (`Rust VM == Z3`, 10 000 кейсов в CI)**.
-- **Волна 6 (`#8`, `normacore-ai`):** нативный Rust парсер DOCX XML, VLM PDF адаптер (`pdfium-render` + Structured Outputs `schemars`), Clause Tree & Reference Graph, Staging T-Box + Deduplication Gate + Pitfall Detector, кросс-модельная верификация правил, **Decision Models (`ort` ONNX + `bosk`)** по уникальным типоразмерам BIM + Golden Evals.
-- **Волна 7 (`#9`, `normacore-api`, `normacore-worker`, `apps/web`):** PostgreSQL 18 + `pgvector` (pre-filtering), `SQLx`, `Axum` + `utoipa` → `contracts/openapi.json`, ChangeSet → Review → Publish, транзакционная очередь `FOR UPDATE SKIP LOCKED`, тонкий React 19 UI (`@hey-api/openapi-ts`, 4 экрана + `@ifc-lite/wasm` 3D-подсветка).
+| Приоритет | Issue | Крейты | Фокус и измеримый DoD |
+|---|---|---|---|
+| **P0 (Старт)** | **#3 — Волна 1** | `normacore-core` | Полииерархия DAG, Физика vs Роль, наследование атрибутов, `OntologyScope`, `Decimal` единицы СИ, `Struct`/`Range`/`Array`, 40 корней Upper Ontology, аксиомы $C(x)$, **OWL 2 EL / ELK Reasoner** + JSON-LD/OWL экспорт. **DoD:** 150+ unit/`proptest` тестов + бенчмарк валидации **100 000 классов < 2 сек**. |
+| **P0** | **#4 — Волна 2** | `normacore-dsl`, `contracts/` | Текстовый Rule DSL + парсер + Typed Core IR без циклов (`context`/`target`, `when`/`except`, `and`/`or`/`not`, ленивый `if`, кванторы, `group_by`, деонтика, приоритеты), **SmartTables v2** (диапазоны, `IN`, 1D/2D интерполяция), тайпчекер размерностей и разрешимости, `contracts/core-ir.schema.json`. **DoD:** 150+ тестов round-trip/edge-cases. |
+| **P0 (Главный упор)** | **#5 — Волна 3** | `normacore-geo`, `golden-datasets/` | Канонический снапшот (`rkyv` + `f64` + `model_origin` + Fail-Closed), `ifc-lite` + `IfcConvert` fallback, генератор сложных синтетических 3D-зданий, **все 6 Solibri-ядер** (`docs/specs/geo-algebra-solibri.md`). **DoD:** **300+ 3D и `proptest` тестов** (SO(3)-вращение, сдвиг `+500 км`, дырявые меши, транзит, 8 режимов расстояний, эвакуация) + Criterion-бенчмарки на 50K–200K элементов. |
+| **P0** | **#6 — Волна 4** | `normacore-engine` | Bytecode VM, Witness Inverted Index, SoA, детерминированный `rayon`, инверсия пространственных джойнов, **3D Evidence**, экспорт **BCF 2.1/3.0 (`.bcfzip`)** и отчётов. **DoD:** сквозной прогон реальных строительных кейсов + стресс-бенчмарк **200K элементов × 100K правил < 4 сек**. |
+| **P0** | **#7 — Волна 5** | `normacore-formal` | Транслятор `Core IR → SMT-LIB2` (`QF_UFLIRA`), тёплый пул `z3`, **ReMUS/MARCO** (MUS/MCS), `qe` генератор виртуальных контрпримеров, геометрический верификатор SmartTables, `ascent` Datalog ссылок/циклов, diff редакций СП, **Differential Random Testing (`Rust VM == Z3`, 10 000 кейсов в CI)**. **DoD:** 0 расхождений DRT + 10+ доказанных конфликтов с контрпримерами. |
+| **P1 (Если останется запас)** | **#8 — Волна 6** | `normacore-ai` | Headless-конвейер на Rust: DOCX XML парсер, VLM PDF адаптер, Clause Tree, Staging & Deduplication Gate, кросс-модельная верификация, `ort`/`bosk` Decision Models (0 UI). |
+| **Отложено (`waiting-trigger`)** | **#9 — Волна 7** | `normacore-api`, `worker`, `apps/web` | PostgreSQL 18 + Axum + OpenAPI + 4-экранный React UI. **Не трогать в 48-часовом рывке** — стартует после приёмки Rust-ядра владельцем. |
