@@ -6,7 +6,7 @@ use normacore_core::{
     ClassId, ExactRational, OntologyScope, PropId, RelationId, RoleId, RoundMode, UnitOfMeasure,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ir::expr_raw::RawExpr;
 use crate::ir::types::{
@@ -87,8 +87,8 @@ pub enum AggregateOp {
 }
 
 /// Типизированное выражение `Core IR` (без циклов, рекурсии и `f64`, инварианты I6 и I8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "RawExpr", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Expr {
     /// Константный литерал.
     Literal(LiteralValue),
@@ -272,6 +272,14 @@ pub(crate) fn validate_spatial_param_names<'a>(
         }
     }
     Ok(())
+}
+
+impl<'de> Deserialize<'de> for Expr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RawExpr::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Expr {

@@ -2,6 +2,7 @@
 
 pub mod eval;
 pub mod ir;
+pub mod schema;
 pub mod scope;
 pub mod tables;
 pub mod typecheck;
@@ -27,6 +28,7 @@ pub use ir::{
     SpatialPredicateKind, TableAxis, TableCmpOp, TableDomain, TableEntry, TableEvalOutcome,
     TableModifier, UnaryOp,
 };
+pub use schema::{core_ir_json_schema, core_ir_json_schema_pretty};
 pub use scope::{ScopeError, extract_selector_predicates, merge_scopes, stratify_derived};
 pub use tables::{evaluate_table, evaluate_table_with_budget};
 pub use typecheck::{

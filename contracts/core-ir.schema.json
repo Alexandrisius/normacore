@@ -1,0 +1,3357 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RulePackageIr",
+  "description": "Корневой пакет `Core IR` (SSOT нормативного документа, `contracts/core-ir.schema.json`).",
+  "type": "object",
+  "properties": {
+    "derived_properties": {
+      "description": "Стратифицированные производные свойства документа.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DerivedPropertyDef"
+      }
+    },
+    "document": {
+      "description": "Метаданные нормативного документа.",
+      "$ref": "#/$defs/DocumentMeta"
+    },
+    "document_scope": {
+      "description": "Базовая область применимости уровня документа.",
+      "$ref": "#/$defs/DocumentScope"
+    },
+    "rules": {
+      "description": "Список скомпилированных правил документа.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RuleIr"
+      }
+    },
+    "schema_version": {
+      "description": "Версия схемы `Core IR` (`CORE_IR_SCHEMA_VERSION == 1`).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "tables": {
+      "description": "Таблицы `SmartTables v3` документа.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SmartTable"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "document",
+    "document_scope",
+    "derived_properties",
+    "tables",
+    "rules"
+  ],
+  "$defs": {
+    "AggregateOp": {
+      "description": "Оператор агрегации / ограниченного квантора по выборке связанных объектов.",
+      "oneOf": [
+        {
+          "description": "Универсальный квантор («для всех», пустая выборка → `true`).",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "description": "Квантор существования («существует хотя бы один», пустая выборка → `false`).",
+          "type": "string",
+          "const": "any"
+        },
+        {
+          "description": "Подсчёт числа объектов, удовлетворяющих фильтру (`Int`).",
+          "type": "string",
+          "const": "count"
+        },
+        {
+          "description": "Точная сумма значений выражения `body` (пустая выборка → `0` с `result_unit`).",
+          "type": "string",
+          "const": "sum"
+        },
+        {
+          "description": "Минимум значений `body` (пустая выборка → `Missing`).",
+          "type": "string",
+          "const": "min"
+        },
+        {
+          "description": "Максимум значений `body` (пустая выборка → `Missing`).",
+          "type": "string",
+          "const": "max"
+        }
+      ]
+    },
+    "AggregationScope": {
+      "description": "Область агрегации кванторов и агрегатных функций `Expr::Aggregate`.",
+      "oneOf": [
+        {
+          "description": "В пределах одного помещения (`Space`).",
+          "type": "string",
+          "const": "PER_SPACE"
+        },
+        {
+          "description": "В пределах одного этажа (`BuildingStorey`).",
+          "type": "string",
+          "const": "PER_STOREY"
+        },
+        {
+          "description": "В пределах одного пожарного отсека (`FireCompartment`).",
+          "type": "string",
+          "const": "PER_FIRE_COMPARTMENT"
+        },
+        {
+          "description": "В пределах одной секции / зоны здания.",
+          "type": "string",
+          "const": "PER_SECTION"
+        },
+        {
+          "description": "В пределах всей федерации моделей (`Building` / `Federation`).",
+          "type": "string",
+          "const": "PER_FEDERATION"
+        }
+      ]
+    },
+    "AlternativeCompliance": {
+      "description": "Альтернативные пути соблюдения требования и допустимые документы-обоснования отступлений.",
+      "type": "object",
+      "properties": {
+        "allowed_substantiations": {
+          "description": "Виды нормативных обоснований (ФЗ-384/ФЗ-653, ФЗ-123), покрывающих отступление.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubstantiationKind"
+          }
+        },
+        "branches": {
+          "description": "Плоские альтернативные ветки (дизъюнкция `primary || branch_1 || ... || branch_k`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        }
+      },
+      "required": [
+        "branches",
+        "allowed_substantiations"
+      ]
+    },
+    "AxisKey": {
+      "description": "Ключ сопоставления ячейки по одной оси таблицы.",
+      "oneOf": [
+        {
+          "description": "Точное значение (`Enum`, `Int`, `Bool`, узел сетки `Rational`/`Quantity`, `Class`).",
+          "type": "object",
+          "properties": {
+            "exact": {
+              "$ref": "#/$defs/LiteralValue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "exact"
+          ]
+        },
+        {
+          "description": "Рациональный/физический интервал (в единице оси `TableAxis.unit`).",
+          "type": "object",
+          "properties": {
+            "rational_range": {
+              "type": "object",
+              "properties": {
+                "inclusive_max": {
+                  "description": "Включена ли верхняя граница.",
+                  "type": "boolean"
+                },
+                "inclusive_min": {
+                  "description": "Включена ли нижняя граница.",
+                  "type": "boolean"
+                },
+                "max": {
+                  "description": "Верхняя граница ключа.",
+                  "$ref": "#/$defs/ExactRational"
+                },
+                "min": {
+                  "description": "Нижняя граница ключа.",
+                  "$ref": "#/$defs/ExactRational"
+                }
+              },
+              "required": [
+                "min",
+                "max",
+                "inclusive_min",
+                "inclusive_max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "rational_range"
+          ]
+        },
+        {
+          "description": "Целочисленный замкнутый интервал `[min, max]`.",
+          "type": "object",
+          "properties": {
+            "int_range": {
+              "type": "object",
+              "properties": {
+                "max": {
+                  "description": "Верхняя граница.",
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "min": {
+                  "description": "Нижняя граница.",
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "min",
+                "max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "int_range"
+          ]
+        },
+        {
+          "description": "Онтологическая область классов для `Ontology`-оси.",
+          "type": "object",
+          "properties": {
+            "ontology_scope": {
+              "$ref": "#/$defs/OntologyScope"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ontology_scope"
+          ]
+        }
+      ]
+    },
+    "AxisMatchMode": {
+      "description": "Режим сопоставления аргумента по одной оси таблицы `SmartTable`.",
+      "oneOf": [
+        {
+          "description": "Точное совпадение значения (`Enum`, `Int`, `Bool`, `Class`/подкласс).",
+          "type": "string",
+          "const": "EXACT"
+        },
+        {
+          "description": "Попадание значения в интервал `[min, max]`.",
+          "type": "string",
+          "const": "RANGE"
+        },
+        {
+          "description": "Узлы числовой сетки для точной 1D или 2D интерполяции.",
+          "type": "string",
+          "const": "INTERPOLATE"
+        }
+      ]
+    },
+    "BinaryOp": {
+      "description": "Бинарный оператор выражения `Core IR`.",
+      "oneOf": [
+        {
+          "description": "Сложение (`+`).",
+          "type": "string",
+          "const": "add"
+        },
+        {
+          "description": "Вычитание (`-`).",
+          "type": "string",
+          "const": "sub"
+        },
+        {
+          "description": "Умножение (`*`).",
+          "type": "string",
+          "const": "mul"
+        },
+        {
+          "description": "Деление (`/` — для `Int / Int` всегда даёт точный `ExactRational`).",
+          "type": "string",
+          "const": "div"
+        },
+        {
+          "description": "Равенство (`==`).",
+          "type": "string",
+          "const": "eq"
+        },
+        {
+          "description": "Неравенство (`!=`).",
+          "type": "string",
+          "const": "neq"
+        },
+        {
+          "description": "Строго меньше (`<`).",
+          "type": "string",
+          "const": "lt"
+        },
+        {
+          "description": "Меньше или равно (`<=`).",
+          "type": "string",
+          "const": "le"
+        },
+        {
+          "description": "Строго больше (`>`).",
+          "type": "string",
+          "const": "gt"
+        },
+        {
+          "description": "Больше или равно (`>=`).",
+          "type": "string",
+          "const": "ge"
+        },
+        {
+          "description": "Покомпонентная проверка предела огнестойкости (`actual.meets(required)`).",
+          "type": "string",
+          "const": "meets_fire_rating"
+        },
+        {
+          "description": "Логическое «И» в Kleene `K_3 + Err`.",
+          "type": "string",
+          "const": "and"
+        },
+        {
+          "description": "Логическое «ИЛИ» в Kleene `K_3 + Err`.",
+          "type": "string",
+          "const": "or"
+        },
+        {
+          "description": "Логическая импликация (`!a || b`) в Kleene `K_3 + Err`.",
+          "type": "string",
+          "const": "implies"
+        }
+      ]
+    },
+    "BonusDirection": {
+      "description": "Направление выбора лучшего модификатора при политике `ModifierPolicy::BestOf`.",
+      "oneOf": [
+        {
+          "description": "Выбирать максимальное значение (например, наибольшая допустимая площадь пожарного отсека).",
+          "type": "string",
+          "const": "MAXIMIZE"
+        },
+        {
+          "description": "Выбирать минимальное значение (например, наименьший требуемый предел / расстояние).",
+          "type": "string",
+          "const": "MINIMIZE"
+        }
+      ]
+    },
+    "CellValue": {
+      "description": "Алгебраическое значение ячейки таблицы `SmartTable` (без строковых хаков `\"Н.Н.\"`/`\"–\"`).",
+      "oneOf": [
+        {
+          "description": "Конкретное скалярное значение (число, величина СИ, `FireRating`, `Enum` и т.д.).",
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/LiteralValue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value"
+          ]
+        },
+        {
+          "description": "Допустимый числовой интервал `[min, max]` (в `unit` или `SmartTable.output_unit`).",
+          "type": "object",
+          "properties": {
+            "range": {
+              "type": "object",
+              "properties": {
+                "max": {
+                  "description": "Верхняя граница интервала.",
+                  "$ref": "#/$defs/ExactRational"
+                },
+                "min": {
+                  "description": "Нижняя граница интервала.",
+                  "$ref": "#/$defs/ExactRational"
+                },
+                "unit": {
+                  "description": "Опциональное переопределение единицы СИ.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/UnitOfMeasure"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "min",
+                "max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "range"
+          ]
+        },
+        {
+          "description": "Требование не нормируется (`\"Н.Н.\"` в СН/СП — всегда `Compliant`).",
+          "type": "string",
+          "const": "not_regulated"
+        },
+        {
+          "description": "Размещение или решение запрещено (`\"–\"` в СН/СП — `NonCompliant`, если нет альтернатив).",
+          "type": "string",
+          "const": "prohibited"
+        },
+        {
+          "description": "Вычисляемая формула в ячейке (например, `\"по расчёту\"` или линейная зависимость).",
+          "type": "object",
+          "properties": {
+            "formula": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "formula"
+          ]
+        },
+        {
+          "description": "Перекрёстная ссылка на другой пункт нормативного документа (`\"см. п. 5.4.2\"`).",
+          "type": "object",
+          "properties": {
+            "cross_ref": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "cross_ref"
+          ]
+        }
+      ]
+    },
+    "ClassId": {
+      "description": "Плотный идентификатор класса в T-Box онтологии (совместим с `RoaringBitmap`).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "ClauseVerifiability": {
+      "description": "Категория проверяемости пункта нормативного документа.",
+      "oneOf": [
+        {
+          "description": "Полностью исполняемое правило движка и SMT-верификатора.",
+          "type": "string",
+          "const": "EXECUTABLE_NATIVE"
+        },
+        {
+          "description": "Требует приложенного расчётного артефакта или внешнего моделирования.",
+          "type": "string",
+          "const": "REQUIRES_CALC_ARTIFACT"
+        },
+        {
+          "description": "Проверяется только по проектной документации человеком (`HumanRequired`).",
+          "type": "string",
+          "const": "DOCUMENT_ONLY"
+        },
+        {
+          "description": "Определение термина или граница применимости (не порождает вердикта нарушения).",
+          "type": "string",
+          "const": "DEFINITION_OR_SCOPE"
+        }
+      ]
+    },
+    "DecidabilityProfile": {
+      "description": "Профиль формальной разрешимости правила в SMT-движке (`docs/specs/rule-dsl-v2.md`).",
+      "oneOf": [
+        {
+          "description": "Линейная арифметика и конечные домены (`QF_LRA` / `QF_LIRA`, без `UF`).",
+          "type": "string",
+          "const": "DECIDABLE_LINEAR"
+        },
+        {
+          "description": "Чистая таблица решений (геометрическая проверка + `QF_LRA`).",
+          "type": "string",
+          "const": "DECIDABLE_TABLE"
+        },
+        {
+          "description": "Ограниченные кванторы / агрегации с `AggregationScope`.",
+          "type": "string",
+          "const": "AGGREGATE_BOUNDED"
+        },
+        {
+          "description": "Нелинейные выражения (`QF_NRA`, например `Bilinear` или `Mul` двух переменных).",
+          "type": "string",
+          "const": "NONLINEAR_BEST_EFFORT"
+        },
+        {
+          "description": "Внешний геометрический предикат (`Uninterpreted Function` в SMT).",
+          "type": "string",
+          "const": "SPATIAL_ORACLE"
+        }
+      ]
+    },
+    "DeonticModality": {
+      "description": "Деонтическая модальность нормативного требования.",
+      "oneOf": [
+        {
+          "description": "Обязательное требование («должно», «следует»).",
+          "type": "string",
+          "const": "MUST"
+        },
+        {
+          "description": "Прямой запрет («не допускается», «запрещается»).",
+          "type": "string",
+          "const": "MUST_NOT"
+        },
+        {
+          "description": "Допустимое решение («допускается»).",
+          "type": "string",
+          "const": "MAY"
+        },
+        {
+          "description": "Рекомендуемое требование («как правило», «рекомендуется»).",
+          "type": "string",
+          "const": "RECOMMENDED"
+        }
+      ]
+    },
+    "DerivedPropertyDef": {
+      "description": "Определение стратифицированного производного свойства (`DerivedProperties`, слои `1..=64`).",
+      "type": "object",
+      "properties": {
+        "depends_on": {
+          "description": "Свойства, от которых зависит `expr` (проверяется и заполняется стратификатором).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PropId"
+          }
+        },
+        "expr": {
+          "description": "Выражение расчёта значения свойства.",
+          "$ref": "#/$defs/Expr"
+        },
+        "layer": {
+          "description": "Номер слоя вычисления (`1..=MAX_DERIVED_LAYERS` поверх Layer 0 IFC/Geo).",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "owner_scope": {
+          "description": "Область объектов T-Box, для которых вычисляется это свойство.",
+          "$ref": "#/$defs/OntologyScope"
+        },
+        "prop_id": {
+          "description": "Идентификатор вычисляемого свойства (`PropertyDefinition.is_derived == true`).",
+          "$ref": "#/$defs/PropId"
+        },
+        "source_span": {
+          "description": "Ссылка на пункт/методику расчёта в нормативном документе.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "prop_id",
+        "owner_scope",
+        "layer",
+        "depends_on",
+        "expr",
+        "source_span"
+      ]
+    },
+    "DocumentMeta": {
+      "description": "Метаданные нормативного документа (без дублирования полей `DocumentScope`).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Обозначение ТНПА (например, `\"СН 4.02.03-2019\"` или `\"СП 1.13130.2020\"`).",
+          "type": "string"
+        },
+        "doc_id": {
+          "description": "Уникальный машиночитаемый идентификатор документа.",
+          "type": "string"
+        },
+        "references": {
+          "description": "Идентификаторы/коды нормативных документов, на которые ссылается данный документ.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "title_ru": {
+          "description": "Наименование документа на русском языке.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "doc_id",
+        "code",
+        "title_ru",
+        "references"
+      ]
+    },
+    "DocumentScope": {
+      "description": "Область применимости уровня документа (`DocumentScope`).",
+      "type": "object",
+      "properties": {
+        "facility_scope": {
+          "description": "Область объекта/здания в целом (`Building` / `Facility`), если ограничена документом.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OntologyScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "regulatory": {
+          "description": "Базовая регуляторная область документа.",
+          "$ref": "#/$defs/RegulatoryScope"
+        },
+        "subject_scope": {
+          "description": "Базовая область проверяемых элементов, если задана на уровне всего документа.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OntologyScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "regulatory"
+      ]
+    },
+    "ExactRational": {
+      "description": "Точное рациональное число (канонический вывод `num` или `num/den`, на вход также допускаются десятичные и научные строки).",
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^[+-]?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|[0-9]+/[+-]?[1-9][0-9]*)$"
+    },
+    "Expr": {
+      "description": "Типизированное выражение `Core IR` (без циклов, рекурсии и `f64`, инварианты I6 и I8).",
+      "oneOf": [
+        {
+          "description": "Константный литерал.",
+          "type": "object",
+          "properties": {
+            "literal": {
+              "$ref": "#/$defs/LiteralValue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "literal"
+          ]
+        },
+        {
+          "description": "Свойство проверяемой сущности `self`.",
+          "type": "object",
+          "properties": {
+            "self_prop": {
+              "$ref": "#/$defs/PropId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "self_prop"
+          ]
+        },
+        {
+          "description": "Первичный класс `ClassId` проверяемой сущности `self` (для `Ontology`-осей таблиц).",
+          "type": "string",
+          "const": "self_class"
+        },
+        {
+          "description": "Свойство связанной переменной `var` внутри `Aggregate`.",
+          "type": "object",
+          "properties": {
+            "var_prop": {
+              "type": "object",
+              "properties": {
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "var": {
+                  "description": "Имя переменной итерации.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "var",
+                "prop"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "var_prop"
+          ]
+        },
+        {
+          "description": "Свойство объекта, связанного с `self` по функциональной связи (`cardinality.max == 1`).",
+          "type": "object",
+          "properties": {
+            "related_prop": {
+              "type": "object",
+              "properties": {
+                "prop": {
+                  "description": "Идентификатор свойства на целевом объекте.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "relation": {
+                  "description": "Идентификатор направленной связи.",
+                  "$ref": "#/$defs/RelationId"
+                }
+              },
+              "required": [
+                "relation",
+                "prop"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "related_prop"
+          ]
+        },
+        {
+          "description": "Поле нормативного контекста проекта `ProjectContextData`.",
+          "type": "object",
+          "properties": {
+            "project_field": {
+              "$ref": "#/$defs/ProjectContextField"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "project_field"
+          ]
+        },
+        {
+          "description": "Поле контекста площадки `SiteContextData`.",
+          "type": "object",
+          "properties": {
+            "site_field": {
+              "$ref": "#/$defs/SiteContextField"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "site_field"
+          ]
+        },
+        {
+          "description": "Проверка наличия нормативной роли у `self`.",
+          "type": "object",
+          "properties": {
+            "has_role": {
+              "$ref": "#/$defs/RoleId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "has_role"
+          ]
+        },
+        {
+          "description": "Проверка принадлежности `self` классу `ClassId` (с учётом наследования).",
+          "type": "object",
+          "properties": {
+            "is_class": {
+              "$ref": "#/$defs/ClassId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "is_class"
+          ]
+        },
+        {
+          "description": "Унарная операция.",
+          "type": "object",
+          "properties": {
+            "unary": {
+              "type": "object",
+              "properties": {
+                "expr": {
+                  "description": "Операнд.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "op": {
+                  "description": "Унарный оператор.",
+                  "$ref": "#/$defs/UnaryOp"
+                }
+              },
+              "required": [
+                "op",
+                "expr"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "unary"
+          ]
+        },
+        {
+          "description": "Бинарная операция.",
+          "type": "object",
+          "properties": {
+            "binary": {
+              "type": "object",
+              "properties": {
+                "left": {
+                  "description": "Левый операнд.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "op": {
+                  "description": "Бинарный оператор.",
+                  "$ref": "#/$defs/BinaryOp"
+                },
+                "right": {
+                  "description": "Правый операнд.",
+                  "$ref": "#/$defs/Expr"
+                }
+              },
+              "required": [
+                "op",
+                "left",
+                "right"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "binary"
+          ]
+        },
+        {
+          "description": "Явное округление (`ExactRational::round_to_step`), единое в VM и `Z3`.",
+          "type": "object",
+          "properties": {
+            "round": {
+              "type": "object",
+              "properties": {
+                "expr": {
+                  "description": "Округляемое выражение.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "mode": {
+                  "description": "Режим округления (`Floor`, `Ceil`, `HalfUp`, `HalfEven`).",
+                  "$ref": "#/$defs/RoundMode"
+                },
+                "step": {
+                  "description": "Строго положительный шаг округления (`step > 0`).",
+                  "$ref": "#/$defs/ExactRational"
+                },
+                "unit": {
+                  "description": "Целевая единица СИ (обязательна для абсолютной температуры `Celsius`/`Fahrenheit`).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/UnitOfMeasure"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "expr",
+                "step",
+                "mode"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "round"
+          ]
+        },
+        {
+          "description": "Строго ленивое ветвление (`cond -> then_branch else else_branch`).",
+          "type": "object",
+          "properties": {
+            "if": {
+              "type": "object",
+              "properties": {
+                "cond": {
+                  "description": "Булево условие.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "else_branch": {
+                  "description": "Ветка при `Ok(false)`.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "then_branch": {
+                  "description": "Ветка при `Ok(true)`.",
+                  "$ref": "#/$defs/Expr"
+                }
+              },
+              "required": [
+                "cond",
+                "then_branch",
+                "else_branch"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "if"
+          ]
+        },
+        {
+          "description": "Проверка принадлежности диапазону (`min <= expr <= max`).",
+          "type": "object",
+          "properties": {
+            "in_range": {
+              "type": "object",
+              "properties": {
+                "expr": {
+                  "description": "Проверяемое выражение.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "inclusive_max": {
+                  "description": "Включена ли верхняя граница (`<=` или `<`).",
+                  "type": "boolean"
+                },
+                "inclusive_min": {
+                  "description": "Включена ли нижняя граница (`>=` или `>`).",
+                  "type": "boolean"
+                },
+                "max": {
+                  "description": "Верхняя граница.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "min": {
+                  "description": "Нижняя граница.",
+                  "$ref": "#/$defs/Expr"
+                }
+              },
+              "required": [
+                "expr",
+                "min",
+                "max",
+                "inclusive_min",
+                "inclusive_max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "in_range"
+          ]
+        },
+        {
+          "description": "Проверка принадлежности конечному множеству литералов.",
+          "type": "object",
+          "properties": {
+            "in_set": {
+              "type": "object",
+              "properties": {
+                "expr": {
+                  "description": "Проверяемое выражение.",
+                  "$ref": "#/$defs/Expr"
+                },
+                "values": {
+                  "description": "Допустимые значения.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/LiteralValue"
+                  }
+                }
+              },
+              "required": [
+                "expr",
+                "values"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "in_set"
+          ]
+        },
+        {
+          "description": "Скалярный запрос значения таблицы `SmartTable`.",
+          "type": "object",
+          "properties": {
+            "table_lookup": {
+              "type": "object",
+              "properties": {
+                "args": {
+                  "description": "Выражения аргументов по порядку осей таблицы.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Expr"
+                  }
+                },
+                "table_id": {
+                  "description": "Идентификатор таблицы в пакете.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "table_id",
+                "args"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "table_lookup"
+          ]
+        },
+        {
+          "description": "Ограниченный квантор или агрегация по области `AggregationScope`.",
+          "type": "object",
+          "properties": {
+            "aggregate": {
+              "type": "object",
+              "properties": {
+                "agg_scope": {
+                  "description": "Контейнерная область агрегации (`PerSpace`, `PerStorey`, ...).",
+                  "$ref": "#/$defs/AggregationScope"
+                },
+                "body": {
+                  "description": "Выражение, агрегируемое на каждой сущности (опционально только для `Count`).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Expr"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "filter": {
+                  "description": "Опциональный булев фильтр отбора сущностей.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Expr"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "group_by": {
+                  "description": "Группировка по свойству (допустима только для логических `All`/`Any`).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PropId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "op": {
+                  "description": "Оператор агрегации (`All`, `Any`, `Count`, `Sum`, `Min`, `Max`).",
+                  "$ref": "#/$defs/AggregateOp"
+                },
+                "result_unit": {
+                  "description": "Единица измерения результата `Sum` на пустой выборке (чтобы сохранить СИ).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/UnitOfMeasure"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "target_scope": {
+                  "description": "Область целевых сущностей агрегации.",
+                  "$ref": "#/$defs/OntologyScope"
+                },
+                "var": {
+                  "description": "Имя переменной итерации (доступно внутри `filter` и `body` через `VarProp`).",
+                  "type": "string"
+                },
+                "via_relation": {
+                  "description": "Опциональная направленная связь от `self` к целевым сущностям.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RelationId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "op",
+                "var",
+                "target_scope",
+                "agg_scope"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aggregate"
+          ]
+        },
+        {
+          "description": "Вызов внешнего геометрического 3D-предиката (`SpatialOracle`).",
+          "type": "object",
+          "properties": {
+            "spatial_call": {
+              "type": "object",
+              "properties": {
+                "locality": {
+                  "description": "Пространственная локальность (тайл/этаж/граф).",
+                  "$ref": "#/$defs/SpatialLocality"
+                },
+                "params": {
+                  "description": "Именованные параметры вызова.",
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/Expr"
+                      }
+                    ]
+                  }
+                },
+                "predicate": {
+                  "description": "Вид 3D-предиката.",
+                  "$ref": "#/$defs/SpatialPredicateKind"
+                },
+                "target_scope": {
+                  "description": "Опциональная область целевых объектов предиката.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/OntologyScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "predicate",
+                "locality",
+                "params"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "spatial_call"
+          ]
+        }
+      ]
+    },
+    "FireResistanceRating": {
+      "description": "Композитный предел огнестойкости конструкции (`R/E/I/W/S`, минуты).",
+      "type": "object",
+      "properties": {
+        "e": {
+          "description": "Предел по потере целостности (`E`, мин).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "i": {
+          "description": "Предел по потере теплоизолирующей способности (`I`, мин).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "r": {
+          "description": "Предел по потере несущей способности (`R`, мин).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "s": {
+          "description": "Предел по дымогазонепроницаемости (`S`, мин).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "w": {
+          "description": "Предел по ограничению плотности теплового потока (`W`, мин).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      }
+    },
+    "InterpolationMode": {
+      "description": "Режим интерполяции таблицы `SmartTable` (идентичен в `Rust VM` и `Z3`, инвариант I9).",
+      "oneOf": [
+        {
+          "description": "Без интерполяции (только точные совпадения и диапазоны).",
+          "type": "string",
+          "const": "exact_match"
+        },
+        {
+          "description": "Линейная 1D-интерполяция по указанной оси (`QF_LRA`).",
+          "type": "object",
+          "properties": {
+            "interpolate1_d": {
+              "type": "object",
+              "properties": {
+                "axis": {
+                  "description": "Индекс интерполируемой оси в `SmartTable.axes`.",
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "axis"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "interpolate1_d"
+          ]
+        },
+        {
+          "description": "Кусочно-линейная 2D-интерполяция на триангулированной сетке (`QF_LRA`).",
+          "type": "object",
+          "properties": {
+            "interpolate2_d_simplicial": {
+              "type": "object",
+              "properties": {
+                "axis_x": {
+                  "description": "Индекс первой интерполируемой оси (`X`).",
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "axis_y": {
+                  "description": "Индекс второй интерполируемой оси (`Y`).",
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "diagonal": {
+                  "description": "Ориентация диагонали внутри каждой прямоугольной ячейки сетки.",
+                  "$ref": "#/$defs/SimplicialDiagonal"
+                }
+              },
+              "required": [
+                "axis_x",
+                "axis_y",
+                "diagonal"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "interpolate2_d_simplicial"
+          ]
+        },
+        {
+          "description": "Билинейная 2D-интерполяция (`QF_NRA`, повышает профиль до `NonlinearBestEffort`).",
+          "type": "object",
+          "properties": {
+            "interpolate2_d_bilinear": {
+              "type": "object",
+              "properties": {
+                "axis_x": {
+                  "description": "Индекс первой интерполируемой оси (`X`).",
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "axis_y": {
+                  "description": "Индекс второй интерполируемой оси (`Y`).",
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "axis_x",
+                "axis_y"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "interpolate2_d_bilinear"
+          ]
+        }
+      ]
+    },
+    "Jurisdiction": {
+      "description": "Юрисдикция нормативного регулирования проекта строительства.",
+      "oneOf": [
+        {
+          "description": "Республика Беларусь (СН, СП, ТКП, СТБ).",
+          "type": "string",
+          "const": "BY"
+        },
+        {
+          "description": "Российская Федерация (СП, ГОСТ, ФЗ-123, ФЗ-384).",
+          "type": "string",
+          "const": "RU"
+        },
+        {
+          "description": "Евразийский экономический союз (ТР ЕАЭС / ТР ТС).",
+          "type": "string",
+          "const": "EAEU"
+        }
+      ]
+    },
+    "LifecycleScope": {
+      "description": "Этап жизненного цикла объекта строительства, определяющий применимость ТНПА.",
+      "oneOf": [
+        {
+          "description": "Новое строительство.",
+          "type": "string",
+          "const": "NEW_BUILD"
+        },
+        {
+          "description": "Реконструкция и модернизация существующего объекта.",
+          "type": "string",
+          "const": "RECONSTRUCTION"
+        },
+        {
+          "description": "Капитальный ремонт.",
+          "type": "string",
+          "const": "OVERHAUL"
+        }
+      ]
+    },
+    "LiteralValue": {
+      "description": "Типизированный константный литерал `Core IR` (строго без `f64`, инвариант I8).",
+      "oneOf": [
+        {
+          "description": "Безразмерное точное рациональное число.",
+          "type": "object",
+          "properties": {
+            "rational": {
+              "$ref": "#/$defs/ExactRational"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "rational"
+          ]
+        },
+        {
+          "description": "Физическая величина с явной размерностью СИ и единицей измерения.",
+          "type": "object",
+          "properties": {
+            "quantity": {
+              "type": "object",
+              "properties": {
+                "quantity": {
+                  "description": "Физическая размерность величины.",
+                  "$ref": "#/$defs/PhysicalQuantity"
+                },
+                "unit": {
+                  "description": "Единица измерения значения.",
+                  "$ref": "#/$defs/UnitOfMeasure"
+                },
+                "value": {
+                  "description": "Точное рациональное значение в единице `unit`.",
+                  "$ref": "#/$defs/ExactRational"
+                }
+              },
+              "required": [
+                "value",
+                "quantity",
+                "unit"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "quantity"
+          ]
+        },
+        {
+          "description": "Точное 64-битное целое число.",
+          "type": "object",
+          "properties": {
+            "int": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "int"
+          ]
+        },
+        {
+          "description": "Логическая константа.",
+          "type": "object",
+          "properties": {
+            "bool": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "bool"
+          ]
+        },
+        {
+          "description": "Строковая константа.",
+          "type": "object",
+          "properties": {
+            "string": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "string"
+          ]
+        },
+        {
+          "description": "Код значения перечисления.",
+          "type": "object",
+          "properties": {
+            "enum": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "enum"
+          ]
+        },
+        {
+          "description": "Календарная дата (`NormDate`).",
+          "type": "object",
+          "properties": {
+            "date": {
+              "$ref": "#/$defs/NormDate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "date"
+          ]
+        },
+        {
+          "description": "Композитный предел огнестойкости конструкции (`R/E/I/W/S`).",
+          "type": "object",
+          "properties": {
+            "fire_rating": {
+              "$ref": "#/$defs/FireResistanceRating"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "fire_rating"
+          ]
+        },
+        {
+          "description": "Идентификатор класса T-Box (для `Ontology`-осей `SmartTables`).",
+          "type": "object",
+          "properties": {
+            "class": {
+              "$ref": "#/$defs/ClassId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "class"
+          ]
+        }
+      ]
+    },
+    "MandatoryLevel": {
+      "description": "Уровень обязательности применения нормативного положения.",
+      "oneOf": [
+        {
+          "description": "Обязательное требование (обеспечивает безопасность).",
+          "type": "string",
+          "const": "MANDATORY"
+        },
+        {
+          "description": "Добровольное применение (допустимы альтернативы / обоснования).",
+          "type": "string",
+          "const": "VOLUNTARY"
+        },
+        {
+          "description": "Рекомендуемое положение.",
+          "type": "string",
+          "const": "RECOMMENDED"
+        }
+      ]
+    },
+    "ModifierOp": {
+      "description": "Операция модификатора-сноски таблицы (например, «увеличить в 2 раза при АУПТ»).",
+      "oneOf": [
+        {
+          "description": "Умножение числового результата на строго положительный рациональный коэффициент (`k > 0`).",
+          "type": "object",
+          "properties": {
+            "scale": {
+              "$ref": "#/$defs/ExactRational"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scale"
+          ]
+        },
+        {
+          "description": "Прибавление рационального смещения (в единице `SmartTable.output_unit` или канонической).",
+          "type": "object",
+          "properties": {
+            "add": {
+              "$ref": "#/$defs/ExactRational"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "add"
+          ]
+        },
+        {
+          "description": "Полная замена ячейки таблицы на новое значение `CellValue`.",
+          "type": "object",
+          "properties": {
+            "override_cell": {
+              "$ref": "#/$defs/CellValue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "override_cell"
+          ]
+        },
+        {
+          "description": "Ограничение числового результата снизу и/или сверху (в `SmartTable.output_unit`).",
+          "type": "object",
+          "properties": {
+            "clamp": {
+              "type": "object",
+              "properties": {
+                "max": {
+                  "description": "Опциональная верхняя граница.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ExactRational"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min": {
+                  "description": "Опциональная нижняя граница.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ExactRational"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "clamp"
+          ]
+        }
+      ]
+    },
+    "ModifierPolicy": {
+      "description": "Политика комбинирования одновременно сработавших сносок-модификаторов таблицы.",
+      "oneOf": [
+        {
+          "description": "Все сработавшие модификаторы применяются последовательно в порядке объявления.",
+          "type": "string",
+          "const": "cumulative"
+        },
+        {
+          "description": "Каждый сработавший модификатор применяется к базе независимо, выбирается лучший.",
+          "type": "object",
+          "properties": {
+            "best_of": {
+              "$ref": "#/$defs/BonusDirection"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "best_of"
+          ]
+        },
+        {
+          "description": "Применяется только первый сработавший модификатор из списка `modifiers`.",
+          "type": "string",
+          "const": "first_match"
+        }
+      ]
+    },
+    "NormDate": {
+      "description": "Календарная дата в формате YYYY-MM-DD.",
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "OntologyScope": {
+      "description": "Область применимости правила, роли или конца типизированной связи в T-Box.",
+      "type": "object",
+      "properties": {
+        "exclude_classes": {
+          "description": "Исключаемые классы области.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClassId"
+          }
+        },
+        "excluded_roles": {
+          "description": "Нормативные роли, наличие любой из которых исключает объект из области.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoleId"
+          }
+        },
+        "include_classes": {
+          "description": "Включаемые классы области.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClassId"
+          }
+        },
+        "include_subclasses": {
+          "description": "Распространять ли включения и исключения на все подклассы в DAG.",
+          "type": "boolean"
+        },
+        "required_roles": {
+          "description": "Нормативные роли, которыми объект обязан обладать одновременно.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoleId"
+          }
+        }
+      },
+      "required": [
+        "include_classes",
+        "exclude_classes",
+        "include_subclasses",
+        "required_roles",
+        "excluded_roles"
+      ]
+    },
+    "PhysicalQuantity": {
+      "description": "Физическая размерность величины в онтологии и тайпчекере Core IR.",
+      "oneOf": [
+        {
+          "description": "Безразмерная доля, процент или коэффициент.",
+          "type": "string",
+          "const": "DIMENSIONLESS"
+        },
+        {
+          "description": "Уклон (пандусы, кровли, трубопроводы; использует безразмерные `Ratio`/`Percent`/`Permille`).",
+          "type": "string",
+          "const": "SLOPE"
+        },
+        {
+          "description": "Линейный размер, длина, высота, зазор.",
+          "type": "string",
+          "const": "LENGTH"
+        },
+        {
+          "description": "Площадь.",
+          "type": "string",
+          "const": "AREA"
+        },
+        {
+          "description": "Объём.",
+          "type": "string",
+          "const": "VOLUME"
+        },
+        {
+          "description": "Плоский угол (точная каноническая единица — градус; радианы конвертируются на границе IFC-ingest).",
+          "type": "string",
+          "const": "ANGLE"
+        },
+        {
+          "description": "Масса.",
+          "type": "string",
+          "const": "MASS"
+        },
+        {
+          "description": "Плотность материала.",
+          "type": "string",
+          "const": "DENSITY"
+        },
+        {
+          "description": "Время (секунды, минуты, часы — в т.ч. пределы огнестойкости).",
+          "type": "string",
+          "const": "TIME"
+        },
+        {
+          "description": "Линейная скорость (в т.ч. скорость движения воздушных и людских потоков).",
+          "type": "string",
+          "const": "VELOCITY"
+        },
+        {
+          "description": "Объёмный расход (вентиляция, водоснабжение, дымоудаление).",
+          "type": "string",
+          "const": "VOLUME_FLOW_RATE"
+        },
+        {
+          "description": "Абсолютная температура (аффинная шкала: `K`, `°C`, `°F`).",
+          "type": "string",
+          "const": "TEMPERATURE"
+        },
+        {
+          "description": "Перепад температур (линейная шкала без сдвига `+273.15`).",
+          "type": "string",
+          "const": "TEMPERATURE_DELTA"
+        },
+        {
+          "description": "Давление и механическое напряжение.",
+          "type": "string",
+          "const": "PRESSURE"
+        },
+        {
+          "description": "Сила / нагрузка.",
+          "type": "string",
+          "const": "FORCE"
+        },
+        {
+          "description": "Мощность / тепловой поток.",
+          "type": "string",
+          "const": "POWER"
+        },
+        {
+          "description": "Энергия.",
+          "type": "string",
+          "const": "ENERGY"
+        },
+        {
+          "description": "Коэффициент теплопроводности `Вт/(м·К)`.",
+          "type": "string",
+          "const": "THERMAL_CONDUCTIVITY"
+        },
+        {
+          "description": "Коэффициент теплопередачи `Вт/(м²·К)`.",
+          "type": "string",
+          "const": "THERMAL_TRANSMITTANCE"
+        },
+        {
+          "description": "Сопротивление теплопередаче `(м²·К)/Вт`.",
+          "type": "string",
+          "const": "THERMAL_RESISTANCE"
+        },
+        {
+          "description": "Освещённость (люкс).",
+          "type": "string",
+          "const": "ILLUMINANCE"
+        },
+        {
+          "description": "Уровень звукового давления (дБ).",
+          "type": "string",
+          "const": "SOUND_LEVEL"
+        },
+        {
+          "description": "Плотность людского потока (чел/м²).",
+          "type": "string",
+          "const": "OCCUPANT_DENSITY"
+        },
+        {
+          "description": "Счётное количество штук / людей / этажей.",
+          "type": "string",
+          "const": "COUNT"
+        }
+      ]
+    },
+    "ProjectContextField": {
+      "description": "Поле нормативного контекста проекта `ProjectContextData` (точное соответствие `normacore-core`).",
+      "oneOf": [
+        {
+          "description": "Юрисдикция проекта (`\"BY\"`, `\"RU\"`, `\"EAEU\"`).",
+          "type": "string",
+          "const": "jurisdiction"
+        },
+        {
+          "description": "Климатический район и подрайон (например, `\"IIБ\"`).",
+          "type": "string",
+          "const": "climate_region"
+        },
+        {
+          "description": "Класс расчётных параметров наружного климата (`\"CLASS_A\"`, `\"CLASS_B\"`).",
+          "type": "string",
+          "const": "climate_param_class"
+        },
+        {
+          "description": "Географическая широта площадки в градусах (`Angle`, `Degree`).",
+          "type": "string",
+          "const": "latitude_deg"
+        },
+        {
+          "description": "Ветровой район площадки.",
+          "type": "string",
+          "const": "wind_region"
+        },
+        {
+          "description": "Снеговой район площадки.",
+          "type": "string",
+          "const": "snow_region"
+        },
+        {
+          "description": "Расчётная сейсмичность площадки в баллах MSK-64 (`0..=12`).",
+          "type": "string",
+          "const": "seismic_intensity"
+        },
+        {
+          "description": "Стадия проектирования (`\"А\"`, `\"С\"`, `\"П\"`, `\"Р\"`).",
+          "type": "string",
+          "const": "design_stage"
+        },
+        {
+          "description": "Характер строительства (`\"NEW_BUILD\"`, `\"RECONSTRUCTION\"`, `\"OVERHAUL\"`).",
+          "type": "string",
+          "const": "lifecycle_scope"
+        },
+        {
+          "description": "Базовая дата среза действующих ТНПА (`NormDate`).",
+          "type": "string",
+          "const": "regulatory_baseline_date"
+        }
+      ]
+    },
+    "PropId": {
+      "description": "Плотный идентификатор определения свойства в T-Box и колонках Sparse CSC.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "PropertyType": {
+      "description": "Типизация значения свойства в T-Box и тайпчекере Core IR.",
+      "oneOf": [
+        {
+          "description": "Физическая скалярная величина с проверкой размерности СИ и канонической единицы.",
+          "type": "object",
+          "properties": {
+            "scalar_quantity": {
+              "type": "object",
+              "properties": {
+                "canonical_unit": {
+                  "description": "Каноническая единица хранения и сравнения в Core IR.",
+                  "$ref": "#/$defs/UnitOfMeasure"
+                },
+                "quantity": {
+                  "description": "Физическая размерность величины.",
+                  "$ref": "#/$defs/PhysicalQuantity"
+                }
+              },
+              "required": [
+                "quantity",
+                "canonical_unit"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scalar_quantity"
+          ]
+        },
+        {
+          "description": "Точное 64-битное целое число (этаж, число людей, количество выходов).",
+          "type": "string",
+          "const": "scalar_int"
+        },
+        {
+          "description": "Логическое значение (`true`/`false`).",
+          "type": "string",
+          "const": "scalar_bool"
+        },
+        {
+          "description": "Произвольное строковое значение.",
+          "type": "string",
+          "const": "scalar_string"
+        },
+        {
+          "description": "Перечисление с фиксированным списком допустимых строковых кодов.",
+          "type": "object",
+          "properties": {
+            "scalar_enum": {
+              "type": "object",
+              "properties": {
+                "allowed_values": {
+                  "description": "Допустимые значения перечисления.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "allowed_values"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scalar_enum"
+          ]
+        },
+        {
+          "description": "Календарная дата нормативного документа или события (`NormDate`).",
+          "type": "string",
+          "const": "scalar_date"
+        },
+        {
+          "description": "Композитный предел огнестойкости конструкции (`FireResistanceRating`, `R/E/I/W/S`).",
+          "type": "string",
+          "const": "fire_rating"
+        },
+        {
+          "description": "Диапазон физической величины `[min, max]` с контролем размерности СИ.",
+          "type": "object",
+          "properties": {
+            "range": {
+              "type": "object",
+              "properties": {
+                "canonical_unit": {
+                  "description": "Каноническая единица измерения границ диапазона.",
+                  "$ref": "#/$defs/UnitOfMeasure"
+                },
+                "quantity": {
+                  "description": "Физическая размерность границ диапазона.",
+                  "$ref": "#/$defs/PhysicalQuantity"
+                }
+              },
+              "required": [
+                "quantity",
+                "canonical_unit"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "range"
+          ]
+        },
+        {
+          "description": "Однородный массив элементов заданного типа.",
+          "type": "object",
+          "properties": {
+            "array": {
+              "type": "object",
+              "properties": {
+                "item_type": {
+                  "description": "Тип элемента массива.",
+                  "$ref": "#/$defs/PropertyType"
+                }
+              },
+              "required": [
+                "item_type"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "array"
+          ]
+        },
+        {
+          "description": "Составная структура с именованными типизированными полями.",
+          "type": "object",
+          "properties": {
+            "struct": {
+              "type": "object",
+              "properties": {
+                "fields": {
+                  "description": "Описания полей структуры.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/StructFieldDef"
+                  }
+                }
+              },
+              "required": [
+                "fields"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "struct"
+          ]
+        }
+      ]
+    },
+    "RegulatoryScope": {
+      "description": "Полная регуляторная область применимости правила (юрисдикция, статус, жизненный цикл, даты).",
+      "type": "object",
+      "properties": {
+        "effective_from": {
+          "description": "Дата вступления редакции в силу (включительно).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NormDate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_until": {
+          "description": "Дата окончания действия редакции (включительно).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NormDate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jurisdiction": {
+          "description": "Юрисдикция нормы (`BY`, `RU`, `EAEU`).",
+          "$ref": "#/$defs/Jurisdiction"
+        },
+        "lifecycle_scope": {
+          "description": "Допустимые виды строительства (`[]` означает применимость ко всем видам).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LifecycleScope"
+          }
+        },
+        "mandatory_level": {
+          "description": "Уровень обязательности нормы.",
+          "$ref": "#/$defs/MandatoryLevel"
+        }
+      },
+      "required": [
+        "jurisdiction",
+        "mandatory_level",
+        "lifecycle_scope"
+      ]
+    },
+    "RelationId": {
+      "description": "Плотный идентификатор определения связи в T-Box онтологии.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "RoleId": {
+      "description": "Плотный идентификатор нормативной роли в T-Box онтологии.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "RoundMode": {
+      "description": "Режим явного округления (узел `Round` в Core IR, инварианты I8 и I9).\n\nВсе четыре режима имеют однозначную линейную формулу в SMT-LIB2 (`LIRA`).",
+      "oneOf": [
+        {
+          "description": "Наибольшее целое `<= x` (математический `floor`, совпадает с SMT-LIB2 `to_int`).",
+          "type": "string",
+          "const": "FLOOR"
+        },
+        {
+          "description": "Наименьшее целое `>= x` (математический `ceil`).",
+          "type": "string",
+          "const": "CEIL"
+        },
+        {
+          "description": "Строительное/математическое округление половин от нуля (`1.5 -> 2`, `-1.5 -> -2`).",
+          "type": "string",
+          "const": "HALF_UP"
+        },
+        {
+          "description": "Банковское округление половин к ближайшему чётному (`0.5 -> 0`, `1.5 -> 2`, `-0.5 -> 0`, `-1.5 -> -2`).",
+          "type": "string",
+          "const": "HALF_EVEN"
+        }
+      ]
+    },
+    "RuleBody": {
+      "description": "Исполняемое тело нормативного правила (3 взаимоисключающих режима).",
+      "oneOf": [
+        {
+          "description": "Логическое утверждение (`target: Bool`) с опциональными альтернативами и обоснованиями.",
+          "type": "object",
+          "properties": {
+            "assertion": {
+              "type": "object",
+              "properties": {
+                "alternatives": {
+                  "description": "Альтернативные ветки выполнения и допустимые обоснования отступлений.",
+                  "$ref": "#/$defs/AlternativeCompliance"
+                },
+                "target": {
+                  "description": "Основное булево требование правила.",
+                  "$ref": "#/$defs/Expr"
+                }
+              },
+              "required": [
+                "target",
+                "alternatives"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "assertion"
+          ]
+        },
+        {
+          "description": "Табличная проверка через `SmartTable` с ленивым `target_expr`, альтернативами и обоснованиями.",
+          "type": "object",
+          "properties": {
+            "table_check": {
+              "type": "object",
+              "properties": {
+                "alternatives": {
+                  "description": "Альтернативные ветки выполнения и допустимые обоснования отступлений.",
+                  "$ref": "#/$defs/AlternativeCompliance"
+                },
+                "args": {
+                  "description": "Выражения входных аргументов таблицы.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Expr"
+                  }
+                },
+                "cmp": {
+                  "description": "Оператор сравнения `target_expr` с итогом таблицы.",
+                  "$ref": "#/$defs/TableCmpOp"
+                },
+                "table_id": {
+                  "description": "Идентификатор таблицы `SmartTable` в пакете.",
+                  "type": "string"
+                },
+                "target_expr": {
+                  "description": "Выражение фактического значения объекта (вычисляется лениво только для `Value | Range`).",
+                  "$ref": "#/$defs/Expr"
+                }
+              },
+              "required": [
+                "table_id",
+                "args",
+                "target_expr",
+                "cmp",
+                "alternatives"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "table_check"
+          ]
+        },
+        {
+          "description": "Субъективная или документарная норма, требующая участия эксперта (`HumanRequired`).",
+          "type": "object",
+          "properties": {
+            "manual_check": {
+              "type": "object",
+              "properties": {
+                "instruction_ru": {
+                  "description": "Инструкция для эксперта на русском языке.",
+                  "type": "string"
+                },
+                "required_evidence": {
+                  "description": "Перечень требуемых подтверждающих документов/доказательств.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "instruction_ru",
+                "required_evidence"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "manual_check"
+          ]
+        }
+      ]
+    },
+    "RuleIr": {
+      "description": "Полное скомпилированное нормативное правило в `Core IR`.",
+      "type": "object",
+      "properties": {
+        "authority_rank": {
+          "description": "Ранг юридической силы документа (`lex superior` в `ascent`: ФЗ > СН/СП > ТКП/ГОСТ).",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "body": {
+          "description": "Тело правила (`Assertion`, `TableCheck` или `ManualCheck`).",
+          "$ref": "#/$defs/RuleBody"
+        },
+        "clause_id": {
+          "description": "Номер пункта/подпункта нормативного документа (связывает `SubstantiationRef.basis_clause`).",
+          "type": "string"
+        },
+        "context": {
+          "description": "Опциональное булево условие применимости правила (`when`, оценивается целиком в `K_3 + Err`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exclude_when": {
+          "description": "Опциональное условие исключения (`exclude_when`: `Ok(true) -> NotApplicable`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "Уникальный идентификатор правила в пакете.",
+          "type": "string"
+        },
+        "modality": {
+          "description": "Деонтическая модальность требования (`Must`, `MustNot`, `May`, `Recommended`).",
+          "$ref": "#/$defs/DeonticModality"
+        },
+        "overrides": {
+          "description": "Идентификаторы правил, которые данное правило явно перекрывает (`overrides`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "profile": {
+          "description": "Профиль формальной разрешимости правила в SMT-движке.",
+          "$ref": "#/$defs/DecidabilityProfile"
+        },
+        "selector": {
+          "description": "Индексированный селектор области применимости и sound pushdown.",
+          "$ref": "#/$defs/RuleSelector"
+        },
+        "source_span": {
+          "description": "Человекочитаемая ссылка на источник (документ, раздел, пункт, строка).",
+          "type": "string"
+        },
+        "verifiability": {
+          "description": "Категория проверяемости пункта нормы.",
+          "$ref": "#/$defs/ClauseVerifiability"
+        }
+      },
+      "required": [
+        "id",
+        "clause_id",
+        "source_span",
+        "authority_rank",
+        "overrides",
+        "verifiability",
+        "modality",
+        "profile",
+        "selector",
+        "body"
+      ]
+    },
+    "RuleSelector": {
+      "description": "Индексированный селектор правила для быстрого отбора кандидатов на мега-BIM.",
+      "type": "object",
+      "properties": {
+        "context_predicates": {
+          "description": "Выведенные из `RuleIr.context` атомарные предикаты для sound pushdown.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectorPredicate"
+          }
+        },
+        "facility_scope": {
+          "description": "Область применимости к зданию/объекту в целом (если задана).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OntologyScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "regulatory_scope": {
+          "description": "Регуляторная область применимости (юрисдикция, цикл, окно дат).",
+          "$ref": "#/$defs/RegulatoryScope"
+        },
+        "subject_scope": {
+          "description": "Область применимости к проверяемому элементу (классы + роли, без дублей).",
+          "$ref": "#/$defs/OntologyScope"
+        }
+      },
+      "required": [
+        "subject_scope",
+        "regulatory_scope",
+        "context_predicates"
+      ]
+    },
+    "SelectorCmpOp": {
+      "description": "Оператор сравнения для индексации предикатов селектора.",
+      "oneOf": [
+        {
+          "description": "Строго меньше (`<`).",
+          "type": "string",
+          "const": "lt"
+        },
+        {
+          "description": "Меньше или равно (`<=`).",
+          "type": "string",
+          "const": "le"
+        },
+        {
+          "description": "Строго больше (`>`).",
+          "type": "string",
+          "const": "gt"
+        },
+        {
+          "description": "Больше или равно (`>=`).",
+          "type": "string",
+          "const": "ge"
+        }
+      ]
+    },
+    "SelectorPredicate": {
+      "description": "Атомарный предикат контекста для sound `RoaringBitmap` pushdown (`normacore-engine`).",
+      "oneOf": [
+        {
+          "description": "Свойство равно константе (`prop == val`).",
+          "type": "object",
+          "properties": {
+            "prop_eq": {
+              "type": "object",
+              "properties": {
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "value": {
+                  "description": "Ожидаемое значение.",
+                  "$ref": "#/$defs/LiteralValue"
+                }
+              },
+              "required": [
+                "prop",
+                "value"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_eq"
+          ]
+        },
+        {
+          "description": "Свойство не равно константе (`prop != val`).",
+          "type": "object",
+          "properties": {
+            "prop_neq": {
+              "type": "object",
+              "properties": {
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "value": {
+                  "description": "Исключаемое значение.",
+                  "$ref": "#/$defs/LiteralValue"
+                }
+              },
+              "required": [
+                "prop",
+                "value"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_neq"
+          ]
+        },
+        {
+          "description": "Сравнение свойства с константой (`prop op val`).",
+          "type": "object",
+          "properties": {
+            "prop_cmp": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "description": "Оператор сравнения.",
+                  "$ref": "#/$defs/SelectorCmpOp"
+                },
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "value": {
+                  "description": "Пороговое значение.",
+                  "$ref": "#/$defs/LiteralValue"
+                }
+              },
+              "required": [
+                "prop",
+                "op",
+                "value"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_cmp"
+          ]
+        },
+        {
+          "description": "Принадлежность свойства интервалу (`min <= prop <= max`).",
+          "type": "object",
+          "properties": {
+            "prop_range": {
+              "type": "object",
+              "properties": {
+                "inclusive_max": {
+                  "description": "Включена ли верхняя граница.",
+                  "type": "boolean"
+                },
+                "inclusive_min": {
+                  "description": "Включена ли нижняя граница.",
+                  "type": "boolean"
+                },
+                "max": {
+                  "description": "Верхняя граница диапазона.",
+                  "$ref": "#/$defs/LiteralValue"
+                },
+                "min": {
+                  "description": "Нижняя граница диапазона.",
+                  "$ref": "#/$defs/LiteralValue"
+                },
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                }
+              },
+              "required": [
+                "prop",
+                "min",
+                "max",
+                "inclusive_min",
+                "inclusive_max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_range"
+          ]
+        },
+        {
+          "description": "Принадлежность свойства конечному множеству констант.",
+          "type": "object",
+          "properties": {
+            "prop_in": {
+              "type": "object",
+              "properties": {
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                },
+                "values": {
+                  "description": "Допустимые значения.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/LiteralValue"
+                  }
+                }
+              },
+              "required": [
+                "prop",
+                "values"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_in"
+          ]
+        },
+        {
+          "description": "Булево свойство равно `expected`.",
+          "type": "object",
+          "properties": {
+            "prop_bool": {
+              "type": "object",
+              "properties": {
+                "expected": {
+                  "description": "Ожидаемое булево значение.",
+                  "type": "boolean"
+                },
+                "prop": {
+                  "description": "Идентификатор свойства.",
+                  "$ref": "#/$defs/PropId"
+                }
+              },
+              "required": [
+                "prop",
+                "expected"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "prop_bool"
+          ]
+        }
+      ]
+    },
+    "SimplicialDiagonal": {
+      "description": "Ориентация диагонали триангуляции для `Interpolate2DSimplicial` (`QF_LRA`).",
+      "oneOf": [
+        {
+          "description": "Главная диагональ ячейки `(x0, y0) -- (x1, y1)`.",
+          "type": "string",
+          "const": "MAIN"
+        },
+        {
+          "description": "Побочная диагональ ячейки `(x1, y0) -- (x0, y1)`.",
+          "type": "string",
+          "const": "ANTI"
+        }
+      ]
+    },
+    "SiteContextField": {
+      "description": "Поле контекста площадки `SiteContextData` (точное соответствие `normacore-core`).",
+      "oneOf": [
+        {
+          "description": "Идентификатор площадки / генплана.",
+          "type": "string",
+          "const": "site_id"
+        },
+        {
+          "description": "Минимальное расстояние до ближайшего соседнего здания в метрах (`Missing`, если соседей нет).",
+          "type": "string",
+          "const": "min_neighbor_distance_m"
+        },
+        {
+          "description": "Количество соседних зданий на генплане.",
+          "type": "string",
+          "const": "neighbor_count"
+        },
+        {
+          "description": "Признак наличия запроектированных пожарных проездов.",
+          "type": "string",
+          "const": "has_fire_lanes"
+        },
+        {
+          "description": "Признак наличия затеняющей застройки.",
+          "type": "string",
+          "const": "has_shading_buildings"
+        }
+      ]
+    },
+    "SmartTable": {
+      "description": "Нормативная таблица `SmartTables v3` с явным `TableDomain`, интерполяцией и сносками.",
+      "type": "object",
+      "properties": {
+        "axes": {
+          "description": "Оси входных параметров таблицы (`1..=MAX_TABLE_AXES`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableAxis"
+          }
+        },
+        "entries": {
+          "description": "Список ячеек таблицы (`<= MAX_TABLE_ENTRIES`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableEntry"
+          }
+        },
+        "id": {
+          "description": "Уникальный идентификатор таблицы в пакете.",
+          "type": "string"
+        },
+        "interpolation": {
+          "description": "Режим интерполяции (единый в VM и `Z3`).",
+          "$ref": "#/$defs/InterpolationMode"
+        },
+        "modifier_policy": {
+          "description": "Политика комбинирования сработавших модификаторов.",
+          "$ref": "#/$defs/ModifierPolicy"
+        },
+        "modifiers": {
+          "description": "Список сносок-модификаторов (`<= MAX_MODIFIERS_PER_TABLE`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TableModifier"
+          }
+        },
+        "output_type": {
+          "description": "Ожидаемый тип результата ячейки.",
+          "$ref": "#/$defs/PropertyType"
+        },
+        "output_unit": {
+          "description": "Единица измерения СИ для числовых ячеек и модификаторов `Add`/`Clamp`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnitOfMeasure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_span": {
+          "description": "Ссылка на номер таблицы в нормативном документе.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "source_span",
+        "axes",
+        "interpolation",
+        "output_type",
+        "entries",
+        "modifier_policy",
+        "modifiers"
+      ]
+    },
+    "SpatialLocality": {
+      "description": "Пространственная локальность геометрического предиката (используется `normacore-engine`).",
+      "oneOf": [
+        {
+          "description": "Локальный 3D-тайл с буферной зоной `halo_mm` (в миллиметрах, без `f64`).",
+          "type": "object",
+          "properties": {
+            "local_tile": {
+              "type": "object",
+              "properties": {
+                "halo_mm": {
+                  "description": "Ширина буферной зоны в миллиметрах.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "halo_mm"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "local_tile"
+          ]
+        },
+        {
+          "description": "Пределы одного этажа здания.",
+          "type": "string",
+          "const": "same_storey"
+        },
+        {
+          "description": "Текущий и смежные этажи (например, стояки, лестничные клетки).",
+          "type": "string",
+          "const": "adjacent_storey"
+        },
+        {
+          "description": "Глобальный топологический граф здания / федерации (например, пути эвакуации).",
+          "type": "string",
+          "const": "global_graph"
+        }
+      ]
+    },
+    "SpatialPredicateKind": {
+      "description": "Вид 3D-геометрического предиката (`docs/specs/geo-algebra-solibri.md`, 6 ядер).",
+      "oneOf": [
+        {
+          "description": "Минимальное расстояние в свету между границами объектов (м).",
+          "type": "string",
+          "const": "clear_distance"
+        },
+        {
+          "description": "Расстояние по осям / центрам тяжести (м).",
+          "type": "string",
+          "const": "centerline_distance"
+        },
+        {
+          "description": "Факт пересечения (коллизии) 3D-тел.",
+          "type": "string",
+          "const": "intersects"
+        },
+        {
+          "description": "Факт транзита инженерной трассы через заданное помещение / конструкцию.",
+          "type": "string",
+          "const": "transit_through"
+        },
+        {
+          "description": "Факт пространственного вложения объекта в целевую область.",
+          "type": "string",
+          "const": "contained_in"
+        },
+        {
+          "description": "Минимальная высота прохода в свету над путём / лестницей (м).",
+          "type": "string",
+          "const": "clear_headroom"
+        },
+        {
+          "description": "Наличие свободной разворотной площадки для МГН (например, диаметр 1,5 м).",
+          "type": "string",
+          "const": "free_turning_circle"
+        },
+        {
+          "description": "Отсутствие блокировки зоны открывания дверного полотна.",
+          "type": "string",
+          "const": "door_swing_clearance"
+        },
+        {
+          "description": "Длина пути эвакуации по 2.5D/3D навигационному графу (м).",
+          "type": "string",
+          "const": "egress_path_length"
+        },
+        {
+          "description": "Минимальное рассредоточение между эвакуационными выходами (м).",
+          "type": "string",
+          "const": "egress_exit_dispersal"
+        }
+      ]
+    },
+    "StructFieldDef": {
+      "description": "Описание поля составного структурированного свойства (`PropertyType::Struct`).",
+      "type": "object",
+      "properties": {
+        "field_type": {
+          "description": "Тип значения поля.",
+          "$ref": "#/$defs/PropertyType"
+        },
+        "name": {
+          "description": "Имя поля структуры.",
+          "type": "string"
+        },
+        "required": {
+          "description": "Признак обязательности поля.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "field_type",
+        "required"
+      ]
+    },
+    "SubstantiationKind": {
+      "description": "Тип документа-обоснования отступления от типовых требований (ФЗ-384 в ред. ФЗ-653, ФЗ-123).",
+      "oneOf": [
+        {
+          "description": "Расчёт пожарного риска (ст. 6 ФЗ-123 / ТКП).",
+          "type": "string",
+          "const": "FIRE_RISK_CALCULATION"
+        },
+        {
+          "description": "Специальные технические условия (СТУ).",
+          "type": "string",
+          "const": "SPECIAL_TECHNICAL_CONDITIONS"
+        },
+        {
+          "description": "Протокол огневых или конструктивных испытаний (ГОСТ 30247 / СТБ 1961).",
+          "type": "string",
+          "const": "TEST_PROTOCOL"
+        },
+        {
+          "description": "Расчётное или численное моделирование (CFD, прочностной расчёт).",
+          "type": "string",
+          "const": "MODELING_REPORT"
+        },
+        {
+          "description": "Экспертное заключение уполномоченной организации.",
+          "type": "string",
+          "const": "EXPERT_OPINION"
+        }
+      ]
+    },
+    "TableAxis": {
+      "description": "Описание одной входной оси таблицы `SmartTable`.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "description": "Обязательная область определения значений оси.",
+          "$ref": "#/$defs/TableDomain"
+        },
+        "match_mode": {
+          "description": "Режим сопоставления ключа (`Exact`, `Range`, `Interpolate`).",
+          "$ref": "#/$defs/AxisMatchMode"
+        },
+        "name": {
+          "description": "Машиночитаемое имя оси (например, `\"fire_resistance_degree\"`, `\"area\"`).",
+          "type": "string"
+        },
+        "unit": {
+          "description": "Единица измерения СИ для числовой оси (если применимо).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnitOfMeasure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "domain",
+        "match_mode"
+      ]
+    },
+    "TableCmpOp": {
+      "description": "Оператор сравнения фактического значения объекта с итогом таблицы `SmartTable`.",
+      "oneOf": [
+        {
+          "description": "Фактическое значение равно табличному (`actual == table`).",
+          "type": "string",
+          "const": "eq"
+        },
+        {
+          "description": "Фактическое значение не равно табличному (`actual != table`).",
+          "type": "string",
+          "const": "neq"
+        },
+        {
+          "description": "Фактическое значение строго меньше табличного (`actual < table`).",
+          "type": "string",
+          "const": "lt"
+        },
+        {
+          "description": "Фактическое значение не превышает табличное (`actual <= table`).",
+          "type": "string",
+          "const": "le"
+        },
+        {
+          "description": "Фактическое значение строго больше табличного (`actual > table`).",
+          "type": "string",
+          "const": "gt"
+        },
+        {
+          "description": "Фактическое значение не меньше табличного (`actual >= table`).",
+          "type": "string",
+          "const": "ge"
+        },
+        {
+          "description": "Фактическое значение попадает в замкнутый табличный диапазон `[min, max]`.",
+          "type": "string",
+          "const": "in_range"
+        },
+        {
+          "description": "Фактический предел огнестойкости удовлетворяет табличному (`actual.meets(table)`).",
+          "type": "string",
+          "const": "meets_fire_rating"
+        }
+      ]
+    },
+    "TableDomain": {
+      "description": "Обязательная область определения оси `SmartTable` (отделяет `OutOfDomain` от дыры таблицы).",
+      "oneOf": [
+        {
+          "description": "Рациональный или физический интервал `[min, max]` (в единице `TableAxis.unit`).",
+          "type": "object",
+          "properties": {
+            "rational_range": {
+              "type": "object",
+              "properties": {
+                "inclusive_max": {
+                  "description": "Включена ли верхняя граница.",
+                  "type": "boolean"
+                },
+                "inclusive_min": {
+                  "description": "Включена ли нижняя граница.",
+                  "type": "boolean"
+                },
+                "max": {
+                  "description": "Верхняя граница области определения.",
+                  "$ref": "#/$defs/ExactRational"
+                },
+                "min": {
+                  "description": "Нижняя граница области определения.",
+                  "$ref": "#/$defs/ExactRational"
+                }
+              },
+              "required": [
+                "min",
+                "max",
+                "inclusive_min",
+                "inclusive_max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "rational_range"
+          ]
+        },
+        {
+          "description": "Целочисленный замкнутый интервал `[min, max]`.",
+          "type": "object",
+          "properties": {
+            "int_range": {
+              "type": "object",
+              "properties": {
+                "max": {
+                  "description": "Верхняя граница.",
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "min": {
+                  "description": "Нижняя граница.",
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "min",
+                "max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "int_range"
+          ]
+        },
+        {
+          "description": "Конечный перечень допустимых строковых кодов (`Enum`).",
+          "type": "object",
+          "properties": {
+            "enum_set": {
+              "type": "object",
+              "properties": {
+                "values": {
+                  "description": "Допустимые значения оси.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "values"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "enum_set"
+          ]
+        },
+        {
+          "description": "Булева ось (`true` / `false`).",
+          "type": "string",
+          "const": "bool_domain"
+        },
+        {
+          "description": "Онтологическая ось классов T-Box (проверяется через `OntologyClosure`).",
+          "type": "object",
+          "properties": {
+            "ontology": {
+              "$ref": "#/$defs/OntologyScope"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ontology"
+          ]
+        }
+      ]
+    },
+    "TableEntry": {
+      "description": "Одна строка (ячейка) таблицы `SmartTable` с ключами по всем осям.",
+      "type": "object",
+      "properties": {
+        "cell": {
+          "description": "Алгебраическое значение ячейки.",
+          "$ref": "#/$defs/CellValue"
+        },
+        "keys": {
+          "description": "Ключи сопоставления (длина строго равна `SmartTable.axes.len()`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AxisKey"
+          }
+        }
+      },
+      "required": [
+        "keys",
+        "cell"
+      ]
+    },
+    "TableModifier": {
+      "description": "Первоклассная сноска-модификатор таблицы `SmartTable`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Уникальный идентификатор сноски внутри таблицы.",
+          "type": "string"
+        },
+        "op": {
+          "description": "Выполняемая модификация результата ячейки.",
+          "$ref": "#/$defs/ModifierOp"
+        },
+        "source_note": {
+          "description": "Ссылка на текст примечания в нормативном документе.",
+          "type": "string"
+        },
+        "when": {
+          "description": "Булево условие активации сноски (оценивается в `K_3 + Err`).",
+          "$ref": "#/$defs/Expr"
+        }
+      },
+      "required": [
+        "id",
+        "source_note",
+        "when",
+        "op"
+      ]
+    },
+    "UnaryOp": {
+      "description": "Унарный оператор выражения `Core IR`.",
+      "oneOf": [
+        {
+          "description": "Арифметическая смена знака (`-x`).",
+          "type": "string",
+          "const": "neg"
+        },
+        {
+          "description": "Трёхзначное логическое отрицание (`!x` в Kleene `K_3 + Err`).",
+          "type": "string",
+          "const": "not"
+        },
+        {
+          "description": "Модуль числа или линейной физической величины (`|x|`).",
+          "type": "string",
+          "const": "abs"
+        }
+      ]
+    },
+    "UnitOfMeasure": {
+      "description": "Единица измерения, поддерживаемая точным аффинным преобразованием `ExactRational`.\n\nРадианы намеренно не включены в точное рациональное ядро из-за трансцендентного числа `π`:\nпреобразование `rad <-> deg` выполняется на границе IFC-ingest в `normacore-geo`.",
+      "oneOf": [
+        {
+          "description": "Безразмерное отношение (1:1).",
+          "type": "string",
+          "const": "RATIO"
+        },
+        {
+          "description": "Процент (`1/100`).",
+          "type": "string",
+          "const": "PERCENT"
+        },
+        {
+          "description": "Промилле (`1/1000`).",
+          "type": "string",
+          "const": "PERMILLE"
+        },
+        {
+          "description": "Метр (каноническая СИ).",
+          "type": "string",
+          "const": "METER"
+        },
+        {
+          "description": "Миллиметр (`1/1000 м`).",
+          "type": "string",
+          "const": "MILLIMETER"
+        },
+        {
+          "description": "Сантиметр (`1/100 м`).",
+          "type": "string",
+          "const": "CENTIMETER"
+        },
+        {
+          "description": "Километр (`1000 м`).",
+          "type": "string",
+          "const": "KILOMETER"
+        },
+        {
+          "description": "Квадратный метр (каноническая СИ).",
+          "type": "string",
+          "const": "SQUARE_METER"
+        },
+        {
+          "description": "Квадратный миллиметр (`10^-6 м²`).",
+          "type": "string",
+          "const": "SQUARE_MILLIMETER"
+        },
+        {
+          "description": "Квадратный сантиметр (`10^-4 м²`).",
+          "type": "string",
+          "const": "SQUARE_CENTIMETER"
+        },
+        {
+          "description": "Гектар (`10^4 м²`).",
+          "type": "string",
+          "const": "HECTARE"
+        },
+        {
+          "description": "Кубический метр (каноническая СИ).",
+          "type": "string",
+          "const": "CUBIC_METER"
+        },
+        {
+          "description": "Кубический миллиметр (`10^-9 м³`).",
+          "type": "string",
+          "const": "CUBIC_MILLIMETER"
+        },
+        {
+          "description": "Литр (`10^-3 м³`).",
+          "type": "string",
+          "const": "LITER"
+        },
+        {
+          "description": "Угловой градус (каноническая точная единица в Core IR).",
+          "type": "string",
+          "const": "DEGREE"
+        },
+        {
+          "description": "Угловая минута (`1/60°`).",
+          "type": "string",
+          "const": "ARC_MINUTE"
+        },
+        {
+          "description": "Угловая секунда (`1/3600°`).",
+          "type": "string",
+          "const": "ARC_SECOND"
+        },
+        {
+          "description": "Град (`9/10°`).",
+          "type": "string",
+          "const": "GRAD"
+        },
+        {
+          "description": "Полный оборот (`360°`).",
+          "type": "string",
+          "const": "TURN"
+        },
+        {
+          "description": "Килограмм (каноническая СИ).",
+          "type": "string",
+          "const": "KILOGRAM"
+        },
+        {
+          "description": "Грамм (`1/1000 кг`).",
+          "type": "string",
+          "const": "GRAM"
+        },
+        {
+          "description": "Тонна (`1000 кг`).",
+          "type": "string",
+          "const": "TONNE"
+        },
+        {
+          "description": "Килограмм на кубический метр (каноническая СИ).",
+          "type": "string",
+          "const": "KG_PER_CUBIC_METER"
+        },
+        {
+          "description": "Секунда (каноническая СИ).",
+          "type": "string",
+          "const": "SECOND"
+        },
+        {
+          "description": "Минута (`60 с`).",
+          "type": "string",
+          "const": "MINUTE"
+        },
+        {
+          "description": "Час (`3600 с`).",
+          "type": "string",
+          "const": "HOUR"
+        },
+        {
+          "description": "Метр в секунду (каноническая СИ).",
+          "type": "string",
+          "const": "METER_PER_SECOND"
+        },
+        {
+          "description": "Метр в минуту (`1/60 м/с`).",
+          "type": "string",
+          "const": "METER_PER_MINUTE"
+        },
+        {
+          "description": "Кубический метр в секунду (каноническая СИ).",
+          "type": "string",
+          "const": "CUBIC_METER_PER_SECOND"
+        },
+        {
+          "description": "Кубический метр в час (`1/3600 м³/с`).",
+          "type": "string",
+          "const": "CUBIC_METER_PER_HOUR"
+        },
+        {
+          "description": "Литр в секунду (`1/1000 м³/с`).",
+          "type": "string",
+          "const": "LITER_PER_SECOND"
+        },
+        {
+          "description": "Кельвин (каноническая СИ).",
+          "type": "string",
+          "const": "KELVIN"
+        },
+        {
+          "description": "Градус Цельсия (`K = °C + 27315/100`).",
+          "type": "string",
+          "const": "CELSIUS"
+        },
+        {
+          "description": "Градус Фаренгейта (`K = (°F - 32) * 5/9 + 27315/100`).",
+          "type": "string",
+          "const": "FAHRENHEIT"
+        },
+        {
+          "description": "Перепад в Кельвинах (каноническая СИ для разности температур).",
+          "type": "string",
+          "const": "KELVIN_DELTA"
+        },
+        {
+          "description": "Перепад в градусах Цельсия (`1 Δ°C == 1 ΔK`, без сдвига).",
+          "type": "string",
+          "const": "CELSIUS_DELTA"
+        },
+        {
+          "description": "Паскаль (каноническая СИ).",
+          "type": "string",
+          "const": "PASCAL"
+        },
+        {
+          "description": "Килопаскаль (`1000 Па`).",
+          "type": "string",
+          "const": "KILOPASCAL"
+        },
+        {
+          "description": "Мегапаскаль (`10^6 Па`).",
+          "type": "string",
+          "const": "MEGAPASCAL"
+        },
+        {
+          "description": "Бар (`10^5 Па`).",
+          "type": "string",
+          "const": "BAR"
+        },
+        {
+          "description": "Ньютон (каноническая СИ).",
+          "type": "string",
+          "const": "NEWTON"
+        },
+        {
+          "description": "Килоньютон (`1000 Н`).",
+          "type": "string",
+          "const": "KILONEWTON"
+        },
+        {
+          "description": "Ватт (каноническая СИ).",
+          "type": "string",
+          "const": "WATT"
+        },
+        {
+          "description": "Киловатт (`1000 Вт`).",
+          "type": "string",
+          "const": "KILOWATT"
+        },
+        {
+          "description": "Джоуль (каноническая СИ).",
+          "type": "string",
+          "const": "JOULE"
+        },
+        {
+          "description": "Киловатт-час (`3_600_000 Дж`).",
+          "type": "string",
+          "const": "KILOWATT_HOUR"
+        },
+        {
+          "description": "Ватт на метр-кельвин `Вт/(м·К)`.",
+          "type": "string",
+          "const": "WATT_PER_METER_KELVIN"
+        },
+        {
+          "description": "Ватт на квадратный метр-кельвин `Вт/(м²·К)`.",
+          "type": "string",
+          "const": "WATT_PER_SQUARE_METER_KELVIN"
+        },
+        {
+          "description": "Квадратный метр-кельвин на ватт `(м²·К)/Вт`.",
+          "type": "string",
+          "const": "SQUARE_METER_KELVIN_PER_WATT"
+        },
+        {
+          "description": "Люкс (каноническая СИ).",
+          "type": "string",
+          "const": "LUX"
+        },
+        {
+          "description": "Децибел.",
+          "type": "string",
+          "const": "DECIBEL"
+        },
+        {
+          "description": "Человек на квадратный метр `чел/м²` (для эвакуации СН/СП).",
+          "type": "string",
+          "const": "PERSON_PER_SQUARE_METER"
+        },
+        {
+          "description": "Штука / человек / единица счёта.",
+          "type": "string",
+          "const": "PIECE"
+        }
+      ]
+    }
+  }
+}

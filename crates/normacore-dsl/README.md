@@ -15,5 +15,7 @@
 - **`eval` (`value`, `context`, `ops`, `cmp`, `agg`, `evaluator`, `rule_eval`, `map_context`):**
   - Трёхзначная алгебра `K_3 + Err` (`EvalVal<T>`, `eval_not`, `eval_and`, `eval_or`, `eval_implies`), тождественная `DRT-Full` (`Rust VM == Z3`);
   - Сквозной `EvalBudget` и контроль битности `BigRational`, трейт `EvalContext` (вкл. 6-статусный `eval_cross_ref`), оценщик выражений `evaluate_expr` / `evaluate_expr_with_budget` (вкл. `Aggregate` + `group_by`), 6-шаговый оценщик правил `evaluate_rule` / `evaluate_rule_with_budget` (все 6 `ComplianceStatus`, `AlternativeCompliance`, `WaivedBySubstantiation`) и in-memory `MapEvalContext` (вкл. послойный `evaluate_derived_layers`).
+- **`schema` (`schema.rs`):**
+  - Детерминированная генерация корневой `JSON Schema` (`schemars 1.x`) для `RulePackageIr` (`core_ir_json_schema`, `core_ir_json_schema_pretty`), синхронизированная с [`contracts/core-ir.schema.json`](../../contracts/core-ir.schema.json) без утечек внутренних `Raw*` DTO.
 - **`tables` (`eval`, `cell_eval`, `interp`, `modifiers`, `axis_ops`):**
   - Движок `SmartTables v3` (`evaluate_table`, `evaluate_table_with_budget`): проверка 5 видов `TableDomain` (вкл. zero-alloc `[u64; 8]` для `OntologyScope`), `ExactMatch`, 1D и 2D интерполяция (`Simplicial(Main | Anti)` в `QF_LRA`, `Bilinear` в `QF_NRA`), 6 `CellValue` и модификаторы (`Cumulative`, ленивый `FirstMatch`, `BestOf` с транзитивным `DimGroup`).
