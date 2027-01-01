@@ -273,6 +273,8 @@ fn validate_and_convert_raw(
             if !step.is_positive() {
                 return Err(IrValidationError::NonPositiveRoundStep);
             }
+            crate::tables::axis_ops::check_rational_bits(step)
+                .map_err(|_| IrValidationError::InvalidScope("превышен лимит битности числа"))?;
             Ok(Expr::Round {
                 expr: conv_box(expr, nodes)?,
                 step: std::mem::take(step),
@@ -333,7 +335,14 @@ fn validate_and_convert_raw(
             body,
             result_unit,
         } => {
-            validate_aggregate_header(*op, var, target_scope, *group_by, body.is_some())?;
+            validate_aggregate_header(
+                *op,
+                var,
+                target_scope,
+                *group_by,
+                body.is_some(),
+                *result_unit,
+            )?;
             let filter = filter
                 .take()
                 .map(|mut b| conv_box(&mut b, nodes))

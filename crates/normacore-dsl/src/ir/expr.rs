@@ -222,6 +222,7 @@ pub(crate) fn validate_aggregate_header(
     target_scope: &OntologyScope,
     group_by: Option<PropId>,
     has_body: bool,
+    result_unit: Option<UnitOfMeasure>,
 ) -> Result<(), IrValidationError> {
     validate_ident("aggregate.var", var)?;
     if group_by.is_some() && !matches!(op, AggregateOp::All | AggregateOp::Any) {
@@ -229,9 +230,27 @@ pub(crate) fn validate_aggregate_header(
             "group_by поддерживается только для логических агрегатов All/Any",
         ));
     }
+    if has_body && op == AggregateOp::Count {
+        return Err(IrValidationError::InvalidExpr(
+            "агрегат Count не принимает body (для отбора используйте filter)",
+        ));
+    }
     if !has_body && op != AggregateOp::Count {
         return Err(IrValidationError::InvalidExpr(
             "агрегат (кроме Count) обязан иметь выражение body",
+        ));
+    }
+    if op != AggregateOp::Sum && result_unit.is_some() {
+        return Err(IrValidationError::InvalidExpr(
+            "result_unit допустим только для агрегата Sum",
+        ));
+    }
+    if op == AggregateOp::Sum
+        && result_unit
+            .is_some_and(|u| u.quantity() == normacore_core::PhysicalQuantity::Temperature)
+    {
+        return Err(IrValidationError::InvalidExpr(
+            "агрегат Sum недопустим для аффинной температуры",
         ));
     }
     validate_ontology_scope(target_scope)
@@ -288,6 +307,8 @@ impl Expr {
                     if !step.is_positive() {
                         return Err(IrValidationError::NonPositiveRoundStep);
                     }
+                    let err = |_| IrValidationError::InvalidScope("превышен лимит битности числа");
+                    crate::tables::axis_ops::check_rational_bits(step).map_err(err)?;
                     stack.push((expr, next));
                 }
                 Self::If {
@@ -321,9 +342,17 @@ impl Expr {
                     group_by,
                     filter,
                     body,
+                    result_unit,
                     ..
                 } => {
-                    validate_aggregate_header(*op, var, target_scope, *group_by, body.is_some())?;
+                    validate_aggregate_header(
+                        *op,
+                        var,
+                        target_scope,
+                        *group_by,
+                        body.is_some(),
+                        *result_unit,
+                    )?;
                     stack.extend(
                         body.as_deref()
                             .into_iter()
