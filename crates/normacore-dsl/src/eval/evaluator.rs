@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use normacore_core::{
     ClimateParameterClass as Cpc, EntityId, ExactRational, Jurisdiction as Jur,
-    LifecycleScope as Lc, UnitOfMeasure as Uom,
+    LifecycleScope as Lc, PropertyType, UnitOfMeasure as Uom,
 };
 
 use crate::eval::agg::{eval_agg_slice, eval_grouped_agg, validate_agg_header_rt};
@@ -21,9 +21,11 @@ use crate::eval::value::{EvalBudget, EvalError as Ee, EvalVal as Ev, RuntimeValu
 use crate::ir::limits::sanitize_error_snippet;
 use crate::ir::{
     Expr, MAX_EXPR_DEPTH, MAX_IDENTIFIER_LEN, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES,
-    ProjectContextField as Pcf, SiteContextField as Scf, TableEvalOutcome as Teo,
+    ProjectContextField as Pcf, SiteContextField as Scf, SpatialPredicateKind,
+    TableEvalOutcome as Teo,
 };
 use crate::tables::axis_ops::check_rational_bits;
+use crate::tables::eval::validate_axis_arg_type;
 
 /// Санитизирует и усекает строковый идентификатор перед помещением в `EvalError`.
 fn san(raw: &str) -> String {
@@ -67,14 +69,51 @@ impl ExprEnv<'_> {
     }
 }
 
-/// Вычисляет параметры `Expr::SpatialCall` с проверкой инвариантов, `Err > Missing` и защитой от OOM.
+/// Проверяет инварианты `(quantity, unit)` и битность `RuntimeValue` на границе `EvalContext`.
+fn checked_ctx_rv(v: Ev<Rv>) -> Ev<Rv> {
+    match v {
+        Ev::Ok(rv) => match check_rv_invariants(&rv) {
+            Ok(()) => Ev::Ok(rv),
+            Err(e) => Ev::Err(e),
+        },
+        other => other,
+    }
+}
+
+/// Проверяет результат 3D-оракула `ctx.eval_spatial` на инварианты и контракт `return_type()`.
+fn validate_spatial_return(pred: SpatialPredicateKind, v: Ev<Rv>) -> Ev<Rv> {
+    let v = checked_ctx_rv(v);
+    let Ev::Ok(rv) = v else {
+        return v;
+    };
+    let ok = match pred.return_type() {
+        PropertyType::ScalarBool => matches!(rv, Rv::Bool(_)),
+        PropertyType::ScalarQuantity { quantity, .. } => {
+            matches!(rv, Rv::Quantity { quantity: q, .. } if q == quantity)
+        }
+        _ => false,
+    };
+    if ok {
+        Ev::Ok(rv)
+    } else {
+        Ev::Err(tm_err(
+            "spatial_call",
+            format!("предикат {pred:?} не может вернуть {}", rv.kind_name()),
+        ))
+    }
+}
+
+/// Вычисляет параметры `Expr::SpatialCall` с проверкой лимита, инвариантов, `Err > Missing` и OOM.
 fn eval_spatial_params(
     params: &[(String, Expr)],
     env: ExprEnv<'_>,
     depth: usize,
     budget: &mut EvalBudget,
 ) -> Ev<Vec<(String, Rv)>> {
-    let cap = params.len().min(MAX_SPATIAL_PARAMS).min(budget.remaining());
+    if params.len() > MAX_SPATIAL_PARAMS {
+        return Ev::Err(tm_err("spatial_params", "превышен MAX_SPATIAL_PARAMS"));
+    }
+    let cap = params.len().min(budget.remaining());
     let (mut out, mut miss) = (Vec::with_capacity(cap), false);
     for (k, pe) in params {
         match env.eval(pe, depth, budget) {
@@ -149,18 +188,18 @@ fn eval_expr_inner(expr: &Expr, env: ExprEnv<'_>, depth: usize, budget: &mut Eva
     let (entity, ctx, next) = (env.0, env.2, depth + 1);
     match expr {
         Expr::Literal(lit) => eval_literal(lit).map_or_else(Ev::Err, Ev::Ok),
-        Expr::SelfProp(p) => ctx.get_prop(entity, *p),
+        Expr::SelfProp(p) => checked_ctx_rv(ctx.get_prop(entity, *p)),
         Expr::SelfClass => ctx.entity_class(entity).map(Rv::Class),
         Expr::VarProp { var, prop } => env.1.get(var).map_or_else(
             || Ev::Err(Ee::UnboundVariable(san(var))),
-            |eid| ctx.get_prop(eid, *prop),
+            |eid| checked_ctx_rv(ctx.get_prop(eid, *prop)),
         ),
         Expr::RelatedProp { relation: r, prop } => match ctx.related_entities(entity, *r) {
             Ev::Err(e) => Ev::Err(e),
             Ev::Missing => Ev::Missing,
             Ev::Ok(v) => match *v.as_slice() {
                 [] => Ev::Missing,
-                [t] => ctx.get_prop(t, *prop),
+                [t] => checked_ctx_rv(ctx.get_prop(t, *prop)),
                 _ => Ev::Err(Ee::AmbiguousRelatedEntity {
                     relation: *r,
                     count: v.len(),
@@ -280,7 +319,9 @@ fn eval_expr_inner(expr: &Expr, env: ExprEnv<'_>, depth: usize, budget: &mut Eva
             target_scope: ts,
             params,
         } => match eval_spatial_params(params, env, next, budget) {
-            Ev::Ok(out) => ctx.eval_spatial(entity, *p, *l, ts.as_ref(), &out),
+            Ev::Ok(out) => {
+                validate_spatial_return(*p, ctx.eval_spatial(entity, *p, *l, ts.as_ref(), &out))
+            }
             Ev::Missing => Ev::Missing,
             Ev::Err(e) => Ev::Err(e),
         },
@@ -310,21 +351,44 @@ pub(crate) fn eval_table_call(
     if tbl.axes.len() > MAX_TABLE_AXES {
         return Ev::Err(tm_err("table_axes", "превышен MAX_TABLE_AXES"));
     }
+    let cl = ctx.ontology_closure();
+    let safe_id = || san(&tbl.id);
     let mut cb = |e: &Expr, d, b: &mut EvalBudget| ExprEnv(entity, vars, ctx).eval(e, d, b);
     let mut buf: [Rv; MAX_TABLE_AXES] = std::array::from_fn(|_| Rv::Bool(false));
     let mut miss = false;
-    for (slot, arg) in buf.iter_mut().zip(args) {
+    for (idx, arg) in args.iter().enumerate() {
         match cb(arg, depth, budget) {
             Ev::Err(e) => return Ev::Err(e),
-            Ev::Missing => miss = true,
-            Ev::Ok(v) if !miss => *slot = v,
-            Ev::Ok(_) => {}
+            Ev::Missing => {
+                if !miss {
+                    let tid = safe_id();
+                    for (prev_i, prev_v) in buf[..idx].iter().enumerate() {
+                        if let Err(e) = validate_axis_arg_type(&tid, &tbl.axes[prev_i], prev_v, cl)
+                        {
+                            return Ev::Err(e);
+                        }
+                    }
+                    miss = true;
+                }
+            }
+            Ev::Ok(v) => {
+                if let Err(e) = check_rv_invariants(&v) {
+                    return Ev::Err(e);
+                }
+                if miss {
+                    let tid = safe_id();
+                    if let Err(e) = validate_axis_arg_type(&tid, &tbl.axes[idx], &v, cl) {
+                        return Ev::Err(e);
+                    }
+                } else {
+                    buf[idx] = v;
+                }
+            }
         }
     }
     if miss {
         return Ev::Missing;
     }
-    let cl = ctx.ontology_closure();
     crate::tables::evaluate_table_with_budget(tbl, &buf[..args.len()], cl, &mut cb, depth, budget)
 }
 

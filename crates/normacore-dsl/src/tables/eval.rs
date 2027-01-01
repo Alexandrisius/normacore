@@ -5,7 +5,7 @@ use normacore_core::{ClassId, ExactRational, OntologyClosure};
 use crate::eval::value::{EvalBudget, EvalError as E, EvalVal as V, RuntimeValue as Rv};
 use crate::ir::{
     AxisKey as Key, Expr, InterpolationMode as Mode, LiteralValue as Lit, MAX_EXPR_DEPTH,
-    MAX_TABLE_AXES, SmartTable, TableDomain as Dom, TableEntry, TableEvalOutcome as Out,
+    MAX_TABLE_AXES, SmartTable, TableAxis, TableDomain as Dom, TableEntry, TableEvalOutcome as Out,
 };
 use crate::tables::axis_ops::{
     AnchorAxisKey, axis_arg_to_int, axis_arg_to_rational, entry_axis_coord, in_rational_range,
@@ -102,6 +102,38 @@ pub fn evaluate_table_with_budget(
         V::Err(e) => return V::Err(e),
     };
     ctx.apply_modifiers(base, eval_expr, budget)
+}
+
+/// Проверяет типовую, размерностную и онтологическую совместимость аргумента с осью таблицы.
+///
+/// Возвращает `Err` при нарушении типа/СИ/битности/ролей/`MissingOntologyClosure` (без проверки
+/// `OutOfDomain`), сохраняя доминирование `Err > Missing` в `eval_table_call` (`DRT-Full`).
+pub(crate) fn validate_axis_arg_type(
+    table_id: &str,
+    axis: &TableAxis,
+    arg: &Rv,
+    closure: Option<&OntologyClosure>,
+) -> Result<(), E> {
+    match (&axis.domain, arg) {
+        (Dom::RationalRange { .. }, _) => axis_arg_to_rational(arg, axis).map(|_| ()),
+        (Dom::IntRange { .. }, _) => axis_arg_to_int(arg, axis).map(|_| ()),
+        (Dom::EnumSet { .. }, Rv::Enum(_) | Rv::String(_)) | (Dom::BoolDomain, Rv::Bool(_)) => {
+            Ok(())
+        }
+        (Dom::Ontology(sc), Rv::Class(_)) => {
+            if !sc.required_roles.is_empty() || !sc.excluded_roles.is_empty() {
+                return Err(E::OntologyAxisRolesUnsupported(table_id.to_owned()));
+            }
+            if closure.is_none() {
+                return Err(E::MissingOntologyClosure(table_id.to_owned()));
+            }
+            Ok(())
+        }
+        _ => Err(type_err(
+            "table_domain",
+            format!("ось `{}` не принимает {}", axis.name, arg.kind_name()),
+        )),
+    }
 }
 
 impl TableCtx<'_> {

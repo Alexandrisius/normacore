@@ -106,7 +106,7 @@ pub fn evaluate_rule_with_budget(
                     Ev::Err(_) => return Cv::new(Cs::Indeterminate),
                     Ev::Missing => Ev::Missing,
                     Ev::Ok(Teo::OutOfDomain) => return Cv::new(Cs::NotApplicable),
-                    Ev::Ok(Teo::NotRegulated) => return Cv::new(Cs::Compliant),
+                    Ev::Ok(Teo::NotRegulated) => Ev::Ok(true),
                     Ev::Ok(Teo::Prohibited) => Ev::Ok(false),
                     Ev::Ok(Teo::CrossRef(clause)) => {
                         if cross_depth >= MAX_CROSS_REF_DEPTH {
@@ -220,12 +220,15 @@ fn finalize_verdict(
                 return Cv::new(Cs::NonCompliant);
             }
             let p = rc.ctx.project_context();
+            if budget.consume_units(p.substantiations.len() / 64).is_err() {
+                return Cv::new(Cs::Indeterminate);
+            }
             p.substantiations
                 .iter()
                 .find(|a| {
-                    alternatives.allowed_substantiations.contains(&a.kind)
-                        && a.basis_clause == rc.rule.clause_id
+                    a.basis_clause == rc.rule.clause_id
                         && a.issued_on.is_some_and(|d| d <= p.regulatory_baseline_date)
+                        && alternatives.allowed_substantiations.contains(&a.kind)
                 })
                 .map_or_else(
                     || Cv::new(Cs::NonCompliant),

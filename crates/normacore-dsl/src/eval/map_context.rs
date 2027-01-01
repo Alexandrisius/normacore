@@ -207,14 +207,30 @@ impl MapEvalContext {
             Ag::PerSection => rec.section,
         }
     }
+    /// Проверяет, выступает ли сущность `id` контейнером области `sc` для других сущностей.
+    fn is_container_entity(&self, id: EntityId, sc: Ag) -> bool {
+        self.entities
+            .values()
+            .any(|o| Self::container_field(o, sc) == Some(id))
+    }
     /// Определяет контейнер агрегации сущности (учитывая случай, когда сущность сама — контейнер).
     fn effective_container(&self, id: EntityId, rec: &EntityRecord, sc: Ag) -> Option<EntityId> {
-        Self::container_field(rec, sc).or_else(|| {
-            self.entities
-                .values()
-                .any(|o| Self::container_field(o, sc) == Some(id))
-                .then_some(id)
-        })
+        Self::container_field(rec, sc).or_else(|| self.is_container_entity(id, sc).then_some(id))
+    }
+    /// Проверяет принадлежность подходящей сущности `cid` контейнеру `c` со строгой монотонностью `K_3`.
+    fn entity_in_container(
+        &self,
+        cid: EntityId,
+        rec: &EntityRecord,
+        sc: Ag,
+        c: EntityId,
+    ) -> Ev<bool> {
+        match Self::container_field(rec, sc) {
+            Some(tc) => Ev::Ok(tc == c),
+            None if cid == c => Ev::Ok(true),
+            None if self.is_container_entity(cid, sc) => Ev::Ok(false),
+            None => Ev::Missing,
+        }
     }
 }
 
@@ -296,23 +312,15 @@ impl EvalContext for MapEvalContext {
             if linked.is_empty() {
                 return Ev::Ok(Vec::new());
             }
+            linked
+        } else {
             if sc != Ag::PerFederation {
                 let Some(c) = self.effective_container(id, rec, sc) else {
                     return Ev::Missing;
                 };
                 req_container = Some(c);
             }
-            linked
-        } else if sc == Ag::PerFederation {
             self.entities.keys().copied().collect()
-        } else {
-            let Some(c) = self.effective_container(id, rec, sc) else {
-                return Ev::Missing;
-            };
-            self.entities
-                .iter()
-                .filter_map(|(&k, r)| (Self::container_field(r, sc) == Some(c)).then_some(k))
-                .collect()
         };
         cands.sort_unstable();
         cands.dedup();
@@ -320,17 +328,27 @@ impl EvalContext for MapEvalContext {
         for cid in cands {
             match self.matches_subject_scope(cid, target) {
                 Ev::Ok(true) => {
-                    if let Some(c) = req_container {
-                        let Some(target_rec) = self.entities.get(&cid) else {
+                    if sc == Ag::PerFederation {
+                        matched.push(cid);
+                        continue;
+                    }
+                    let c = if let Some(c) = req_container {
+                        c
+                    } else {
+                        let Some(c) = self.effective_container(id, rec, sc) else {
                             return Ev::Missing;
                         };
-                        match Self::container_field(target_rec, sc) {
-                            Some(tc) if tc == c => matched.push(cid),
-                            Some(_) => {}
-                            None => return Ev::Missing,
-                        }
-                    } else {
-                        matched.push(cid);
+                        req_container = Some(c);
+                        c
+                    };
+                    let Some(target_rec) = self.entities.get(&cid) else {
+                        return Ev::Missing;
+                    };
+                    match self.entity_in_container(cid, target_rec, sc, c) {
+                        Ev::Ok(true) => matched.push(cid),
+                        Ev::Ok(false) => {}
+                        Ev::Missing => return Ev::Missing,
+                        Ev::Err(e) => return Ev::Err(e),
                     }
                 }
                 Ev::Ok(false) => {}

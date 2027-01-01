@@ -43,6 +43,10 @@ pub(crate) fn validate_agg_header_rt(
 }
 
 /// Вычисляет групповой логический агрегат `All`/`Any` с `group_by` в строгой алгебре `K_3 + Err`.
+///
+/// Для `Any + group_by` используется семантика открытого 3-tag домена ключей `DRT-Full`
+/// (без предположения конечности домена вроде 2-значного `ScalarBool`), что должно
+/// тождественно воспроизводиться SMT-кодером `normacore-formal` (инвариант I9).
 pub(crate) fn eval_grouped_agg(
     (op, var, filter, body): AggSpec<'_>,
     gp: PropId,

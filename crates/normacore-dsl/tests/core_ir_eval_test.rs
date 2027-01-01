@@ -6293,7 +6293,7 @@ fn spatial_call_checks_param_invariants_and_budget_cap() {
     ctx.set_spatial_result(
         EntityId(1),
         SpatialPredicateKind::EgressExitDispersal,
-        EvalVal::Ok(RuntimeValue::Bool(true)),
+        EvalVal::Ok(RuntimeValue::quantity(rat(15), UnitOfMeasure::Meter)),
     );
 
     // Даже после `Missing` в первом параметре повреждённый второй параметр обязан вернуть `Err`.
@@ -6611,6 +6611,490 @@ fn binary_and_in_range_short_circuit_left_err_and_same_unit_fast_path() {
     assert_eq!(
         evaluate_expr(&in_set_big, EntityId(1), &ctx),
         EvalVal::Ok(RuntimeValue::Bool(true))
+    );
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn map_context_container_scope_monotonic_k3_missing_target_and_lazy_via() {
+    let mut ctx = base_ctx();
+    let (c_room, c_door, c_wall, c_storey) = (ClassId(1), ClassId(2), ClassId(3), ClassId(4));
+    let rel = RelationId(15);
+    let p_w = PropId(1);
+    let s1 = EntityId(100);
+
+    // 1. `via: None, PerStorey`: `Door2` подходит под `target_scope`, но `storey == None` → `Missing`!
+    ctx.insert_entity(s1, EntityRecord::new(c_storey));
+    let mut room = EntityRecord::new(c_room);
+    room.storey = Some(s1);
+    ctx.insert_entity(EntityId(1), room);
+    let mut d1 = EntityRecord::new(c_door)
+        .with_prop(p_w, RuntimeValue::quantity(rat(1), UnitOfMeasure::Meter));
+    d1.storey = Some(s1);
+    ctx.insert_entity(EntityId(10), d1);
+    // `Door2` без этажа и с узкой шириной 0.5 м: НЕ должна молча отбрасываться!
+    ctx.insert_entity(
+        EntityId(11),
+        EntityRecord::new(c_door).with_prop(
+            p_w,
+            RuntimeValue::quantity(frac(1, 2), UnitOfMeasure::Meter),
+        ),
+    );
+    let all_doors_ok = Expr::Aggregate {
+        op: AggregateOp::All,
+        var: "d".into(),
+        target_scope: OntologyScope::for_class(c_door),
+        via_relation: None,
+        agg_scope: AggregationScope::PerStorey,
+        group_by: None,
+        filter: None,
+        body: Some(Box::new(bin(
+            BinaryOp::Ge,
+            Expr::VarProp {
+                var: "d".into(),
+                prop: p_w,
+            },
+            lit_qty(frac(4, 5), UnitOfMeasure::Meter),
+        ))),
+        result_unit: None,
+    };
+    assert_eq!(
+        evaluate_expr(&all_doors_ok, EntityId(1), &ctx),
+        EvalVal::Missing
+    );
+    // Дозаполнение `Door2.storey = Some(s1)` монотонно переводит `Missing -> Ok(false)`.
+    ctx.entities.get_mut(&EntityId(11)).expect("d2").storey = Some(s1);
+    assert_eq!(
+        evaluate_expr(&all_doors_ok, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Bool(false))
+    );
+
+    // 2. `via: Some(rel)` при `self.storey == None` и связанной стене (не подходит под `Door`) → `Ok([])`.
+    ctx.insert_entity(EntityId(20), EntityRecord::new(c_wall));
+    ctx.insert_entity(
+        EntityId(2),
+        EntityRecord::new(c_room).with_relation(rel, vec![EntityId(20)]),
+    );
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(2),
+            &OntologyScope::for_class(c_door),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Ok(vec![])
+    );
+
+    // 3. `via: Some(rel)` к самому контейнеру `s1` (`cid == c` с `storey == None`) включается в выборку.
+    ctx.entities
+        .get_mut(&EntityId(1))
+        .expect("room")
+        .relations
+        .insert(rel, vec![s1]);
+    assert_eq!(
+        ctx.aggregate_entities(
+            EntityId(1),
+            &OntologyScope::for_class(c_storey),
+            Some(rel),
+            AggregationScope::PerStorey
+        ),
+        EvalVal::Ok(vec![s1])
+    );
+}
+
+#[test]
+fn eval_context_boundary_checks_rv_invariants_and_spatial_return_type() {
+    let mut ctx = base_ctx();
+    let (c_item, rel) = (ClassId(1), RelationId(7));
+    let (p_bad_unit, p_huge) = (PropId(1), PropId(2));
+    ctx.insert_entity(
+        EntityId(1),
+        EntityRecord::new(c_item)
+            .with_prop(
+                p_bad_unit,
+                RuntimeValue::Quantity {
+                    value: rat(1),
+                    quantity: PhysicalQuantity::Length,
+                    unit: UnitOfMeasure::Second,
+                },
+            )
+            .with_prop(p_huge, RuntimeValue::Rational(pow2_rational(16_400)))
+            .with_relation(rel, vec![EntityId(1)]),
+    );
+
+    // `SelfProp`, `VarProp`, `RelatedProp` обязаны валидировать `RuntimeValue` прямо на границе!
+    assert!(matches!(
+        evaluate_expr(&Expr::SelfProp(p_bad_unit), EntityId(1), &ctx),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities { .. }))
+    ));
+    assert!(matches!(
+        evaluate_expr(&Expr::SelfProp(p_huge), EntityId(1), &ctx),
+        EvalVal::Err(EvalError::RationalBitLimitExceeded { .. })
+    ));
+    let mut vars = HashMap::new();
+    vars.insert("v".into(), EntityId(1));
+    assert!(matches!(
+        evaluate_expr_with_vars(
+            &Expr::VarProp {
+                var: "v".into(),
+                prop: p_bad_unit,
+            },
+            EntityId(1),
+            &vars,
+            &ctx,
+            1
+        ),
+        EvalVal::Err(EvalError::Unit(_))
+    ));
+    assert!(matches!(
+        evaluate_expr(
+            &Expr::RelatedProp {
+                relation: rel,
+                prop: p_bad_unit,
+            },
+            EntityId(1),
+            &ctx
+        ),
+        EvalVal::Err(EvalError::Unit(_))
+    ));
+    // В паре с `Missing` ошибка на границе `SelfProp` доминирует (`Err > Missing`).
+    assert!(matches!(
+        evaluate_expr(
+            &bin(
+                BinaryOp::Add,
+                Expr::SelfProp(PropId(999)),
+                Expr::SelfProp(p_bad_unit),
+            ),
+            EntityId(1),
+            &ctx
+        ),
+        EvalVal::Err(EvalError::Unit(_))
+    ));
+
+    // Контракт `SpatialPredicateKind::return_type()`: `ClearDistance` требует `Length`, `Intersects` — `Bool`.
+    let sp_dist = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::ClearDistance,
+        locality: SpatialLocality::LocalTile { halo_mm: 500 },
+        target_scope: None,
+        params: vec![],
+    };
+    for bad in [
+        RuntimeValue::Bool(true),
+        RuntimeValue::quantity(rat(3), UnitOfMeasure::Kilogram),
+        RuntimeValue::Quantity {
+            value: rat(3),
+            quantity: PhysicalQuantity::Length,
+            unit: UnitOfMeasure::Second,
+        },
+        RuntimeValue::quantity(pow2_rational(16_400), UnitOfMeasure::Meter),
+    ] {
+        ctx.set_spatial_result(
+            EntityId(1),
+            SpatialPredicateKind::ClearDistance,
+            EvalVal::Ok(bad),
+        );
+        assert!(evaluate_expr(&sp_dist, EntityId(1), &ctx).is_err());
+    }
+    ctx.set_spatial_result(
+        EntityId(1),
+        SpatialPredicateKind::ClearDistance,
+        EvalVal::Ok(RuntimeValue::quantity(rat(1500), UnitOfMeasure::Millimeter)),
+    );
+    assert_eq!(
+        evaluate_expr(&sp_dist, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::quantity(rat(1500), UnitOfMeasure::Millimeter))
+    );
+
+    let sp_inter = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::Intersects,
+        locality: SpatialLocality::LocalTile { halo_mm: 500 },
+        target_scope: None,
+        params: vec![],
+    };
+    ctx.set_spatial_result(
+        EntityId(1),
+        SpatialPredicateKind::Intersects,
+        EvalVal::Ok(RuntimeValue::Int(1)),
+    );
+    assert!(matches!(
+        evaluate_expr(&sp_inter, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch {
+            op: "spatial_call",
+            ..
+        })
+    ));
+    ctx.set_spatial_result(
+        EntityId(1),
+        SpatialPredicateKind::Intersects,
+        EvalVal::Ok(RuntimeValue::Bool(false)),
+    );
+    assert_eq!(
+        evaluate_expr(&sp_inter, EntityId(1), &ctx),
+        EvalVal::Ok(RuntimeValue::Bool(false))
+    );
+
+    // Превышение `MAX_SPATIAL_PARAMS` отклоняется Fail-Closed до выделения памяти.
+    let too_many_params = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::Intersects,
+        locality: SpatialLocality::LocalTile { halo_mm: 500 },
+        target_scope: None,
+        params: (0..33)
+            .map(|i| (format!("p{i}"), Expr::Literal(LiteralValue::Int(1))))
+            .collect(),
+    };
+    assert!(matches!(
+        evaluate_expr(&too_many_params, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch {
+            op: "spatial_params",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn eval_table_call_err_dominates_missing_for_axis_type_and_ontology() {
+    let mut ctx = base_ctx();
+    let tbl_len = SmartTable {
+        id: "t_len_len".into(),
+        source_span: "Тест".into(),
+        axes: vec![
+            TableAxis {
+                name: "x".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::RationalRange {
+                    min: rat(0),
+                    max: rat(10),
+                    inclusive_min: true,
+                    inclusive_max: true,
+                },
+                unit: Some(UnitOfMeasure::Meter),
+            },
+            TableAxis {
+                name: "y".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::IntRange { min: 1, max: 5 },
+                unit: None,
+            },
+        ],
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        interpolation: InterpolationMode::ExactMatch,
+        entries: vec![TableEntry {
+            keys: vec![
+                AxisKey::Exact(LiteralValue::Quantity {
+                    value: rat(1),
+                    quantity: PhysicalQuantity::Length,
+                    unit: UnitOfMeasure::Meter,
+                }),
+                AxisKey::Exact(LiteralValue::Int(1)),
+            ],
+            cell: CellValue::Value(LiteralValue::Int(10)),
+        }],
+        modifiers: vec![],
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+    ctx.insert_table(tbl_len);
+
+    // `[Missing, Bool(true)]` и `[Bool(true), Missing]` обязаны вернуть `Err`, не `Missing` (`DRT-Full`).
+    let miss_bad = Expr::TableLookup {
+        table_id: "t_len_len".into(),
+        args: vec![
+            Expr::SelfProp(PropId(999)),
+            Expr::Literal(LiteralValue::Bool(true)),
+        ],
+    };
+    assert!(matches!(
+        evaluate_expr(&miss_bad, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch { .. })
+    ));
+    let bad_miss = Expr::TableLookup {
+        table_id: "t_len_len".into(),
+        args: vec![
+            Expr::Literal(LiteralValue::Bool(true)),
+            Expr::SelfProp(PropId(999)),
+        ],
+    };
+    assert!(matches!(
+        evaluate_expr(&bad_miss, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::TypeMismatch { .. })
+    ));
+    // Несовместимая единица СИ на оси 0 с `Missing` на оси 1 → `UnitError`.
+    let bad_unit_miss = Expr::TableLookup {
+        table_id: "t_len_len".into(),
+        args: vec![
+            lit_qty(rat(2), UnitOfMeasure::Kilogram),
+            Expr::SelfProp(PropId(999)),
+        ],
+    };
+    assert!(matches!(
+        evaluate_expr(&bad_unit_miss, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::Unit(_))
+    ));
+    // Валидный по типу аргумент вне домена (`999`) при `Missing` на другой оси остаётся `Missing` (не `Err`).
+    let miss_ood = Expr::TableLookup {
+        table_id: "t_len_len".into(),
+        args: vec![
+            Expr::SelfProp(PropId(999)),
+            Expr::Literal(LiteralValue::Int(999)),
+        ],
+    };
+    assert_eq!(
+        evaluate_expr(&miss_ood, EntityId(1), &ctx),
+        EvalVal::Missing
+    );
+
+    // `Ontology`-ось без `OntologyClosure` при `Missing` на 2-й оси → `MissingOntologyClosure`.
+    let tbl_ont = SmartTable {
+        id: "t_ont_int".into(),
+        source_span: "Тест".into(),
+        axes: vec![
+            TableAxis {
+                name: "cls".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::Ontology(OntologyScope::for_class(ClassId(1))),
+                unit: None,
+            },
+            TableAxis {
+                name: "k".into(),
+                match_mode: AxisMatchMode::Exact,
+                domain: TableDomain::IntRange { min: 1, max: 5 },
+                unit: None,
+            },
+        ],
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        interpolation: InterpolationMode::ExactMatch,
+        entries: vec![],
+        modifiers: vec![],
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+    ctx.insert_table(tbl_ont);
+    let ont_miss = Expr::TableLookup {
+        table_id: "t_ont_int".into(),
+        args: vec![
+            Expr::Literal(LiteralValue::Class(ClassId(1))),
+            Expr::SelfProp(PropId(999)),
+        ],
+    };
+    assert_eq!(
+        evaluate_expr(&ont_miss, EntityId(1), &ctx),
+        EvalVal::Err(EvalError::MissingOntologyClosure("t_ont_int".into()))
+    );
+}
+
+#[test]
+fn table_check_not_regulated_runs_alternatives_and_substantiation_budget() {
+    let mut ctx = base_ctx();
+    let cls = ClassId(1);
+    ctx.insert_entity(EntityId(1), EntityRecord::new(cls));
+    let tbl_nn = SmartTable {
+        id: "t_nn_alt".into(),
+        source_span: "Тест".into(),
+        axes: vec![TableAxis {
+            name: "k".into(),
+            match_mode: AxisMatchMode::Exact,
+            domain: TableDomain::IntRange { min: 1, max: 2 },
+            unit: None,
+        }],
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        interpolation: InterpolationMode::ExactMatch,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::NotRegulated,
+        }],
+        modifiers: vec![],
+        modifier_policy: ModifierPolicy::Cumulative,
+    };
+    ctx.insert_table(tbl_nn);
+
+    let div0 = bin(
+        BinaryOp::Div,
+        Expr::Literal(LiteralValue::Int(1)),
+        Expr::Literal(LiteralValue::Int(0)),
+    );
+    // `NotRegulated` (`Ok(true)`) + альтернатива с `Err` → `Indeterminate` (`DRT-Full`).
+    let rule_nn_err = make_rule(
+        "r_nn_err",
+        "1.1",
+        DeonticModality::Must,
+        cls,
+        Jurisdiction::By,
+        RuleBody::TableCheck {
+            table_id: "t_nn_alt".into(),
+            args: vec![Expr::Literal(LiteralValue::Int(1))],
+            target_expr: Expr::Literal(LiteralValue::Int(0)),
+            cmp: TableCmpOp::Ge,
+            alternatives: AlternativeCompliance {
+                branches: vec![bin(BinaryOp::Eq, div0, Expr::Literal(LiteralValue::Int(1)))],
+                allowed_substantiations: vec![],
+            },
+        },
+    );
+    assert_eq!(
+        evaluate_rule(&rule_nn_err, EntityId(1), &ctx).status,
+        ComplianceStatus::Indeterminate
+    );
+
+    // `NotRegulated` с `Missing`-альтернативой и модальностью `MustNot`/`May` остаётся `Compliant`.
+    for modality in [
+        DeonticModality::Must,
+        DeonticModality::MustNot,
+        DeonticModality::May,
+    ] {
+        let rule_nn_ok = make_rule(
+            "r_nn_ok",
+            "1.1",
+            modality,
+            cls,
+            Jurisdiction::By,
+            RuleBody::TableCheck {
+                table_id: "t_nn_alt".into(),
+                args: vec![Expr::Literal(LiteralValue::Int(1))],
+                target_expr: Expr::Literal(LiteralValue::Int(0)),
+                cmp: TableCmpOp::Ge,
+                alternatives: AlternativeCompliance {
+                    branches: vec![Expr::SelfProp(PropId(999))],
+                    allowed_substantiations: vec![],
+                },
+            },
+        );
+        assert_eq!(
+            evaluate_rule(&rule_nn_ok, EntityId(1), &ctx).status,
+            ComplianceStatus::Compliant
+        );
+    }
+
+    // Большой список `substantiations` списывает `EvalBudget` (`len / 64`).
+    let mut proj = sample_project(Jurisdiction::By);
+    proj.substantiations = (0..512)
+        .map(|i| SubstantiationRef {
+            kind: SubstantiationKind::FireRiskCalculation,
+            artifact_id: format!("DOC-{i}"),
+            basis_clause: "OTHER".into(),
+            issued_on: Some(date(2024, 1, 1)),
+        })
+        .collect();
+    let mut ctx_sub = MapEvalContext::new(proj, empty_site());
+    ctx_sub.insert_entity(EntityId(1), EntityRecord::new(cls));
+    let rule_fail = make_rule(
+        "r_sub_budget",
+        "9.9",
+        DeonticModality::Must,
+        cls,
+        Jurisdiction::By,
+        RuleBody::Assertion {
+            target: Expr::Literal(LiteralValue::Bool(false)),
+            alternatives: AlternativeCompliance {
+                branches: vec![],
+                allowed_substantiations: vec![SubstantiationKind::FireRiskCalculation],
+            },
+        },
+    );
+    let mut b = EvalBudget::new(6);
+    assert_eq!(
+        evaluate_rule_with_budget(&rule_fail, EntityId(1), &ctx_sub, 0, &mut b).status,
+        ComplianceStatus::Indeterminate
     );
 }
 
