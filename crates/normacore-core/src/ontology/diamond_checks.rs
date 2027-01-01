@@ -20,6 +20,17 @@ use crate::ontology::types::{ClassDefinition, ClassPropertyBinding};
 const MAX_DIAMOND_ISSUES: usize = 4_096;
 /// Лимит сканирований кандидатов после обнаружения ≥ 1 конфликта (защита от `CPU` `DoS`).
 const MAX_DIAMOND_SCANS: usize = 250_000;
+/// Максимум записей в кэше `strict_below` (защита от `OOM` при уникальных наборах владельцев).
+const MAX_STRICT_CACHE_ENTRIES: usize = 64;
+/// Максимум суммарных битмапов в кэше `strict_below` (жёсткий потолок памяти).
+const MAX_STRICT_CACHE_BITMAPS: usize = 4_096;
+
+/// Ограниченный кэш предвычисленных `strict_below` по каноническому набору владельцев свойства.
+#[derive(Default)]
+struct StrictBelowCache {
+    entries: HashMap<Vec<u32>, HashMap<u32, RoaringBitmap>>,
+    total_bitmaps: usize,
+}
 
 /// Проверяет, различаются ли две привязки свойства по значению по умолчанию или сужению типа.
 fn bindings_conflict(a: &ClassPropertyBinding, b: &ClassPropertyBinding) -> bool {
@@ -112,7 +123,7 @@ pub(super) fn check_diamond_conflicts(
     }
 
     let mut found: Vec<(ClassId, PropId)> = Vec::new();
-    let mut strict_cache: HashMap<Vec<u32>, HashMap<u32, RoaringBitmap>> = HashMap::new();
+    let mut strict_cache = StrictBelowCache::default();
     let mut scans = 0usize;
     for (prop_id, owners) in props {
         if emitted >= MAX_DIAMOND_ISSUES || (emitted >= 1 && scans >= MAX_DIAMOND_SCANS) {
@@ -149,7 +160,7 @@ fn check_single_prop_diamonds(
     owners: &[(ClassId, &ClassPropertyBinding)],
     join_nodes: &RoaringBitmap,
     self_conflicted: &HashSet<(ClassId, PropId)>,
-    strict_cache: &mut HashMap<Vec<u32>, HashMap<u32, RoaringBitmap>>,
+    strict_cache: &mut StrictBelowCache,
     found: &mut Vec<(ClassId, PropId)>,
     emitted: &mut usize,
     scans: &mut usize,
@@ -159,9 +170,9 @@ fn check_single_prop_diamonds(
         owners_bm.insert(cid.0);
     }
 
-    // Подсчитываем точное число пар строгого перекрытия `(s, s')` для выбора оптимального пути.
-    let mut desc_with_sub = RoaringBitmap::new();
+    // Подсчитываем точное число пар строгого перекрытия `(s, s')` без лишних аллокаций `desc_with_sub`.
     let mut override_pairs = 0u64;
+    let mut owners_with_sub: Vec<ClassId> = Vec::new();
     for &(cid, _) in owners {
         let Some(desc) = closure.descendants_of(cid) else {
             continue;
@@ -172,24 +183,41 @@ fn check_single_prop_diamonds(
         let strict_cnt = desc.intersection_len(&owners_bm).saturating_sub(eq_len);
         if strict_cnt > 0 {
             override_pairs = override_pairs.saturating_add(strict_cnt);
-            desc_with_sub |= desc;
+            owners_with_sub.push(cid);
         }
     }
 
-    // Прямой путь при малом `override_pairs` (например, `Root -> Bot` = 1 операция на 50K узлах),
-    // иначе — кэшируемый по набору владельцев обратный ДП по конденсированному подграфу.
-    let direct_strict: HashMap<u32, RoaringBitmap>;
+    // Выбираем минимальный по стоимости путь (`direct` vs ограниченный кэшируемый `DP`).
+    let local_strict: HashMap<u32, RoaringBitmap>;
     let strict_below: &HashMap<u32, RoaringBitmap> = if override_pairs == 0 {
-        direct_strict = HashMap::new();
-        &direct_strict
+        local_strict = HashMap::new();
+        &local_strict
     } else if override_pairs <= (owners.len() as u64).saturating_mul(4) {
-        direct_strict = compute_strict_below_direct(closure, owners, &owners_bm);
-        &direct_strict
+        local_strict = compute_strict_below_direct(closure, owners, &owners_bm);
+        &local_strict
     } else {
         let owners_key: Vec<u32> = owners_bm.iter().collect();
-        strict_cache.entry(owners_key).or_insert_with(|| {
-            compute_strict_below(graph, closure, owners, &owners_bm, &desc_with_sub)
-        })
+        if let Some(cached) = strict_cache.entries.get(&owners_key) {
+            cached
+        } else {
+            let sub_nodes = build_override_subgraph(closure, owners, &owners_with_sub);
+            if override_pairs <= sub_nodes.len() {
+                local_strict = compute_strict_below_direct(closure, owners, &owners_bm);
+                &local_strict
+            } else {
+                let computed = compute_strict_below(graph, closure, &owners_bm, &sub_nodes);
+                let fits = strict_cache.entries.len() < MAX_STRICT_CACHE_ENTRIES
+                    && strict_cache.total_bitmaps.saturating_add(computed.len())
+                        <= MAX_STRICT_CACHE_BITMAPS;
+                if fits {
+                    strict_cache.total_bitmaps += computed.len();
+                    strict_cache.entries.entry(owners_key).or_insert(computed)
+                } else {
+                    local_strict = computed;
+                    &local_strict
+                }
+            }
+        }
     };
 
     // Объединяем живые области `live(s, p)` за $O(1)$ по ключу `(default_value, override_type)` (`SipHash`).
@@ -298,31 +326,42 @@ fn compute_strict_below_direct(
     strict_below
 }
 
-/// Обратным ДП по конденсированному подграфу между предками- и потомками-владельцами
-/// вычисляет для каждого `rep` объединение `desc(s')` всех строгих потомков-владельцев `s' ≺ rep`.
-fn compute_strict_below(
-    graph: &OntologyGraph,
+/// Строит битмап узлов подграфа между перекрываемыми и перекрывающими владельцами.
+fn build_override_subgraph(
     closure: &OntologyClosure,
     owners: &[(ClassId, &ClassPropertyBinding)],
-    owners_bm: &RoaringBitmap,
-    desc_with_sub: &RoaringBitmap,
-) -> HashMap<u32, RoaringBitmap> {
-    // В подграф `sub_nodes` входят только узлы, лежащие на путях от перекрываемых владельцев к перекрывающим.
+    owners_with_sub: &[ClassId],
+) -> RoaringBitmap {
+    let mut desc_with_sub = RoaringBitmap::new();
+    for &cid in owners_with_sub {
+        if let Some(d) = closure.descendants_of(cid) {
+            desc_with_sub |= d;
+        }
+    }
     let mut anc_union = RoaringBitmap::new();
     for &(cid, _) in owners {
         if let Some(anc) = closure.ancestors_of(cid) {
             anc_union |= anc;
         }
     }
-    let sub_nodes = &anc_union & desc_with_sub;
+    &anc_union & &desc_with_sub
+}
 
+/// Обратным ДП по конденсированному подграфу `sub_nodes` вычисляет для каждого `rep`
+/// объединение `desc(s')` всех строгих потомков-владельцев `s' ≺ rep`.
+fn compute_strict_below(
+    graph: &OntologyGraph,
+    closure: &OntologyClosure,
+    owners_bm: &RoaringBitmap,
+    sub_nodes: &RoaringBitmap,
+) -> HashMap<u32, RoaringBitmap> {
     // Конденсируем узлы `sub_nodes` по `equiv_rep` и строим рёбра `parent_rep -> child_rep`.
     let mut reps: Vec<(u64, u32)> = Vec::new();
     let mut rep_seen: HashSet<u32> = HashSet::new();
     let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut has_owner_in_rep: HashSet<u32> = HashSet::new();
 
-    for raw in &sub_nodes {
+    for raw in sub_nodes {
         let cid = ClassId(raw);
         let rep = equiv_rep(closure, cid);
         if owners_bm.contains(raw) {
@@ -363,18 +402,14 @@ fn compute_strict_below(
             }
         }
         if has_owner_in_rep.contains(&rep) {
-            let mut all = if strict.is_empty() {
-                RoaringBitmap::new()
-            } else {
-                let copy = strict.clone();
+            if !strict.is_empty() {
                 strict_below.insert(rep, strict);
-                copy
-            };
-            if let Some(d) = closure.descendants_of(ClassId(rep)) {
-                all |= d;
             }
-            if !all.is_empty() {
-                all_below.insert(rep, all);
+            // Любой строгий потомок уже входит в `desc(rep)`, поэтому `strict | desc(rep) == desc(rep)`.
+            if let Some(d) = closure.descendants_of(ClassId(rep))
+                && !d.is_empty()
+            {
+                all_below.insert(rep, d.clone());
             }
         } else if !strict.is_empty() {
             all_below.insert(rep, strict);

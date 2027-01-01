@@ -37,8 +37,9 @@ pub(super) fn is_class_root_in(
     let mut checked = 0usize;
     if let Some(eq_bm) = closure.equiv_group_of(cid) {
         for raw in eq_bm {
+            checked = checked.saturating_add(1);
             let Some(m) = graph.class(ClassId(raw)) else {
-                return (false, checked.max(1));
+                return (false, checked);
             };
             for e in &m.parents {
                 checked = checked.saturating_add(1);
