@@ -117,4 +117,22 @@ fn property_type_fire_rating_validates_and_roundtrips_owl() {
         imported.property(pid).expect("свойство").value_type,
         PropertyType::FireRating
     );
+
+    // Негативный тест TBoxValidator: `default_value` типа `Int(60)` несовместим с `FireRating`.
+    graph
+        .bind_class_property(
+            wall_id,
+            ClassPropertyBinding {
+                prop_id: pid,
+                required: false,
+                default_value: Some(PropertyValue::Int(60)),
+                override_type_constraint: Some(PropertyType::FireRating),
+            },
+        )
+        .expect("привязка с неверным типом default_value");
+    let bad_report = TBoxValidator::validate(&graph);
+    assert!(
+        !bad_report.is_valid,
+        "несовместимый default_value Int(60) для PropertyType::FireRating обязан отклоняться"
+    );
 }

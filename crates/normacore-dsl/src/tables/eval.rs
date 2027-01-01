@@ -97,8 +97,9 @@ pub fn evaluate_table_with_budget(
     };
     let norm = &norm_buf[..norm_len];
     let base = match ctx.eval_base(norm, eval_expr, budget) {
-        V::Ok(v) => v,
-        other => return other,
+        V::Ok(v) => Some(v),
+        V::Missing => None,
+        V::Err(e) => return V::Err(e),
     };
     ctx.apply_modifiers(base, eval_expr, budget)
 }

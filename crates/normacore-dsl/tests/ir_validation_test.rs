@@ -6,12 +6,13 @@ use normacore_core::{
     RoundMode, UnitOfMeasure,
 };
 use normacore_dsl::{
-    AxisKey, AxisMatchMode, BinaryOp, BonusDirection, CellValue, DecidabilityProfile, EvalError,
-    EvalVal, Expr, InterpolationMode, IrValidationError, LiteralValue, MAX_EXPR_DEPTH,
-    MAX_EXPR_NODES, MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS, MAX_SOURCE_BYTES, MAX_TABLE_AXES,
-    ModifierOp, ModifierPolicy, ProjectContextField, RuntimeValue, SimplicialDiagonal,
-    SiteContextField, SmartTable, SpatialPredicateKind, TableAxis, TableDomain, TableEntry,
-    TableModifier, UnaryOp, eval_and, eval_implies, eval_not, eval_or,
+    AggregateOp, AggregationScope, AxisKey, AxisMatchMode, BinaryOp, BonusDirection, CellValue,
+    DecidabilityProfile, EvalError, EvalVal, Expr, InterpolationMode, IrValidationError,
+    LiteralValue, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS,
+    MAX_SOURCE_BYTES, MAX_TABLE_AXES, MAX_TEXT_FIELD_LEN, ModifierOp, ModifierPolicy,
+    ProjectContextField, RuntimeValue, SimplicialDiagonal, SiteContextField, SmartTable,
+    SpatialLocality, SpatialPredicateKind, TableAxis, TableDomain, TableEntry, TableModifier,
+    UnaryOp, eval_and, eval_implies, eval_not, eval_or,
 };
 use proptest::prelude::*;
 
@@ -357,6 +358,180 @@ fn smart_table_validates_output_types_axis_keys_cells_modifiers_and_bounded_json
         }
         other => panic!("ожидался санитизированный JsonParse, получено {other:?}"),
     }
+}
+
+#[test]
+fn wave3_hardening_schemas_aggregate_duplicates_text_limits_and_table_contracts() {
+    // 1. JSON Schema `Expr` и `SmartTable` генерируются чисто без утечек `Raw*`.
+    let expr_schema = serde_json::to_string(&schemars::schema_for!(Expr)).expect("schema Expr");
+    assert!(!expr_schema.contains("RawExpr"));
+    let tbl_schema =
+        serde_json::to_string(&schemars::schema_for!(SmartTable)).expect("schema SmartTable");
+    assert!(!tbl_schema.contains("RawSmartTable"));
+
+    // 2. `Expr::from_json_slice_bounded` режет `> MAX_SOURCE_BYTES` и санитизирует ошибки.
+    assert!(matches!(
+        Expr::from_json_slice_bounded(&vec![b' '; MAX_SOURCE_BYTES + 1]),
+        Err(IrValidationError::SourceTooLarge { .. })
+    ));
+    let bad_expr_json = format!("{{\"bad\":\"{}\n\r\"}}", "q".repeat(1_200));
+    match Expr::from_json_slice_bounded(bad_expr_json.as_bytes()) {
+        Err(IrValidationError::JsonParse(msg)) => {
+            assert!(msg.len() <= MAX_IDENTIFIER_LEN);
+            assert!(!msg.chars().any(char::is_control));
+        }
+        other => panic!("ожидался санитизированный JsonParse, получено {other:?}"),
+    }
+
+    // 3. Негативные тесты `validate_aggregate_header` и дубликаты `SpatialCall.params`.
+    let sum_no_body = Expr::Aggregate {
+        op: AggregateOp::Sum,
+        var: "item".to_owned(),
+        target_scope: OntologyScope::for_class(ClassId(1)),
+        via_relation: None,
+        agg_scope: AggregationScope::PerSpace,
+        group_by: None,
+        filter: None,
+        body: None,
+        result_unit: None,
+    };
+    assert!(matches!(
+        sum_no_body.validate(),
+        Err(IrValidationError::InvalidExpr(_))
+    ));
+    let count_with_group = Expr::Aggregate {
+        op: AggregateOp::Count,
+        var: "item".to_owned(),
+        target_scope: OntologyScope::for_class(ClassId(1)),
+        via_relation: None,
+        agg_scope: AggregationScope::PerSpace,
+        group_by: Some(PropId(1)),
+        filter: None,
+        body: None,
+        result_unit: None,
+    };
+    assert!(matches!(
+        count_with_group.validate(),
+        Err(IrValidationError::InvalidExpr(_))
+    ));
+    let dup_spatial = Expr::SpatialCall {
+        predicate: SpatialPredicateKind::DoorSwingClearance,
+        locality: SpatialLocality::LocalTile { halo_mm: 500 },
+        target_scope: None,
+        params: vec![
+            ("w".to_owned(), Expr::Literal(LiteralValue::Int(1))),
+            ("w".to_owned(), Expr::Literal(LiteralValue::Int(2))),
+        ],
+    };
+    assert!(matches!(
+        dup_spatial.validate(),
+        Err(IrValidationError::DuplicateId {
+            kind: "spatial_call.param",
+            ..
+        })
+    ));
+
+    // 4. `CellValue::validate()` отклоняет пустой/CRLF `CrossRef` синхронно с `SmartTable::validate()`.
+    assert!(matches!(
+        CellValue::CrossRef("5.1\n".to_owned()).validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "cell.cross_ref"
+        })
+    ));
+    assert!(matches!(
+        LiteralValue::String("x".repeat(MAX_TEXT_FIELD_LEN + 1)).validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "literal.string"
+        })
+    ));
+
+    // 5. Дубликат имени оси, `source_span` с CRLF, `Interpolate` на `ScalarBool`, `Range` на `BoolDomain`,
+    //    `Exact` с `AxisKey::IntRange`, дробный `Quantity` ключ на `IntRange`, `Formula`/`BestOf` на `Range`.
+    let mut dup_axis = sample_table();
+    dup_axis.axes.push(dup_axis.axes[0].clone());
+    dup_axis.entries[0]
+        .keys
+        .push(AxisKey::Exact(LiteralValue::Int(1)));
+    assert!(matches!(
+        dup_axis.validate(),
+        Err(IrValidationError::DuplicateId {
+            kind: "table_axis",
+            ..
+        })
+    ));
+
+    let mut bad_span = sample_table();
+    bad_span.source_span = "Табл.\n1".to_owned();
+    assert!(matches!(
+        bad_span.validate(),
+        Err(IrValidationError::InvalidIdentifier {
+            kind: "table.source_span"
+        })
+    ));
+
+    let mut bool_interp = sample_table();
+    bool_interp.output_type = PropertyType::ScalarBool;
+    bool_interp.axes[0].match_mode = AxisMatchMode::Interpolate;
+    bool_interp.interpolation = InterpolationMode::Interpolate1D { axis: 0 };
+    bool_interp.entries[0].cell = CellValue::Value(LiteralValue::Bool(true));
+    assert!(matches!(
+        bool_interp.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut bool_range_mode = sample_table();
+    bool_range_mode.axes[0].domain = TableDomain::BoolDomain;
+    bool_range_mode.axes[0].match_mode = AxisMatchMode::Range;
+    bool_range_mode.entries[0].keys[0] = AxisKey::Exact(LiteralValue::Bool(true));
+    assert!(matches!(
+        bool_range_mode.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut exact_with_range_key = sample_table();
+    exact_with_range_key.entries[0].keys[0] = AxisKey::IntRange { min: 1, max: 5 };
+    assert!(matches!(
+        exact_with_range_key.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut frac_qty_int = sample_table();
+    frac_qty_int.entries[0].keys[0] = AxisKey::Exact(LiteralValue::Quantity {
+        value: ExactRational::from_i64(50),
+        quantity: PhysicalQuantity::Dimensionless,
+        unit: UnitOfMeasure::Percent,
+    });
+    assert!(matches!(
+        frac_qty_int.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut range_formula = sample_table();
+    range_formula.output_type = PropertyType::Range {
+        quantity: PhysicalQuantity::Length,
+        canonical_unit: UnitOfMeasure::Meter,
+    };
+    range_formula.entries[0].cell = CellValue::Formula(Expr::Literal(LiteralValue::Int(1)));
+    assert!(matches!(
+        range_formula.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut range_best_of = sample_table();
+    range_best_of.output_type = PropertyType::Range {
+        quantity: PhysicalQuantity::Length,
+        canonical_unit: UnitOfMeasure::Meter,
+    };
+    range_best_of.entries[0].cell = CellValue::Range {
+        min: ExactRational::from_i64(1),
+        max: ExactRational::from_i64(2),
+        unit: Some(UnitOfMeasure::Meter),
+    };
+    range_best_of.modifier_policy = ModifierPolicy::BestOf(BonusDirection::Maximize);
+    assert!(matches!(
+        range_best_of.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
 }
 
 #[test]

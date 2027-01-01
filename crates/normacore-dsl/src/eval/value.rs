@@ -325,10 +325,17 @@ impl RuntimeValue {
             Self::Rational(v)
                 if matches!(
                     target.quantity(),
-                    PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope
+                    PhysicalQuantity::Dimensionless
+                        | PhysicalQuantity::Slope
+                        | PhysicalQuantity::Count
                 ) =>
             {
-                convert_exact(v, UnitOfMeasure::Ratio, target).map_err(EvalError::Unit)
+                let from = if target.quantity() == PhysicalQuantity::Count {
+                    UnitOfMeasure::Piece
+                } else {
+                    UnitOfMeasure::Ratio
+                };
+                convert_exact(v, from, target).map_err(EvalError::Unit)
             }
             Self::Int(n)
                 if matches!(

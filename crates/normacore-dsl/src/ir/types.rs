@@ -13,9 +13,10 @@ pub use crate::ir::limits::{
     MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS, MAX_META_LIST_ITEMS, MAX_MODIFIER_RATIONAL_BITS,
     MAX_MODIFIERS_PER_TABLE, MAX_RULES_PER_PKG, MAX_SCOPE_ITEMS, MAX_SELECTOR_PREDICATES,
     MAX_SOURCE_BYTES, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, MAX_TABLE_ENTRIES, MAX_TABLES_PER_PKG,
+    MAX_TEXT_FIELD_LEN,
 };
 pub(crate) use crate::ir::limits::{
-    check_limit, sanitize_error_snippet, validate_ident, validate_ontology_scope,
+    check_limit, parse_json_bounded, validate_ident, validate_ontology_scope, validate_text,
 };
 
 /// Уровень обязательности применения нормативного положения.
@@ -315,16 +316,18 @@ pub enum LiteralValue {
 }
 
 impl LiteralValue {
-    /// Проверяет внутреннюю согласованность литерала (совместимость единицы СИ с размерностью).
+    /// Проверяет внутреннюю согласованность литерала (единицы СИ, коды `Enum` и строковые поля).
     pub fn validate(&self) -> Result<(), IrValidationError> {
-        if let Self::Quantity { quantity, unit, .. } = self
-            && !unit.is_compatible_with(*quantity)
-        {
-            return Err(IrValidationError::IncompatibleLiteralUnit {
-                quantity: *quantity,
-                unit: *unit,
-            });
+        match self {
+            Self::Quantity { quantity, unit, .. } if !unit.is_compatible_with(*quantity) => {
+                Err(IrValidationError::IncompatibleLiteralUnit {
+                    quantity: *quantity,
+                    unit: *unit,
+                })
+            }
+            Self::Enum(code) => validate_ident("literal.enum", code),
+            Self::String(text) => validate_text("literal.string", text),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }

@@ -4,9 +4,9 @@
 
 ## Модули
 
-- **`ir` (`limits`, `types`, `expr`, `expr_raw`, `table`, `table_validate`):**
+- **`ir` (`limits`, `types`, `expr`, `expr_raw`, `table`, `table_checks`, `table_validate`):**
   - Типизированный базовый `Core IR` (`Expr`, `SmartTable`, `TableAxis`, `TableDomain`, `CellValue`, `TableModifier`, `RuleHeader`, `DecidabilityProfile`, `LiteralValue`);
-  - Линейная $O(N)$ валидирующая десериализация (`RawExpr`, `RawSmartTable`), итеративный `Drop` без stack overflow, ограниченный приём JSON (`SmartTable::from_json_slice_bounded`), проверка идентификаторов и строгие `DoS`-лимиты (`limits.rs`).
+  - Линейная $O(N)$ однопроходная валидирующая десериализация (`RawExpr`, `RawSmartTable`), итеративный `Drop` без stack overflow, ограниченный приём JSON (`Expr::from_json_slice_bounded`, `SmartTable::from_json_slice_bounded`), проверка идентификаторов/текстовых полей и строгие `DoS`-лимиты (`limits.rs`).
 - **`eval` (`value`, `context`):**
   - Трёхзначная алгебра `K_3 + Err` (`EvalVal<T>`, `eval_not`, `eval_and`, `eval_or`, `eval_implies`), тождественная `DRT-Full` (`Rust VM == Z3`);
   - Скалярные значения рантайма `RuntimeValue` (включая `ExactRational`, `Quantity` СИ и `FireResistanceRating`), бюджет шагов `EvalBudget` против экспоненциального DAG CPU DoS и трейт `EvalContext` для независимой оценки без зависимости на `normacore-engine`/`normacore-geo`.

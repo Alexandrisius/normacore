@@ -776,6 +776,10 @@ fn modifier_errors_range_clamp_missing_err_priority_and_depth_limit() {
     );
 
     // BestOf с нечисловым OverrideCell(Prohibited) -> IncomparableBestOfModifier.
+    tbl.output_type = PropertyType::ScalarQuantity {
+        quantity: PhysicalQuantity::Length,
+        canonical_unit: UnitOfMeasure::Meter,
+    };
     tbl.modifier_policy = ModifierPolicy::BestOf(BonusDirection::Maximize);
     tbl.entries[0].cell = CellValue::Value(LiteralValue::Rational(rat(10)));
     tbl.modifiers = vec![TableModifier {
@@ -1503,7 +1507,7 @@ fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
         axes: vec![TableAxis {
             name: "lvl".to_owned(),
             domain: TableDomain::IntRange { min: 0, max: 30 },
-            match_mode: AxisMatchMode::Exact,
+            match_mode: AxisMatchMode::Range,
             unit: None,
         }],
         interpolation: InterpolationMode::ExactMatch,
@@ -1787,7 +1791,11 @@ fn slope_quantity_incompatible_formula_output_and_rational_bit_limit() {
             None,
             &mut eval_lit,
         ),
-        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Rational(frac(1, 5))))
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Quantity {
+            value: frac(1, 5),
+            quantity: PhysicalQuantity::Slope,
+            unit: UnitOfMeasure::Ratio,
+        }))
     );
 
     // 2. `Cell::Formula` возвращающая несовместимую размерность -> Fail-Closed `Unit(IncompatibleQuantities)`.
@@ -1977,5 +1985,239 @@ fn anchor_axis_key_normalizes_ontology_scope_enum_string_and_class_equivalence()
             &mut cb,
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(20)))
+    );
+}
+
+#[test]
+fn base_missing_runs_modifiers_for_override_and_err_across_all_policies() {
+    let make_tbl = |policy: ModifierPolicy, mods: Vec<TableModifier>| SmartTable {
+        id: "base_miss".to_owned(),
+        source_span: "Missing base".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Formula(Expr::Literal(LiteralValue::Int(1))),
+        }],
+        modifier_policy: policy,
+        modifiers: mods,
+    };
+
+    // Базовая ячейка даёт `Missing`, `m1` (`when=true`) делает `OverrideCell(42)` -> `Ok(42)` во всех 3 политиках!
+    let ov_mod = TableModifier {
+        id: "ov".to_owned(),
+        source_note: "1".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::OverrideCell(CellValue::Value(LiteralValue::Int(42))),
+    };
+    let mut eval_base_miss = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Bool(b)) => EvalVal::Ok(RuntimeValue::Bool(*b)),
+        _ => EvalVal::Missing,
+    };
+    for policy in [
+        ModifierPolicy::Cumulative,
+        ModifierPolicy::FirstMatch,
+        ModifierPolicy::BestOf(BonusDirection::Maximize),
+    ] {
+        let tbl = make_tbl(policy, vec![ov_mod.clone()]);
+        assert_eq!(
+            evaluate_table(&tbl, &[RuntimeValue::Int(1)], None, &mut eval_base_miss),
+            EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(42)))
+        );
+    }
+
+    // Базовая ячейка `Missing`, а `m1.when` даёт `Err(DivisionByZero)` -> `Err` доминирует над `Missing`!
+    let err_mod = TableModifier {
+        id: "err_w".to_owned(),
+        source_note: "1".to_owned(),
+        when: Expr::Literal(LiteralValue::Int(99)),
+        op: ModifierOp::Scale(rat(2)),
+    };
+    let mut eval_base_miss_mod_err = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Int(99)) => EvalVal::Err(EvalError::DivisionByZero),
+        _ => EvalVal::Missing,
+    };
+    for policy in [
+        ModifierPolicy::Cumulative,
+        ModifierPolicy::FirstMatch,
+        ModifierPolicy::BestOf(BonusDirection::Minimize),
+    ] {
+        let tbl = make_tbl(policy, vec![err_mod.clone()]);
+        assert_eq!(
+            evaluate_table(
+                &tbl,
+                &[RuntimeValue::Int(1)],
+                None,
+                &mut eval_base_miss_mod_err
+            ),
+            EvalVal::Err(EvalError::DivisionByZero)
+        );
+    }
+}
+
+#[test]
+fn scalar_int_piece_rational_chain_best_of_transitivity_and_formula_sort_checks() {
+    // 1. Валидная таблица `ScalarInt + output_unit = Some(Piece)` с цепочкой `Scale(1/2) -> Add(1)`.
+    let piece_tbl = SmartTable {
+        id: "piece_chain".to_owned(),
+        source_span: "Штуки".to_owned(),
+        axes: vec![TableAxis {
+            name: "k".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: Some(UnitOfMeasure::Piece),
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: Some(UnitOfMeasure::Piece),
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Value(LiteralValue::Int(5)),
+        }],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![
+            TableModifier {
+                id: "half".to_owned(),
+                source_note: "1".to_owned(),
+                when: Expr::Literal(LiteralValue::Bool(true)),
+                op: ModifierOp::Scale(frac(1, 2)),
+            },
+            TableModifier {
+                id: "plus1".to_owned(),
+                source_note: "2".to_owned(),
+                when: Expr::Literal(LiteralValue::Bool(true)),
+                op: ModifierOp::Add(rat(1)),
+            },
+        ],
+    };
+    assert!(piece_tbl.validate().is_ok());
+    let mut eval_true = |_: &Expr, _: usize| EvalVal::Ok(RuntimeValue::Bool(true));
+    assert_eq!(
+        evaluate_table(&piece_tbl, &[RuntimeValue::Int(1)], None, &mut eval_true),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Rational(frac(7, 2))))
+    );
+
+    // 2. Транзитивность и коммутативность `BestOf`: смешать `Count` (`Piece`) и `Dimensionless` (`Ratio`)
+    //    через промежуточный `Rational` невозможно НИ В КАКОМ порядке модификаторов!
+    let mk_mod = |id: &str, code: i64| TableModifier {
+        id: id.to_owned(),
+        source_note: "1".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(LiteralValue::Int(code)))),
+    };
+    let mut eval_mix = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Bool(b)) => EvalVal::Ok(RuntimeValue::Bool(*b)),
+        Expr::Literal(LiteralValue::Int(1)) => EvalVal::Ok(RuntimeValue::Quantity {
+            value: rat(10),
+            quantity: PhysicalQuantity::Count,
+            unit: UnitOfMeasure::Piece,
+        }),
+        Expr::Literal(LiteralValue::Int(2)) => EvalVal::Ok(RuntimeValue::Rational(rat(20))),
+        _ => EvalVal::Ok(RuntimeValue::Quantity {
+            value: rat(30),
+            quantity: PhysicalQuantity::Dimensionless,
+            unit: UnitOfMeasure::Ratio,
+        }),
+    };
+    for order in [[1, 2, 3], [1, 3, 2], [2, 1, 3], [3, 2, 1]] {
+        let mut t = piece_tbl.clone();
+        t.output_unit = None;
+        t.modifier_policy = ModifierPolicy::BestOf(BonusDirection::Maximize);
+        t.modifiers = vec![
+            mk_mod("a", order[0]),
+            mk_mod("b", order[1]),
+            mk_mod("c", order[2]),
+        ];
+        // Для `ScalarInt` `Dimensionless` отклоняется сразу в `validate_runtime_output` (Fail-Closed).
+        assert!(matches!(
+            evaluate_table(&t, &[RuntimeValue::Int(1)], None, &mut eval_mix),
+            EvalVal::Err(EvalError::TypeMismatch { .. })
+        ));
+    }
+
+    // 3. Единый сорт `Percent` на точном узле `x=0` и при интерполяции `x=5` для `Formula(Rational(1/2))`.
+    let pct_tbl = SmartTable {
+        id: "pct_sort".to_owned(),
+        source_span: "Сорт %".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::RationalRange {
+                min: rat(0),
+                max: rat(10),
+                inclusive_min: true,
+                inclusive_max: true,
+            },
+            match_mode: AxisMatchMode::Interpolate,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::Interpolate1D { axis: 0 },
+        output_type: PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Dimensionless,
+            canonical_unit: UnitOfMeasure::Ratio,
+        },
+        output_unit: Some(UnitOfMeasure::Percent),
+        entries: vec![
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(0)))],
+                cell: CellValue::Formula(Expr::Literal(LiteralValue::Rational(frac(1, 2)))),
+            },
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(10)))],
+                cell: CellValue::Value(LiteralValue::Rational(rat(100))),
+            },
+        ],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut eval_lit = |e: &Expr, _: usize| match e {
+        Expr::Literal(l) => EvalVal::Ok(RuntimeValue::from_literal(l)),
+        _ => EvalVal::Missing,
+    };
+    assert_eq!(
+        evaluate_table(
+            &pct_tbl,
+            &[RuntimeValue::Rational(rat(0))],
+            None,
+            &mut eval_lit
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Quantity {
+            value: rat(50),
+            quantity: PhysicalQuantity::Dimensionless,
+            unit: UnitOfMeasure::Percent,
+        }))
+    );
+
+    // 4. `Cell::Formula` возвращающая `Bool` для числовой таблицы -> Fail-Closed `TypeMismatch`.
+    let mut eval_bool = |_: &Expr, _: usize| EvalVal::Ok(RuntimeValue::Bool(true));
+    assert!(matches!(
+        evaluate_table(
+            &pct_tbl,
+            &[RuntimeValue::Rational(rat(0))],
+            None,
+            &mut eval_bool
+        ),
+        EvalVal::Err(EvalError::TypeMismatch { .. })
+    ));
+
+    // 5. Лимит битности `BigRational` в 1D-интерполяции -> `RationalBitLimitExceeded`.
+    let huge_base = ExactRational::from_i128(1i128 << 120);
+    let mut huge = huge_base.clone();
+    for _ in 0..140 {
+        huge = &huge * &huge_base;
+    }
+    let res_interp =
+        normacore_dsl::tables::interp::interpolate_1d(&rat(5), &rat(0), &rat(10), &huge, &rat(0));
+    assert_eq!(
+        res_interp,
+        Err(EvalError::RationalBitLimitExceeded {
+            max_bits: MAX_MODIFIER_RATIONAL_BITS,
+        })
     );
 }

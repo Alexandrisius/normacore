@@ -1,27 +1,49 @@
 //! Применение модификаторов `SmartTables v3` (`Cumulative`, `FirstMatch`, `BestOf`).
 
-use normacore_core::{ExactRational, PhysicalQuantity as Pq, convert_exact};
+use normacore_core::{
+    ExactRational, PhysicalQuantity as Pq, PropertyType as Pt, UnitOfMeasure, convert_exact,
+};
 
 use crate::eval::value::{EvalBudget, EvalError as E, EvalVal as V, RuntimeValue as Rv};
 use crate::ir::{
     BonusDirection as Dir, MAX_EXPR_DEPTH, ModifierOp as Op, ModifierPolicy as Policy,
     TableEvalOutcome as Out, TableModifier,
 };
-use crate::tables::axis_ops::{
-    apply_range_modifier, apply_rational_modifier, check_qty_unit, is_dimless_or_count,
-};
+use crate::tables::axis_ops::{apply_range_modifier, apply_rational_modifier, check_qty_unit};
 use crate::tables::eval::{ExprEval, TableCtx};
 
+/// Дизъюнктный класс эквивалентности размерностей для транзитивного сравнения в `BestOf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DimGroup {
+    /// Безразмерные величины (`Dimensionless`, `Slope`, безразмерные числа).
+    Dimless,
+    /// Штучные величины (`Count` / `Piece` и целочисленные таблицы `ScalarInt`).
+    Count,
+    /// Прочие физические размерности СИ (сравнимы строго при совпадении `Pq`).
+    Physical(Pq),
+}
+
+impl DimGroup {
+    /// Отображает физическую размерность СИ в дизъюнктный класс эквивалентности.
+    const fn from_pq(q: Pq) -> Self {
+        match q {
+            Pq::Dimensionless | Pq::Slope => Self::Dimless,
+            Pq::Count => Self::Count,
+            other => Self::Physical(other),
+        }
+    }
+}
+
 impl TableCtx<'_> {
-    /// Оценивает `modifiers` согласно `t.modifier_policy` с точным соответствием `Z3` (`DRT-Full`).
+    /// Оценивает `modifiers` поверх `base: Option<Out>` (`None` = `Missing`) строго по `DRT-Full`.
     pub(super) fn apply_modifiers(
         &self,
-        base: Out,
+        base: Option<Out>,
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
         if self.t.modifiers.is_empty() {
-            return V::Ok(base);
+            return base.map_or(V::Missing, V::Ok);
         }
         match self.t.modifier_policy {
             Policy::FirstMatch => self.apply_first_match(base, eval_expr, budget),
@@ -55,7 +77,7 @@ impl TableCtx<'_> {
     /// Строго ленивый каскад `ite(w1, m1, ite(w2, m2, base))` для `ModifierPolicy::FirstMatch`.
     fn apply_first_match(
         &self,
-        base: Out,
+        base: Option<Out>,
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
@@ -63,21 +85,32 @@ impl TableCtx<'_> {
             match self.eval_modifier_when(m, eval_expr, budget) {
                 V::Err(e) => return V::Err(e),
                 V::Missing => return V::Missing,
-                V::Ok(true) => return self.apply_one(base, m, eval_expr, budget),
+                V::Ok(true) => {
+                    if let Op::OverrideCell(new_cell) = &m.op {
+                        return self.eval_cell(new_cell, eval_expr, budget);
+                    }
+                    return match base {
+                        Some(b) => self.apply_numeric_modifier(b, m).map_or_else(V::Err, V::Ok),
+                        None => match self.validate_numeric_op_on_missing(m) {
+                            Ok(()) => V::Missing,
+                            Err(e) => V::Err(e),
+                        },
+                    };
+                }
                 V::Ok(false) => {}
             }
         }
-        V::Ok(base)
+        base.map_or(V::Missing, V::Ok)
     }
 
-    /// Строгая композиция `ite_3val(w_i, m_i(cur), cur)` с полным `OverrideCell` и `Err > Missing`.
+    /// Строгая индуктивная композиция `ite_3val(w_i, m_i(cur), cur)` (`s_0 = base`, `Err > Missing`).
     fn apply_cumulative(
         &self,
-        base: Out,
+        base: Option<Out>,
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        let mut cur = Some(base);
+        let mut cur = base;
         for m in &self.t.modifiers {
             match self.eval_modifier_when(m, eval_expr, budget) {
                 V::Err(e) => return V::Err(e),
@@ -85,8 +118,7 @@ impl TableCtx<'_> {
                 V::Ok(false) => {}
                 V::Ok(true) => {
                     if let Op::OverrideCell(new_cell) = &m.op {
-                        // `OverrideCell` не зависит от предыдущего `cur`: в `ite_3val(true, c, cur)`
-                        // всегда заменяет состояние (даже после `Missing`), сохраняя `Rust VM == Z3`.
+                        // `OverrideCell` не зависит от `cur`: `ite_3val(true, c, cur) == c`.
                         match self.eval_cell(new_cell, eval_expr, budget) {
                             V::Ok(next) => cur = Some(next),
                             V::Missing => cur = None,
@@ -106,15 +138,16 @@ impl TableCtx<'_> {
         cur.map_or(V::Missing, V::Ok)
     }
 
-    /// Независимо применяет каждый сработавший модификатор к базе и выбирает лучший (`Err > Missing`).
+    /// Независимо применяет каждый сработавший модификатор и выбирает лучший с транзитивным `DimGroup`.
     fn apply_best_of(
         &self,
-        base: Out,
+        base: Option<Out>,
         dir: Dir,
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        let (mut best, mut has_missing): (Option<(Out, ExactRational, Option<Pq>)>, bool) =
+        let bare_dim = self.bare_num_dim_group();
+        let (mut best, mut has_missing): (Option<(Out, ExactRational, DimGroup)>, bool) =
             (None, false);
         for m in &self.t.modifiers {
             match self.eval_modifier_when(m, eval_expr, budget) {
@@ -128,9 +161,14 @@ impl TableCtx<'_> {
             }
             let cand_val = if let Op::OverrideCell(new_cell) = &m.op {
                 self.eval_cell(new_cell, eval_expr, budget)
-            } else {
-                self.apply_numeric_modifier(base.clone(), m)
+            } else if let Some(ref b) = base {
+                self.apply_numeric_modifier(b.clone(), m)
                     .map_or_else(V::Err, V::Ok)
+            } else {
+                match self.validate_numeric_op_on_missing(m) {
+                    Ok(()) => V::Missing,
+                    Err(e) => V::Err(e),
+                }
             };
             let cand = match cand_val {
                 V::Ok(v) => v,
@@ -140,14 +178,14 @@ impl TableCtx<'_> {
                 }
                 V::Err(e) => return V::Err(e),
             };
-            let (canon, dim) = match canonical_for_best_of(&self.t.id, &cand) {
+            let (canon, dim) = match canonical_for_best_of(&self.t.id, &cand, bare_dim) {
                 Ok(p) => p,
                 Err(e) => return V::Err(e),
             };
             let replace = match &best {
                 None => true,
                 Some((_, b_val, b_dim)) => {
-                    if !quantities_comparable(*b_dim, dim) {
+                    if *b_dim != dim {
                         return V::Err(E::IncomparableBestOfModifier(self.id()));
                     }
                     if matches!(dir, Dir::Maximize) {
@@ -163,24 +201,23 @@ impl TableCtx<'_> {
         }
         if has_missing {
             V::Missing
+        } else if let Some((winner, _, _)) = best {
+            V::Ok(winner)
         } else {
-            V::Ok(best.map_or(base, |(o, _, _)| o))
+            base.map_or(V::Missing, V::Ok)
         }
     }
 
-    /// Применяет один модификатор к текущему `TableEvalOutcome`.
-    fn apply_one(
-        &self,
-        outcome: Out,
-        m: &TableModifier,
-        eval_expr: ExprEval<'_>,
-        budget: &mut EvalBudget,
-    ) -> V<Out> {
-        if let Op::OverrideCell(new_cell) = &m.op {
-            return self.eval_cell(new_cell, eval_expr, budget);
+    /// Возвращает контекстный `DimGroup` для голых `Int`/`Rational` в данной таблице.
+    const fn bare_num_dim_group(&self) -> DimGroup {
+        if matches!(self.t.output_type, Pt::ScalarInt)
+            || matches!(self.t.output_unit, Some(UnitOfMeasure::Piece))
+            || matches!(self.output_qty_unit(), Some((Pq::Count, _)))
+        {
+            DimGroup::Count
+        } else {
+            DimGroup::Dimless
         }
-        self.apply_numeric_modifier(outcome, m)
-            .map_or_else(V::Err, V::Ok)
     }
 
     /// Проверяет операторные Fail-Closed ошибки числового модификатора при `cur == Missing`.
@@ -286,8 +323,12 @@ impl TableCtx<'_> {
     }
 }
 
-/// Извлекает каноническое число `ExactRational` и размерность для сравнения в `BestOf`.
-fn canonical_for_best_of(table_id: &str, outcome: &Out) -> Result<(ExactRational, Option<Pq>), E> {
+/// Извлекает каноническое число `ExactRational` и дизъюнктный класс `DimGroup` для `BestOf`.
+fn canonical_for_best_of(
+    table_id: &str,
+    outcome: &Out,
+    bare_dim: DimGroup,
+) -> Result<(ExactRational, DimGroup), E> {
     match outcome {
         Out::Value(Rv::Quantity {
             value,
@@ -297,26 +338,11 @@ fn canonical_for_best_of(table_id: &str, outcome: &Out) -> Result<(ExactRational
             check_qty_unit(*quantity, *unit)?;
             Ok((
                 unit.to_canonical_affine().to_canonical(value),
-                Some(*quantity),
+                DimGroup::from_pq(*quantity),
             ))
         }
-        Out::Value(Rv::Rational(v)) => Ok((v.clone(), None)),
-        Out::Value(Rv::Int(n)) => Ok((ExactRational::from_i64(*n), None)),
+        Out::Value(Rv::Rational(v)) => Ok((v.clone(), bare_dim)),
+        Out::Value(Rv::Int(n)) => Ok((ExactRational::from_i64(*n), bare_dim)),
         _ => Err(E::IncomparableBestOfModifier(table_id.to_owned())),
-    }
-}
-
-/// Проверяет транзитивную совместимость двух опциональных размерностей в `BestOf`.
-fn quantities_comparable(a: Option<Pq>, b: Option<Pq>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(q), None) | (None, Some(q)) => is_dimless_or_count(q),
-        (Some(qa), Some(qb)) => {
-            qa == qb
-                || matches!(
-                    (qa, qb),
-                    (Pq::Dimensionless, Pq::Slope) | (Pq::Slope, Pq::Dimensionless)
-                )
-        }
     }
 }

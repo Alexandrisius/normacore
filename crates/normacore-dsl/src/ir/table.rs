@@ -8,7 +8,8 @@ use crate::eval::value::RuntimeValue;
 use crate::ir::expr::Expr;
 use crate::ir::table_validate::RawSmartTable;
 use crate::ir::types::{
-    IrValidationError, LiteralValue, MAX_IN_SET_ITEMS, check_limit, validate_ontology_scope,
+    IrValidationError, LiteralValue, MAX_IN_SET_ITEMS, check_limit, validate_ident,
+    validate_ontology_scope,
 };
 
 /// Режим сопоставления аргумента по одной оси таблицы `SmartTable`.
@@ -126,6 +127,9 @@ impl TableDomain {
             }
             Self::EnumSet { values } => {
                 check_limit("table_enum_set", values.len(), MAX_IN_SET_ITEMS)?;
+                for v in values {
+                    validate_ident("enum_set.value", v)?;
+                }
             }
             Self::Ontology(scope) => {
                 if !scope.required_roles.is_empty() || !scope.excluded_roles.is_empty() {
@@ -268,7 +272,8 @@ impl CellValue {
                 }
             }
             Self::Formula(expr) => expr.validate(),
-            Self::NotRegulated | Self::Prohibited | Self::CrossRef(_) => Ok(()),
+            Self::CrossRef(clause) => validate_ident("cell.cross_ref", clause),
+            Self::NotRegulated | Self::Prohibited => Ok(()),
         }
     }
 }

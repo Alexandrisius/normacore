@@ -8,6 +8,7 @@ use normacore_core::ExactRational;
 
 use crate::eval::value::{EvalError as E, EvalVal as V};
 use crate::ir::SimplicialDiagonal;
+use crate::tables::axis_ops::check_rational_bits;
 
 /// Угол прямоугольной ячейки 2D-сетки `[x0, x1] × [y0, y1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,17 +109,22 @@ enum AxisBracket {
     Gap,
 }
 
-/// Вычисляет безразмерный параметр `t = (coord - lo) / (hi - lo)` с защитой от нуля.
+/// Вычисляет безразмерный параметр `t = (coord - lo) / (hi - lo)` с контролем битности и нуля.
 pub fn unit_param(
     coord: &ExactRational,
     lo: &ExactRational,
     hi: &ExactRational,
 ) -> Result<ExactRational, E> {
+    check_rational_bits(coord)?;
+    check_rational_bits(lo)?;
+    check_rational_bits(hi)?;
     let span = hi - lo;
     if span.is_zero() {
         return Err(E::DivisionByZero);
     }
-    Ok((coord - lo).checked_div(&span)?)
+    let t = (coord - lo).checked_div(&span)?;
+    check_rational_bits(&t)?;
+    Ok(t)
 }
 
 /// Точная линейная 1D-интерполяция `z0 + (x - x0) / (x1 - x0) * (z1 - z0)` в $\mathbb{Q}$.
@@ -129,8 +135,12 @@ pub fn interpolate_1d(
     z0: &ExactRational,
     z1: &ExactRational,
 ) -> Result<ExactRational, E> {
+    check_rational_bits(z0)?;
+    check_rational_bits(z1)?;
     let t = unit_param(x, x0, x1)?;
-    Ok(z0 + &(&t * &(z1 - z0)))
+    let out = z0 + &(&t * &(z1 - z0));
+    check_rational_bits(&out)?;
+    Ok(out)
 }
 
 /// Строит шаблон весов для симплициальной 2D-интерполяции (`QF_LRA`).
@@ -193,7 +203,7 @@ pub fn bilinear_stencil(u: &ExactRational, v: &ExactRational) -> Stencil2D {
     ])
 }
 
-/// Вычисляет взвешенную сумму по `Stencil2D` в `K_3 + Err` (`Err` доминирует над `Missing`).
+/// Вычисляет взвешенную сумму по `Stencil2D` в `K_3 + Err` с контролем битности `BigRational`.
 #[must_use]
 pub fn eval_stencil_2d<F>(stencil: &Stencil2D, mut fetch_z: F) -> V<ExactRational>
 where
@@ -201,10 +211,25 @@ where
 {
     let (mut acc, mut has_missing) = (ExactRational::zero(), false);
     for (corner, weight) in stencil.as_slice() {
+        if let Err(e) = check_rational_bits(weight) {
+            return V::Err(e);
+        }
         match fetch_z(*corner) {
             V::Err(e) => return V::Err(e),
             V::Missing => has_missing = true,
-            V::Ok(z) if !has_missing => acc = &acc + &(weight * &z),
+            V::Ok(z) if !has_missing => {
+                if let Err(e) = check_rational_bits(&z) {
+                    return V::Err(e);
+                }
+                let term = weight * &z;
+                if let Err(e) = check_rational_bits(&term) {
+                    return V::Err(e);
+                }
+                acc = &acc + &term;
+                if let Err(e) = check_rational_bits(&acc) {
+                    return V::Err(e);
+                }
+            }
             V::Ok(_) => {}
         }
     }
@@ -242,6 +267,8 @@ pub fn eval_1d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
             return V::Err(E::TableOverlap(table_id.to_owned()));
         }
     }
+    // Освобождаем `seen` ДО рекурсивного `eval_num` (`Cell::Formula`), предотвращая Memory Amplification.
+    drop(seen);
     if let Some(hit) = exact {
         return V::Ok(GridHit::Exact(hit));
     }
@@ -277,29 +304,37 @@ pub fn eval_2d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
         }
     }
     let gap = || V::Err(E::TableGap(table_id.to_owned()));
-    let at = |kx: &ExactRational, ky: &ExactRational| cells.get(&(kx.clone(), ky.clone())).copied();
     match (bx.finish(x), by.finish(y)) {
         (B::Gap, _) | (_, B::Gap) => gap(),
-        (B::Exact(xk), B::Exact(yk)) => at(&xk, &yk).map_or_else(gap, |c| V::Ok(GridHit::Exact(c))),
-        (B::Between(x0, x1), B::Exact(yk)) => eval_1d_pair(
-            x,
-            &x0,
-            &x1,
-            (at(&x0, &yk), at(&x1, &yk)),
-            table_id,
-            eval_num,
-        )
-        .map(GridHit::Interpolated),
-        (B::Exact(xk), B::Between(y0, y1)) => eval_1d_pair(
-            y,
-            &y0,
-            &y1,
-            (at(&xk, &y0), at(&xk, &y1)),
-            table_id,
-            eval_num,
-        )
-        .map(GridHit::Interpolated),
+        (B::Exact(xk), B::Exact(yk)) => cells
+            .get(&(xk, yk))
+            .copied()
+            .map_or_else(gap, |c| V::Ok(GridHit::Exact(c))),
+        (B::Between(x0, x1), B::Exact(yk)) => {
+            let pair = (
+                cells.get(&(x0.clone(), yk.clone())).copied(),
+                cells.get(&(x1.clone(), yk)).copied(),
+            );
+            drop(cells);
+            eval_1d_pair(x, &x0, &x1, pair, table_id, eval_num).map(GridHit::Interpolated)
+        }
+        (B::Exact(xk), B::Between(y0, y1)) => {
+            let pair = (
+                cells.get(&(xk.clone(), y0.clone())).copied(),
+                cells.get(&(xk, y1.clone())).copied(),
+            );
+            drop(cells);
+            eval_1d_pair(y, &y0, &y1, pair, table_id, eval_num).map(GridHit::Interpolated)
+        }
         (B::Between(x0, x1), B::Between(y0, y1)) => {
+            let corners = [
+                cells.get(&(x0.clone(), y0.clone())).copied(),
+                cells.get(&(x1.clone(), y0.clone())).copied(),
+                cells.get(&(x0.clone(), y1.clone())).copied(),
+                cells.get(&(x1.clone(), y1.clone())).copied(),
+            ];
+            // Освобождаем всю сетку `cells` ДО рекурсивного `eval_num` (`Cell::Formula`).
+            drop(cells);
             let (u, v) = match (unit_param(x, &x0, &x1), unit_param(y, &y0, &y1)) {
                 (Ok(u), Ok(v)) => (u, v),
                 (Err(e), _) | (_, Err(e)) => return V::Err(e),
@@ -309,13 +344,13 @@ pub fn eval_2d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
                 Grid2DMode::Bilinear => bilinear_stencil(&u, &v),
             };
             eval_stencil_2d(&stencil, |c| {
-                let (kx, ky) = match c {
-                    C::BottomLeft => (&x0, &y0),
-                    C::BottomRight => (&x1, &y0),
-                    C::TopLeft => (&x0, &y1),
-                    C::TopRight => (&x1, &y1),
+                let slot = match c {
+                    C::BottomLeft => corners[0],
+                    C::BottomRight => corners[1],
+                    C::TopLeft => corners[2],
+                    C::TopRight => corners[3],
                 };
-                at(kx, ky).map_or_else(|| V::Err(E::TableGap(table_id.to_owned())), &mut eval_num)
+                slot.map_or_else(|| V::Err(E::TableGap(table_id.to_owned())), &mut eval_num)
             })
             .map(GridHit::Interpolated)
         }

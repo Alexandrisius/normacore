@@ -1,5 +1,7 @@
 //! Дерево выражений `Expr` в `Core IR` (0 циклов, 0 рекурсии, 0 `f64`).
 
+use std::collections::HashSet;
+
 use normacore_core::{
     ClassId, ExactRational, OntologyScope, PropId, RelationId, RoleId, RoundMode, UnitOfMeasure,
 };
@@ -10,7 +12,8 @@ use crate::ir::expr_raw::RawExpr;
 use crate::ir::types::{
     AggregationScope, IrValidationError, LiteralValue, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
     MAX_IN_SET_ITEMS, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, ProjectContextField, SiteContextField,
-    SpatialLocality, SpatialPredicateKind, check_limit, validate_ident, validate_ontology_scope,
+    SpatialLocality, SpatialPredicateKind, check_limit, parse_json_bounded, validate_ident,
+    validate_ontology_scope,
 };
 
 /// Унарный оператор выражения `Core IR`.
@@ -234,7 +237,30 @@ pub(crate) fn validate_aggregate_header(
     validate_ontology_scope(target_scope)
 }
 
+/// Проверяет лимит, имена и уникальность параметров вызова `SpatialCall`.
+pub(crate) fn validate_spatial_param_names<'a>(
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), IrValidationError> {
+    check_limit("spatial_call_params", names.len(), MAX_SPATIAL_PARAMS)?;
+    let mut seen = HashSet::with_capacity(names.len());
+    for name in names {
+        validate_ident("spatial_call.param", name)?;
+        if !seen.insert(name) {
+            return Err(IrValidationError::DuplicateId {
+                kind: "spatial_call.param",
+                id: name.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl Expr {
+    /// Десериализует `Expr` из среза `JSON`-байтов с Fail-Closed лимитом `MAX_SOURCE_BYTES`.
+    pub fn from_json_slice_bounded(bytes: &[u8]) -> Result<Self, IrValidationError> {
+        parse_json_bounded(bytes)
+    }
+
     /// Итеративно проверяет программно построенное выражение на все `DoS`-лимиты и инварианты.
     pub fn validate(&self) -> Result<(), IrValidationError> {
         let mut stack = vec![(self, 1usize)];
@@ -315,12 +341,11 @@ impl Expr {
                     params,
                     ..
                 } => {
-                    check_limit("spatial_call_params", params.len(), MAX_SPATIAL_PARAMS)?;
+                    validate_spatial_param_names(params.iter().map(|(n, _)| n.as_str()))?;
                     if let Some(sc) = target_scope {
                         validate_ontology_scope(sc)?;
                     }
-                    for (name, p) in params.iter().rev() {
-                        validate_ident("spatial_call.param", name)?;
+                    for (_, p) in params.iter().rev() {
                         stack.push((p, next));
                     }
                 }
@@ -338,18 +363,16 @@ impl Expr {
     }
 }
 
-/// Итеративный `Drop` для `Expr` без stack overflow и повторных аллокаций `Vec`.
+/// Итеративный `Drop` для `Expr` без stack overflow (`Vec::new()` имеет 0 heap-аллокаций).
 impl Drop for Expr {
     fn drop(&mut self) {
-        if !self.needs_drain() {
+        if self.is_leaf() {
             return;
         }
         let mut stack = Vec::new();
         drain_expr_children(self, &mut stack);
         while let Some(mut node) = stack.pop() {
-            if node.needs_drain() {
-                drain_expr_children(&mut node, &mut stack);
-            }
+            drain_expr_children(&mut node, &mut stack);
         }
     }
 }
@@ -369,28 +392,6 @@ impl Expr {
                 | Self::HasRole(_)
                 | Self::IsClass(_)
         )
-    }
-
-    /// Возвращает `true`, если у узла есть не-листовые дети или непустые дочерние контейнеры.
-    fn needs_drain(&self) -> bool {
-        match self {
-            Self::Unary { expr, .. } | Self::Round { expr, .. } | Self::InSet { expr, .. } => {
-                !expr.is_leaf()
-            }
-            Self::Binary { left, right, .. } => !left.is_leaf() || !right.is_leaf(),
-            Self::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => !cond.is_leaf() || !then_branch.is_leaf() || !else_branch.is_leaf(),
-            Self::InRange { expr, min, max, .. } => {
-                !expr.is_leaf() || !min.is_leaf() || !max.is_leaf()
-            }
-            Self::TableLookup { args, .. } => !args.is_empty(),
-            Self::Aggregate { filter, body, .. } => filter.is_some() || body.is_some(),
-            Self::SpatialCall { params, .. } => !params.is_empty(),
-            _ => false,
-        }
     }
 }
 

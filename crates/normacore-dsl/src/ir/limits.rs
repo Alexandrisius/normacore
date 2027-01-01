@@ -43,7 +43,9 @@ pub const MAX_META_LIST_ITEMS: usize = 256;
 pub const MAX_EVAL_STEPS: usize = 65_536;
 /// Максимальная длина строкового идентификатора/имени в байтах (защита от log flooding).
 pub const MAX_IDENTIFIER_LEN: usize = 256;
-/// Максимальная битовая длина числителя/знаменателя `BigRational` после модификаторов таблиц.
+/// Максимальная длина текстовых полей (`source_span`, `source_note`, `LiteralValue::String`).
+pub const MAX_TEXT_FIELD_LEN: usize = 512;
+/// Максимальная битовая длина числителя/знаменателя `BigRational` в таблицах и интерполяции.
 pub const MAX_MODIFIER_RATIONAL_BITS: u64 = 16_384;
 
 /// Ошибка структурной валидации `Core IR` при десериализации или проверке инвариантов.
@@ -171,6 +173,30 @@ pub(crate) fn validate_ident(kind: &'static str, value: &str) -> Result<(), IrVa
     } else {
         Ok(())
     }
+}
+
+/// Проверяет текстовое поле: длина `<= MAX_TEXT_FIELD_LEN` байт и без управляющих символов.
+pub(crate) fn validate_text(kind: &'static str, value: &str) -> Result<(), IrValidationError> {
+    if value.len() > MAX_TEXT_FIELD_LEN || value.chars().any(char::is_control) {
+        Err(IrValidationError::InvalidIdentifier { kind })
+    } else {
+        Ok(())
+    }
+}
+
+/// Десериализует `T` из `JSON`-байтов с Fail-Closed лимитом `MAX_SOURCE_BYTES` и санитизацией.
+pub(crate) fn parse_json_bounded<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, IrValidationError> {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(IrValidationError::SourceTooLarge {
+            actual: bytes.len(),
+            max: MAX_SOURCE_BYTES,
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|e| {
+        IrValidationError::JsonParse(sanitize_error_snippet(&e.to_string(), MAX_IDENTIFIER_LEN))
+    })
 }
 
 /// Усекает и санитизирует строку внешней ошибки (защита от log flooding и CRLF injection).

@@ -189,14 +189,19 @@ pub(crate) fn apply_rational_modifier(
     v: &ExactRational,
     op: &Op,
 ) -> Result<ExactRational, E> {
+    check_rational_bits(v)?;
     let out = match op {
         Op::Scale(k) => {
             if !k.is_positive() {
                 return Err(E::NonPositiveScale);
             }
+            check_rational_bits(k)?;
             v * k
         }
-        Op::Add(d) => v + d,
+        Op::Add(d) => {
+            check_rational_bits(d)?;
+            v + d
+        }
         Op::Clamp { min, max } => {
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
@@ -229,14 +234,20 @@ pub(crate) fn apply_range_modifier(
     if min > max {
         return Err(E::InvalidRangeBounds);
     }
+    check_rational_bits(&min)?;
+    check_rational_bits(&max)?;
     let (lo, hi) = match op {
         Op::Scale(k) => {
             if !k.is_positive() {
                 return Err(E::NonPositiveScale);
             }
+            check_rational_bits(k)?;
             (&min * k, &max * k)
         }
-        Op::Add(d) => (&min + d, &max + d),
+        Op::Add(d) => {
+            check_rational_bits(d)?;
+            (&min + d, &max + d)
+        }
         Op::Clamp {
             min: c_min,
             max: c_max,

@@ -4,6 +4,7 @@ pub mod expr;
 pub(crate) mod expr_raw;
 pub mod limits;
 pub mod table;
+pub(crate) mod table_checks;
 pub(crate) mod table_validate;
 pub mod types;
 
@@ -20,6 +21,6 @@ pub use types::{
     MAX_IDENTIFIER_LEN, MAX_IN_SET_ITEMS, MAX_META_LIST_ITEMS, MAX_MODIFIER_RATIONAL_BITS,
     MAX_MODIFIERS_PER_TABLE, MAX_RULES_PER_PKG, MAX_SCOPE_ITEMS, MAX_SELECTOR_PREDICATES,
     MAX_SOURCE_BYTES, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, MAX_TABLE_ENTRIES, MAX_TABLES_PER_PKG,
-    MandatoryLevel, ProjectContextField, RuleHeader, SiteContextField, SpatialLocality,
-    SpatialPredicateKind,
+    MAX_TEXT_FIELD_LEN, MandatoryLevel, ProjectContextField, RuleHeader, SiteContextField,
+    SpatialLocality, SpatialPredicateKind,
 };

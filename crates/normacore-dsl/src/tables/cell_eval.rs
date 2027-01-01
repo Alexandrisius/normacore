@@ -1,4 +1,4 @@
-//! Вычисление ячеек `CellValue`, упаковка чисел и проверка единиц СИ для `SmartTables v3`.
+//! Вычисление ячеек `CellValue`, упаковка чисел и полная Fail-Closed проверка `output_type`/СИ.
 
 use normacore_core::{
     ExactRational, PhysicalQuantity as Pq, PropertyType as Pt, UnitError, UnitOfMeasure,
@@ -6,8 +6,22 @@ use normacore_core::{
 
 use crate::eval::value::{EvalBudget, EvalError as E, EvalVal as V, RuntimeValue as Rv};
 use crate::ir::{CellValue as Cell, LiteralValue as Lit, MAX_EXPR_DEPTH, TableEvalOutcome as Out};
-use crate::tables::axis_ops::{check_qty_unit, is_dimless_or_count, to_i64_if_fits};
+use crate::tables::axis_ops::{
+    check_qty_unit, check_rational_bits, is_dimless_or_count, to_i64_if_fits, type_err,
+};
 use crate::tables::eval::{ExprEval, TableCtx};
+
+/// Проверяет совместимость единицы `unit` с ожидаемой физической размерностью `exp_q`.
+const fn check_expected_unit(from_q: Pq, unit: UnitOfMeasure, exp_q: Pq) -> Result<(), E> {
+    if unit.is_compatible_with(exp_q) {
+        Ok(())
+    } else {
+        Err(E::Unit(UnitError::IncompatibleQuantities {
+            from: from_q,
+            to: exp_q,
+        }))
+    }
+}
 
 impl TableCtx<'_> {
     /// Вычисляет алгебраическое значение ячейки `CellValue` в `TableEvalOutcome` (Fail-Closed СИ).
@@ -21,17 +35,23 @@ impl TableCtx<'_> {
         match cell {
             Cell::Value(lit) => self.eval_literal_cell(lit, eff_unit),
             Cell::Range { min, max, unit } => {
+                if !matches!(self.t.output_type, Pt::Range { .. }) {
+                    return V::Err(type_err(
+                        "table_cell_range",
+                        "ячейка Range требует output_type = Range",
+                    ));
+                }
                 if min > max {
                     return V::Err(E::InvalidRangeBounds);
                 }
+                if let Err(e) = check_rational_bits(min).and_then(|()| check_rational_bits(max)) {
+                    return V::Err(e);
+                }
                 let final_unit = (*unit).or(eff_unit);
                 if let (Some((exp_q, _)), Some(u)) = (self.output_qty_unit(), final_unit)
-                    && !u.is_compatible_with(exp_q)
+                    && let Err(e) = check_expected_unit(u.quantity(), u, exp_q)
                 {
-                    return V::Err(E::Unit(UnitError::IncompatibleQuantities {
-                        from: u.quantity(),
-                        to: exp_q,
-                    }));
+                    return V::Err(e);
                 }
                 let quantity = self
                     .output_qty_unit()
@@ -48,6 +68,12 @@ impl TableCtx<'_> {
             Cell::Prohibited => V::Ok(Out::Prohibited),
             Cell::CrossRef(s) => V::Ok(Out::CrossRef(s.clone())),
             Cell::Formula(expr) => {
+                if matches!(self.t.output_type, Pt::Range { .. }) {
+                    return V::Err(type_err(
+                        "table_formula_output",
+                        "CellValue::Formula недопустима для output_type = Range",
+                    ));
+                }
                 if let Err(e) = budget.consume() {
                     return V::Err(e);
                 }
@@ -68,53 +94,172 @@ impl TableCtx<'_> {
         }
     }
 
-    /// Проверяет и упаковывает литеральную ячейку `Cell::Value` с учётом `output_type`/`eff_unit`.
+    /// Проверяет и упаковывает литеральную ячейку `Cell::Value` под строгий сорт `output_type`.
     fn eval_literal_cell(&self, lit: &Lit, eff_unit: Option<UnitOfMeasure>) -> V<Out> {
-        match (lit, &self.t.output_type) {
-            (Lit::Rational(v), Pt::ScalarQuantity { quantity, .. }) => {
-                V::Ok(Out::Value(Rv::Quantity {
-                    value: v.clone(),
+        let res = match (&self.t.output_type, lit) {
+            (
+                Pt::ScalarQuantity {
+                    quantity,
+                    canonical_unit,
+                },
+                Lit::Rational(v),
+            ) => {
+                let unit = eff_unit.unwrap_or(*canonical_unit);
+                check_qty_unit(*quantity, unit)
+                    .and_then(|()| check_rational_bits(v))
+                    .map(|()| Rv::Quantity {
+                        value: v.clone(),
+                        quantity: *quantity,
+                        unit,
+                    })
+            }
+            (
+                Pt::ScalarQuantity {
+                    quantity,
+                    canonical_unit,
+                },
+                Lit::Int(n),
+            ) => {
+                let unit = eff_unit.unwrap_or(*canonical_unit);
+                check_qty_unit(*quantity, unit).map(|()| Rv::Quantity {
+                    value: ExactRational::from_i64(*n),
                     quantity: *quantity,
-                    unit: eff_unit.unwrap_or_else(|| quantity.canonical_unit()),
-                }))
+                    unit,
+                })
             }
-            (Lit::Int(n), Pt::ScalarQuantity { quantity, .. }) => V::Ok(Out::Value(Rv::Quantity {
-                value: ExactRational::from_i64(*n),
-                quantity: *quantity,
-                unit: eff_unit.unwrap_or_else(|| quantity.canonical_unit()),
-            })),
-            (Lit::Quantity { quantity, unit, .. }, _) => {
-                if let Err(e) = check_qty_unit(*quantity, *unit) {
-                    return V::Err(e);
+            (
+                Pt::ScalarQuantity {
+                    quantity: exp_q, ..
+                },
+                Lit::Quantity {
+                    value,
+                    quantity,
+                    unit,
+                },
+            ) => check_qty_unit(*quantity, *unit)
+                .and_then(|()| check_rational_bits(value))
+                .and_then(|()| check_expected_unit(*quantity, *unit, *exp_q))
+                .map(|()| Rv::from_literal(lit)),
+            (Pt::ScalarInt, Lit::Int(_))
+            | (Pt::ScalarBool, Lit::Bool(_))
+            | (Pt::ScalarString, Lit::String(_))
+            | (Pt::ScalarDate, Lit::Date(_))
+            | (Pt::FireRating, Lit::FireRating(_)) => Ok(Rv::from_literal(lit)),
+            (Pt::ScalarEnum { allowed_values }, Lit::Enum(s) | Lit::String(s)) => {
+                if allowed_values.iter().any(|v| v == s) {
+                    Ok(Rv::Enum(s.clone()))
+                } else {
+                    Err(type_err(
+                        "table_cell_value",
+                        "значение Enum ячейки вне output_type.allowed_values",
+                    ))
                 }
-                if let Some((exp_q, _)) = self.output_qty_unit()
-                    && !unit.is_compatible_with(exp_q)
-                {
-                    return V::Err(E::Unit(UnitError::IncompatibleQuantities {
-                        from: *quantity,
-                        to: exp_q,
-                    }));
-                }
-                V::Ok(Out::Value(Rv::from_literal(lit)))
             }
-            _ => V::Ok(Out::Value(Rv::from_literal(lit))),
+            _ => Err(type_err(
+                "table_cell_value",
+                "тип литерала ячейки несовместим с output_type таблицы",
+            )),
+        };
+        res.map_or_else(V::Err, |v| V::Ok(Out::Value(v)))
+    }
+
+    /// Выполняет полную Fail-Closed проверку и канонизацию сорта результата `Cell::Formula`.
+    fn validate_runtime_output(&self, rv: Rv) -> Result<Rv, E> {
+        match (&self.t.output_type, rv) {
+            (
+                Pt::ScalarQuantity {
+                    quantity: exp_q, ..
+                },
+                Rv::Quantity {
+                    value,
+                    quantity,
+                    unit,
+                },
+            ) => {
+                check_qty_unit(quantity, unit)?;
+                check_rational_bits(&value)?;
+                check_expected_unit(quantity, unit, *exp_q)?;
+                Ok(Rv::Quantity {
+                    value,
+                    quantity,
+                    unit,
+                })
+            }
+            (
+                Pt::ScalarQuantity {
+                    quantity,
+                    canonical_unit,
+                },
+                Rv::Rational(v),
+            ) if is_dimless_or_count(*quantity) => {
+                check_rational_bits(&v)?;
+                self.convert_dimless_to_qty(&Rv::Rational(v), *quantity, *canonical_unit)
+            }
+            (
+                Pt::ScalarQuantity {
+                    quantity,
+                    canonical_unit,
+                },
+                Rv::Int(n),
+            ) if is_dimless_or_count(*quantity) => {
+                self.convert_dimless_to_qty(&Rv::Int(n), *quantity, *canonical_unit)
+            }
+            (Pt::ScalarInt, Rv::Int(n)) => Ok(Rv::Int(n)),
+            (Pt::ScalarInt, Rv::Rational(r)) => {
+                check_rational_bits(&r)?;
+                Ok(Rv::Rational(r))
+            }
+            (
+                Pt::ScalarInt,
+                Rv::Quantity {
+                    value,
+                    quantity: Pq::Count,
+                    unit,
+                },
+            ) => {
+                check_qty_unit(Pq::Count, unit)?;
+                check_rational_bits(&value)?;
+                Ok(Rv::Quantity {
+                    value,
+                    quantity: Pq::Count,
+                    unit,
+                })
+            }
+            (Pt::ScalarBool, v @ Rv::Bool(_))
+            | (Pt::ScalarString, v @ Rv::String(_))
+            | (Pt::ScalarDate, v @ Rv::Date(_))
+            | (Pt::FireRating, v @ Rv::FireRating(_)) => Ok(v),
+            (Pt::ScalarEnum { allowed_values }, Rv::Enum(s) | Rv::String(s))
+                if allowed_values.iter().any(|v| v == &s) =>
+            {
+                Ok(Rv::Enum(s))
+            }
+            (_, other) => Err(type_err(
+                "table_formula_output",
+                format!(
+                    "тип результата формулы ({}) несовместим с output_type таблицы",
+                    other.kind_name()
+                ),
+            )),
         }
     }
 
-    /// Проверяет Fail-Closed размерную согласованность значения, возвращённого `Cell::Formula`.
-    fn validate_runtime_output(&self, rv: Rv) -> Result<Rv, E> {
-        if let Rv::Quantity { quantity, unit, .. } = &rv {
-            check_qty_unit(*quantity, *unit)?;
-            if let Some((exp_q, _)) = self.output_qty_unit()
-                && !unit.is_compatible_with(exp_q)
-            {
-                return Err(E::Unit(UnitError::IncompatibleQuantities {
-                    from: *quantity,
-                    to: exp_q,
-                }));
-            }
-        }
-        Ok(rv)
+    /// Канонизует безразмерное/штучное `Rational`/`Int` в `Rv::Quantity` с единицей таблицы.
+    fn convert_dimless_to_qty(
+        &self,
+        rv: &Rv,
+        quantity: Pq,
+        canonical_unit: UnitOfMeasure,
+    ) -> Result<Rv, E> {
+        let target = self.t.output_unit.unwrap_or(canonical_unit);
+        check_qty_unit(quantity, target)?;
+        let conv = rv.convert_to_unit(target)?;
+        check_rational_bits(&conv)?;
+        Ok(Rv::Quantity {
+            value: conv,
+            quantity,
+            unit: target,
+        })
     }
 
     /// Вычисляет ячейку и извлекает число в рабочей единице таблицы для интерполяции.
@@ -146,7 +291,11 @@ impl TableCtx<'_> {
                 .map(|()| unit.to_canonical_affine().to_canonical(value)),
             _ => Err(E::NonNumericInterpolation(self.id())),
         };
-        res.map_or_else(V::Err, V::Ok)
+        res.and_then(|v| {
+            check_rational_bits(&v)?;
+            Ok(v)
+        })
+        .map_or_else(V::Err, V::Ok)
     }
 
     /// Упаковывает число после интерполяции или модификатора с учётом `output_type`.
