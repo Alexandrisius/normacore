@@ -1,14 +1,24 @@
-//! Модуль базового `Core IR` (`Expr`, `SmartTable`, лимиты `DoS` и общие перечисления).
+//! Модуль типизированного `Core IR` (`RulePackageIr`, `RuleIr`, `Expr`, `SmartTable`, `RuleSelector`).
 
 pub mod expr;
 pub(crate) mod expr_raw;
 pub mod limits;
+pub mod rule;
+pub mod scope;
+pub mod selector;
 pub mod table;
 pub(crate) mod table_checks;
 pub(crate) mod table_validate;
 pub mod types;
 
 pub use expr::{AggregateOp, BinaryOp, Expr, UnaryOp};
+pub use rule::{
+    AlternativeCompliance, DerivedPropertyDef, RuleBody, RuleIr, RulePackageIr, TableCmpOp,
+};
+pub use scope::{
+    ChapterScope, ClauseScope, DocumentMeta, DocumentScope, MergedScope, PartialRegulatoryScope,
+    RegulatoryScope, RuleScopeOverride, RuleSelector, SelectorCmpOp, SelectorPredicate,
+};
 pub use table::{
     AxisKey, AxisMatchMode, BonusDirection, CellValue, InterpolationMode, ModifierOp,
     ModifierPolicy, SimplicialDiagonal, SmartTable, TableAxis, TableDomain, TableEntry,

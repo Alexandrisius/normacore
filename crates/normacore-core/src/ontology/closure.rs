@@ -381,6 +381,14 @@ impl OntologyClosure {
         ancestors_disjoint(aa, ab, &self.disjoint_role_targets)
     }
 
+    /// Возвращает предвычисленный битмап ролей, несовместимых по `DisjointWith` с `id` (и предками).
+    #[must_use]
+    pub fn role_disjoint_forbidden_of(&self, id: RoleId) -> Option<&RoaringBitmap> {
+        self.role_id_to_idx
+            .get(&id)
+            .and_then(|&idx| self.role_disjoint_forbidden.get(idx))
+    }
+
     /// Проверяет без распаковки `RoaringBitmap`, совместимы ли наборы `required` и `excluded` ролей
     /// (учитывая иерархию и предвычисленные `role_disjoint_forbidden`).
     #[must_use]

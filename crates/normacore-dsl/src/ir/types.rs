@@ -2,10 +2,10 @@
 
 use normacore_core::{
     ClassId, DeonticModality, ExactRational, FireResistanceRating, NormDate, PhysicalQuantity,
-    PropertyType, UnitOfMeasure,
+    PropertyType, UnitOfMeasure, convert_exact,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::ir::limits::{
     CORE_IR_SCHEMA_VERSION, IrValidationError, MAX_ALTERNATIVE_BRANCHES, MAX_CROSS_REF_DEPTH,
@@ -92,10 +92,10 @@ pub enum ClauseVerifiability {
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DecidabilityProfile {
-    /// Чистая таблица решений (геометрическая проверка + `QF_LRA`).
-    DecidableTable,
     /// Линейная арифметика и конечные домены (`QF_LRA` / `QF_LIRA`, без `UF`).
     DecidableLinear,
+    /// Чистая таблица решений (геометрическая проверка + `QF_LRA`).
+    DecidableTable,
     /// Ограниченные кванторы / агрегации с `AggregationScope`.
     AggregateBounded,
     /// Нелинейные выражения (`QF_NRA`, например `Bilinear` или `Mul` двух переменных).
@@ -129,7 +129,7 @@ impl DecidabilityProfile {
 }
 
 /// Минимальный заголовок скомпилированного правила в `Core IR`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RuleHeader {
     /// Уникальный идентификатор правила.
     pub id: String,
@@ -139,6 +139,40 @@ pub struct RuleHeader {
     pub modality: DeonticModality,
     /// Профиль разрешимости, присвоенный тайпчекером.
     pub profile: DecidabilityProfile,
+}
+
+impl RuleHeader {
+    /// Проверяет идентификатор и ссылку на источник в заголовке правила.
+    pub fn validate(&self) -> Result<(), IrValidationError> {
+        validate_ident("rule_header.id", &self.id)?;
+        validate_text("rule_header.source_span", &self.source_span)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleHeader {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct R {
+            id: String,
+            source_span: String,
+            modality: DeonticModality,
+            profile: DecidabilityProfile,
+        }
+        let R {
+            id,
+            source_span,
+            modality,
+            profile,
+        } = R::deserialize(d)?;
+        let v = Self {
+            id,
+            source_span,
+            modality,
+            profile,
+        };
+        v.validate().map_err(serde::de::Error::custom)?;
+        Ok(v)
+    }
 }
 
 /// Поле нормативного контекста проекта `ProjectContextData` (точное соответствие `normacore-core`).
@@ -285,7 +319,7 @@ impl SpatialPredicateKind {
 }
 
 /// Типизированный константный литерал `Core IR` (строго без `f64`, инвариант I8).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LiteralValue {
     /// Безразмерное точное рациональное число.
@@ -315,15 +349,73 @@ pub enum LiteralValue {
     Class(ClassId),
 }
 
+impl<'de> Deserialize<'de> for LiteralValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Raw {
+            Rational(ExactRational),
+            Quantity {
+                value: ExactRational,
+                quantity: PhysicalQuantity,
+                unit: UnitOfMeasure,
+            },
+            Int(i64),
+            Bool(bool),
+            String(String),
+            Enum(String),
+            Date(NormDate),
+            FireRating(FireResistanceRating),
+            Class(ClassId),
+        }
+        let v = match Raw::deserialize(d)? {
+            Raw::Rational(x) => Self::Rational(x),
+            Raw::Quantity {
+                value: v,
+                quantity: q,
+                unit: u,
+            } => Self::Quantity {
+                value: v,
+                quantity: q,
+                unit: u,
+            },
+            Raw::Int(x) => Self::Int(x),
+            Raw::Bool(x) => Self::Bool(x),
+            Raw::String(x) => Self::String(x),
+            Raw::Enum(x) => Self::Enum(x),
+            Raw::Date(x) => Self::Date(x),
+            Raw::FireRating(x) => Self::FireRating(x),
+            Raw::Class(x) => Self::Class(x),
+        };
+        v.validate().map_err(serde::de::Error::custom)?;
+        Ok(v)
+    }
+}
+
 impl LiteralValue {
-    /// Проверяет внутреннюю согласованность литерала (единицы СИ, коды `Enum` и строковые поля).
+    /// Проверяет согласованность литерала (единицы СИ, лимит битности в исходной и канонической
+    /// единице, коды `Enum` и строки).
     pub fn validate(&self) -> Result<(), IrValidationError> {
+        let bits = |v| {
+            let err = |_| IrValidationError::InvalidScope("превышен лимит битности числа");
+            crate::tables::axis_ops::check_rational_bits(v).map_err(err)
+        };
         match self {
-            Self::Quantity { quantity, unit, .. } if !unit.is_compatible_with(*quantity) => {
-                Err(IrValidationError::IncompatibleLiteralUnit {
-                    quantity: *quantity,
-                    unit: *unit,
-                })
+            Self::Rational(v) => bits(v),
+            Self::Quantity {
+                value: v,
+                quantity: q,
+                unit: u,
+            } => {
+                let bad = || IrValidationError::IncompatibleLiteralUnit {
+                    quantity: *q,
+                    unit: *u,
+                };
+                if !u.is_compatible_with(*q) {
+                    return Err(bad());
+                }
+                bits(v)?;
+                bits(&convert_exact(v, *u, q.canonical_unit()).map_err(|_| bad())?)
             }
             Self::Enum(code) => validate_ident("literal.enum", code),
             Self::String(text) => validate_text("literal.string", text),

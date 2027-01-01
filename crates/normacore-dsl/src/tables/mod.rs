@@ -1,6 +1,6 @@
 //! Движок вычисления нормативных таблиц `SmartTables v3` (интерполяция, `EvalBudget` и модификаторы).
 
-mod axis_ops;
+pub(crate) mod axis_ops;
 mod cell_eval;
 pub mod eval;
 pub mod interp;
