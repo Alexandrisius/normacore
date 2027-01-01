@@ -1,7 +1,7 @@
 //! Детерминированный граф T-Box онтологии (`OntologyGraph`), ошибки `OntologyError`,
 //! мягкое удаление без каскада и точка входа для `effective_properties` и `OntologyClosure`.
 
-use rustc_hash::FxHashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 pub(crate) use crate::ontology::seed::IndexedStore;
@@ -30,11 +30,11 @@ pub struct OntologyGraph {
     pub(crate) roles: IndexedStore<RoleId, RoleDefinition>,
     properties: IndexedStore<PropId, PropertyDefinition>,
     relations: IndexedStore<RelationId, RelationDefinition>,
-    pub(crate) root_classes: FxHashMap<UpperRootKind, ClassId>,
-    pub(crate) root_roles: FxHashMap<UpperRoleKind, RoleId>,
+    pub(crate) root_classes: HashMap<UpperRootKind, ClassId>,
+    pub(crate) root_roles: HashMap<UpperRoleKind, RoleId>,
     pub(crate) standard_props: Option<StandardProps>,
-    /// Обратный индекс входящих `equivalent_to` для симметричного обхода асимметричных записей.
-    equiv_reverse: FxHashMap<ClassId, Vec<ClassId>>,
+    /// Обратный индекс входящих `equivalent_to` (`HashSet` исключает $O(K^2)$ и `HashDoS`).
+    equiv_reverse: HashMap<ClassId, HashSet<ClassId>>,
 }
 
 impl OntologyGraph {
@@ -219,10 +219,9 @@ impl OntologyGraph {
         self.classes.upsert(id, id.0, def, |c| &c.code);
     }
 
-    /// Возвращает срез классов, ссылающихся на `id` через `equivalent_to` (обратный индекс).
-    #[must_use]
-    pub(super) fn incoming_equivalents(&self, id: ClassId) -> &[ClassId] {
-        self.equiv_reverse.get(&id).map_or(&[], Vec::as_slice)
+    /// Возвращает итератор входящих `equivalent_to` ссылок на `id` (обратный индекс).
+    pub(super) fn incoming_equivalents(&self, id: ClassId) -> impl Iterator<Item = ClassId> + '_ {
+        self.equiv_reverse.get(&id).into_iter().flatten().copied()
     }
 
     /// Добавляет ребро `child -> parent`, проверяя циклы, статус родителя, `FrozenRoot` и `is_primary`.
@@ -243,12 +242,8 @@ impl OntologyGraph {
         if child_cls.is_frozen() {
             return Err(E::FrozenRootMutation(child));
         }
-        if is_primary
-            && child_cls
-                .parents
-                .iter()
-                .any(|e| e.is_primary && e.parent != parent)
-        {
+        let c = child_cls;
+        if is_primary && c.parents.iter().any(|e| e.is_primary && e.parent != parent) {
             return Err(E::MultiplePrimaryParents(child));
         }
         if reaches_upward_mode(self, parent, child, false) {

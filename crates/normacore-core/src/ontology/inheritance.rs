@@ -1,10 +1,9 @@
 //! Детерминированное наследование свойств классов T-Box с проверкой циклов (включая
 //! `equivalent_to`), обнаружением diamond-конфликтов и перебалансировкой `is_primary` при удалении.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use roaring::RoaringBitmap;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ids::{ClassId, PropId};
 use crate::ontology::graph::{IndexedStore, OntologyError, OntologyGraph};
@@ -97,18 +96,23 @@ pub(super) fn build_equiv_ancestors(
     ids: &[ClassId],
     parents_of: &[Vec<usize>],
     dsu: &mut Dsu,
-) -> Result<(Vec<RoaringBitmap>, FxHashMap<ClassId, RoaringBitmap>), OntologyError> {
+) -> Result<(Vec<RoaringBitmap>, HashMap<ClassId, RoaringBitmap>), OntologyError> {
     let n = ids.len();
     let (mut root_to_comp, mut comp_of, mut members) = (
-        FxHashMap::default(),
+        vec![usize::MAX; n],
         vec![0usize; n],
         Vec::<Vec<usize>>::new(),
     );
     for (u, slot) in comp_of.iter_mut().enumerate() {
-        let c = *root_to_comp.entry(dsu.find(u)).or_insert_with(|| {
+        let r = dsu.find(u);
+        let c = if root_to_comp[r] == usize::MAX {
+            let next = members.len();
             members.push(Vec::new());
-            members.len() - 1
-        });
+            root_to_comp[r] = next;
+            next
+        } else {
+            root_to_comp[r]
+        };
         *slot = c;
         members[c].push(u);
     }
@@ -131,7 +135,7 @@ pub(super) fn build_equiv_ancestors(
         OntologyError::CycleDetected(ids[members[bad].first().copied().unwrap_or(0)])
     })?;
     let mut comp_anc = vec![RoaringBitmap::new(); members.len()];
-    let mut equiv_groups: FxHashMap<ClassId, RoaringBitmap> = FxHashMap::default();
+    let mut equiv_groups: HashMap<ClassId, RoaringBitmap> = HashMap::new();
     for c in comp_topo {
         let mut bm = RoaringBitmap::new();
         for &m in &members[c] {
@@ -160,9 +164,9 @@ pub(super) fn build_equiv_ancestors(
     Ok((ancestors, equiv_groups))
 }
 
-/// Обновляет обратный индекс `equiv_reverse` при перезаписи класса с `id`.
+/// Обновляет обратный индекс `equiv_reverse` за $O(1)$ на ребро при перезаписи класса `id`.
 pub(super) fn sync_equiv_reverse(
-    equiv_reverse: &mut FxHashMap<ClassId, Vec<ClassId>>,
+    equiv_reverse: &mut HashMap<ClassId, HashSet<ClassId>>,
     id: ClassId,
     old_eqs: Option<&[ClassId]>,
     new_eqs: &[ClassId],
@@ -170,7 +174,7 @@ pub(super) fn sync_equiv_reverse(
     if let Some(prev) = old_eqs {
         for &target in prev {
             if let Some(rev) = equiv_reverse.get_mut(&target) {
-                rev.retain(|&src| src != id);
+                rev.remove(&id);
                 if rev.is_empty() {
                     equiv_reverse.remove(&target);
                 }
@@ -179,10 +183,7 @@ pub(super) fn sync_equiv_reverse(
     }
     for &target in new_eqs {
         if target != id {
-            let entry = equiv_reverse.entry(target).or_default();
-            if !entry.contains(&id) {
-                entry.push(id);
-            }
+            equiv_reverse.entry(target).or_default().insert(id);
         }
     }
 }
@@ -199,7 +200,7 @@ pub(super) fn reaches_upward_mode(
     if !require_parent && start == target {
         return true;
     }
-    let mut visited = FxHashSet::default();
+    let mut visited = HashSet::new();
     let mut stack = vec![(start, false)];
     visited.insert((start, false));
     while let Some((cur, used_parent)) = stack.pop() {
@@ -224,7 +225,7 @@ pub(super) fn reaches_upward_mode(
             .equivalent_to
             .iter()
             .copied()
-            .chain(graph.incoming_equivalents(cur).iter().copied())
+            .chain(graph.incoming_equivalents(cur))
         {
             if graph.class(nxt).is_some_and(|c| !c.is_deleted()) {
                 if (!require_parent || used_parent) && nxt == target {
@@ -257,7 +258,7 @@ pub(crate) fn compute_effective_properties(
     // 1. Детерминированная цепочка достижимых предков и эквивалентных классов:
     //    `self` -> `primary` -> остальные активные родители (включая возможный 2-й `is_primary`)
     //    -> активные эквивалентные соседи `equivalent_to` (по возрастанию `ClassId`).
-    let (mut chain, mut seen) = (Vec::new(), FxHashSet::default());
+    let (mut chain, mut seen) = (Vec::new(), HashSet::new());
     push_primary_chain(graph, Some(class_id), &mut seen, &mut chain);
     let mut cursor = 0;
     while cursor < chain.len() {
@@ -279,7 +280,7 @@ pub(crate) fn compute_effective_properties(
                 .equivalent_to
                 .iter()
                 .copied()
-                .chain(graph.incoming_equivalents(cid).iter().copied())
+                .chain(graph.incoming_equivalents(cid))
                 .filter(|&eq| is_active(eq) && !seen.contains(&eq))
                 .collect();
             equivs.sort_unstable();
@@ -291,8 +292,7 @@ pub(crate) fn compute_effective_properties(
     }
 
     // 2. Детекция циклов (вкл. DSU-конденсацию `equivalent_to`), построение `anc` и `own_properties`.
-    let idx_of: FxHashMap<ClassId, usize> =
-        chain.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+    let idx_of: HashMap<ClassId, usize> = chain.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); chain.len()];
     let mut by_prop: BTreeMap<PropId, Vec<(ClassId, &ClassPropertyBinding)>> = BTreeMap::new();
     let mut has_equiv = false;
@@ -309,8 +309,9 @@ pub(crate) fn compute_effective_properties(
                 && cls
                     .equivalent_to
                     .iter()
-                    .chain(graph.incoming_equivalents(cid).iter())
-                    .any(|eq| *eq != cid && idx_of.contains_key(eq))
+                    .copied()
+                    .chain(graph.incoming_equivalents(cid))
+                    .any(|eq| eq != cid && idx_of.contains_key(&eq))
             {
                 has_equiv = true;
             }
@@ -324,10 +325,11 @@ pub(crate) fn compute_effective_properties(
         let mut dsu = Dsu::new(chain.len());
         for (u, &cid) in chain.iter().enumerate() {
             if let Some(cls) = graph.class(cid) {
-                for &eq in cls
+                for eq in cls
                     .equivalent_to
                     .iter()
-                    .chain(graph.incoming_equivalents(cid).iter())
+                    .copied()
+                    .chain(graph.incoming_equivalents(cid))
                 {
                     if let Some(&v) = idx_of.get(&eq)
                         && u != v
@@ -437,7 +439,7 @@ pub(super) fn rebalance_after_delete(
 fn push_primary_chain(
     graph: &OntologyGraph,
     mut node: Option<ClassId>,
-    seen: &mut FxHashSet<ClassId>,
+    seen: &mut HashSet<ClassId>,
     chain: &mut Vec<ClassId>,
 ) {
     while let Some(cid) = node {

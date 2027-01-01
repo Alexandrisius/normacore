@@ -4,8 +4,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use rustc_hash::FxHashMap;
-
 use crate::context::Jurisdiction;
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
 use crate::ontology::graph::{OntologyError, OntologyGraph};
@@ -22,8 +20,8 @@ use crate::units::{PhysicalQuantity, UnitOfMeasure};
 pub(crate) struct IndexedStore<Id: Copy + Eq + Hash, T> {
     /// Плотный список записей в детерминированном порядке добавления.
     pub(crate) items: Vec<T>,
-    /// Индекс позиции записи по её плотному числовому идентификатору.
-    by_id: FxHashMap<Id, usize>,
+    /// Индекс позиции записи по её плотному числовому идентификатору (`SipHash` от `HashDoS`).
+    by_id: HashMap<Id, usize>,
     /// Индекс уникальности и поиска идентификатора по строковому коду (`SipHash` от `HashDoS`).
     by_code: HashMap<String, Id>,
     /// Следующий свободный сырой числовой идентификатор (`u64` исключает переполнение `u32`).
@@ -34,7 +32,7 @@ impl<Id: Copy + Eq + Hash, T> Default for IndexedStore<Id, T> {
     fn default() -> Self {
         Self {
             items: Vec::new(),
-            by_id: FxHashMap::default(),
+            by_id: HashMap::new(),
             by_code: HashMap::new(),
             next_id: 0,
         }

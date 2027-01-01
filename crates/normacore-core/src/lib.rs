@@ -1,5 +1,6 @@
 //! Ядро базовых доменных типов, точной рациональной арифметики, единиц СИ,
-//! федерации мега-BIM, Upper Ontology T-Box и аксиом `C_hard`/`C_plausible` `NormaCore`.
+//! федерации мега-BIM, Upper Ontology T-Box, аксиом `C_hard`/`C_plausible`
+//! и Closed-World валидатора `NormaCore`.
 
 pub mod axioms;
 pub mod context;
@@ -26,10 +27,13 @@ pub use ids::{
 pub use math::{ColumnScale, ExactRational, MathError, RoundMode, ScaledColumnValue, ScaledI64};
 pub use ontology::{
     Cardinality, ClassDefinition, ClassLifecycle, ClassMutability, ClassPropertyBinding,
-    FireResistanceRating, InheritedProperty, JurisdictionProfile, MaterialLayer, MeasurementMethod,
-    OntologyClosure, OntologyError, OntologyGraph, OntologyScope, ParentEdge, PropertyDefinition,
-    PropertyType, PropertyValue, RelationDefinition, RoleDefinition, RootCategory, StandardProps,
-    StructFieldDef, UpperRoleKind, UpperRootKind,
+    DisjointExplanation, ExportError, FireResistanceRating, InheritedProperty, JurisdictionProfile,
+    MaterialLayer, MeasurementMethod, OntologyClosure, OntologyError, OntologyGraph, OntologyScope,
+    ParentEdge, PropertyDefinition, PropertyType, PropertyValue, RelationDefinition,
+    RoleDefinition, RoleDisjointExplanation, RootCategory, StandardProps, StructFieldDef,
+    TBoxIssue, TBoxIssueKind, TBoxSeverity, TBoxValidationReport, TBoxValidator, UpperRoleKind,
+    UpperRootKind, ValidationStats, export_owl_jsonld, export_owl_turtle, export_skos_turtle,
+    import_owl_jsonld,
 };
 pub use status::{
     ComplianceStatus, ComplianceVerdict, DeonticModality, GeometryQuality, SubstantiationKind,
