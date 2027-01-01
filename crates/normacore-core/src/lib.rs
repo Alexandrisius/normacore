@@ -1,13 +1,19 @@
 //! Ядро базовых доменных типов, точной рациональной арифметики, единиц СИ,
-//! федерации мега-BIM и контекста проекта/площадки `NormaCore`.
+//! федерации мега-BIM, Upper Ontology T-Box и аксиом `C_hard`/`C_plausible` `NormaCore`.
 
+pub mod axioms;
 pub mod context;
 pub mod date;
 pub mod ids;
 pub mod math;
+pub mod ontology;
 pub mod status;
 pub mod units;
 
+pub use axioms::{
+    AxiomCmpOp, AxiomEvalStatus, AxiomExpr, AxiomLayer, AxiomLibrary, InstanceSnapshot,
+    OntologyAxiom, RationalBound,
+};
 pub use context::{
     ClimateParameterClass, Jurisdiction, LifecycleScope, NeighborBuildingInfo, ProjectContextData,
     SiteContextData,
@@ -18,6 +24,13 @@ pub use ids::{
     ModelFederation, ModelShard, PropId, RelationId, RoleId, ShardId, ShardRegistration, StringId,
 };
 pub use math::{ColumnScale, ExactRational, MathError, RoundMode, ScaledColumnValue, ScaledI64};
+pub use ontology::{
+    Cardinality, ClassDefinition, ClassLifecycle, ClassMutability, ClassPropertyBinding,
+    FireResistanceRating, InheritedProperty, JurisdictionProfile, MaterialLayer, MeasurementMethod,
+    OntologyClosure, OntologyError, OntologyGraph, OntologyScope, ParentEdge, PropertyDefinition,
+    PropertyType, PropertyValue, RelationDefinition, RoleDefinition, RootCategory, StandardProps,
+    StructFieldDef, UpperRoleKind, UpperRootKind,
+};
 pub use status::{
     ComplianceStatus, ComplianceVerdict, DeonticModality, GeometryQuality, SubstantiationKind,
     SubstantiationRef,
