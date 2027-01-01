@@ -332,16 +332,22 @@ fn check_disjoint_all(
         |cid| closure.equiv_group_of(cid).and_then(RoaringBitmap::min),
         |cid, cf| is_class_root_in(graph, closure, cid, cf),
         |u, tgt, out| {
+            let mut raw = 0usize;
             if let Some(c) = graph.class(u) {
-                out.extend(
-                    c.parents
-                        .iter()
-                        .map(|e| e.parent)
-                        .chain(c.equivalent_to.iter().copied())
-                        .chain(graph.incoming_equivalents(u))
-                        .filter(|&n| closure.is_subclass_of(n, tgt)),
-                );
+                for n in c
+                    .parents
+                    .iter()
+                    .map(|e| e.parent)
+                    .chain(c.equivalent_to.iter().copied())
+                    .chain(graph.incoming_equivalents(u))
+                {
+                    raw = raw.saturating_add(1);
+                    if closure.is_subclass_of(n, tgt) {
+                        out.push(n);
+                    }
+                }
             }
+            raw
         },
     );
     for (class_id, disjoint_a, disjoint_b, path_to_a, path_to_b) in cls_hits {
@@ -371,18 +377,32 @@ fn check_disjoint_all(
         RoleId,
         |_| None,
         |rid, cf| {
-            graph
-                .role(rid)
-                .is_some_and(|r| !r.parents.iter().any(|&p| p != rid && cf.contains(p.0)))
+            let Some(r) = graph.role(rid) else {
+                return (false, 1);
+            };
+            let mut checked = 0usize;
+            for &p in &r.parents {
+                checked = checked.saturating_add(1);
+                if p != rid && cf.contains(p.0) {
+                    return (false, checked);
+                }
+            }
+            (true, checked.max(1))
         },
         |u, tgt, out| {
+            let mut raw = 0usize;
             if let Some(r) = graph.role(u) {
-                out.extend(r.parents.iter().copied().filter(|&n| {
-                    closure
+                for &n in &r.parents {
+                    raw = raw.saturating_add(1);
+                    if closure
                         .role_ancestors_of(n)
                         .is_some_and(|a| a.contains(tgt.0))
-                }));
+                    {
+                        out.push(n);
+                    }
+                }
             }
+            raw
         },
     );
     for (role_id, disjoint_a, disjoint_b, path_to_a, path_to_b) in role_hits {

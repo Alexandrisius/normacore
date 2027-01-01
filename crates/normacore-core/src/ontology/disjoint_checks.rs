@@ -25,26 +25,40 @@ const MAX_TOTAL_BFS_OPS: usize = 500_000;
 pub(super) type DisjointHit<Id> = (Id, Id, Id, Vec<Id>, Vec<Id>);
 
 /// Проверяет, является ли класс `cid` корневой точкой множества `set` с учётом `equivalent_to`.
+///
+/// Возвращает `(is_root, checked_edges)` — результат и число просмотренных родительских рёбер
+/// для точного учёта в анти-`DoS` бюджете `scans`.
 pub(super) fn is_class_root_in(
     graph: &OntologyGraph,
     closure: &OntologyClosure,
     cid: ClassId,
     set: &RoaringBitmap,
-) -> bool {
+) -> (bool, usize) {
+    let mut checked = 0usize;
     if let Some(eq_bm) = closure.equiv_group_of(cid) {
-        eq_bm.iter().all(|raw| {
-            graph.class(ClassId(raw)).is_some_and(|m| {
-                !m.parents
-                    .iter()
-                    .any(|e| !eq_bm.contains(e.parent.0) && set.contains(e.parent.0))
-            })
-        })
+        for raw in eq_bm {
+            let Some(m) = graph.class(ClassId(raw)) else {
+                return (false, checked.max(1));
+            };
+            for e in &m.parents {
+                checked = checked.saturating_add(1);
+                if !eq_bm.contains(e.parent.0) && set.contains(e.parent.0) {
+                    return (false, checked);
+                }
+            }
+        }
+        (true, checked.max(1))
     } else {
-        graph.class(cid).is_some_and(|c| {
-            !c.parents
-                .iter()
-                .any(|e| e.parent != cid && set.contains(e.parent.0))
-        })
+        let Some(c) = graph.class(cid) else {
+            return (false, 1);
+        };
+        for e in &c.parents {
+            checked = checked.saturating_add(1);
+            if e.parent != cid && set.contains(e.parent.0) {
+                return (false, checked);
+            }
+        }
+        (true, checked.max(1))
     }
 }
 
@@ -58,8 +72,8 @@ pub(super) fn find_disjoint_roots<'a, Id: Copy + Ord + Hash>(
     raw_of: fn(Id) -> u32,
     from_raw: fn(u32) -> Id,
     equiv_rep_of: impl Fn(Id) -> Option<u32>,
-    is_root: impl Fn(Id, &RoaringBitmap) -> bool,
-    neighbors: impl Fn(Id, Id, &mut Vec<Id>),
+    is_root: impl Fn(Id, &RoaringBitmap) -> (bool, usize),
+    neighbors: impl Fn(Id, Id, &mut Vec<Id>) -> usize,
 ) -> Vec<DisjointHit<Id>> {
     let (mut per_root, mut hits) = (HashMap::<Id, usize>::new(), Vec::new());
     let (mut scans, mut total_path_nodes, mut bfs_ops) = (0usize, 0usize, 0usize);
@@ -91,32 +105,37 @@ pub(super) fn find_disjoint_roots<'a, Id: Copy + Ord + Hash>(
         // Кэш `is_root` по представителю `equivalent_to` исключает $O(|eq|^2)$ внутри одной пары.
         let mut eq_root_cache: HashMap<u32, bool> = HashMap::new();
         for root in cands.iter().map(from_raw) {
-            scans = scans.saturating_add(1);
             if budget_exceeded(hits.len(), scans, total_path_nodes, bfs_ops) {
                 break;
             }
             let cnt = per_root.get(&root).copied().unwrap_or(0);
             if cnt >= MAX_DISJOINT_ISSUES_PER_ROOT {
+                scans = scans.saturating_add(1);
                 continue;
             }
-            let root_ok = if let Some(rep) = equiv_rep_of(root) {
-                *eq_root_cache
-                    .entry(rep)
-                    .or_insert_with(|| is_root(root, &conflict))
+            let (root_ok, checked) = if let Some(rep) = equiv_rep_of(root) {
+                if let Some(&cached) = eq_root_cache.get(&rep) {
+                    (cached, 1)
+                } else {
+                    let (ok, edges) = is_root(root, &conflict);
+                    eq_root_cache.insert(rep, ok);
+                    (ok, edges)
+                }
             } else {
                 is_root(root, &conflict)
             };
+            scans = scans.saturating_add(checked.max(1));
             if !root_ok {
                 continue;
             }
             let bfs_limit = (!hits.is_empty()).then_some(MAX_TOTAL_BFS_OPS);
             let Some(pa) = bfs_path_up(root, a, &mut bfs_ops, bfs_limit, |u, out| {
-                neighbors(u, a, out);
+                neighbors(u, a, out)
             }) else {
                 break;
             };
             let Some(pb) = bfs_path_up(root, b, &mut bfs_ops, bfs_limit, |u, out| {
-                neighbors(u, b, out);
+                neighbors(u, b, out)
             }) else {
                 break;
             };
@@ -130,14 +149,14 @@ pub(super) fn find_disjoint_roots<'a, Id: Copy + Ord + Hash>(
 
 /// Обобщённый короткий направленный `BFS` вверх по иерархии от `start` к `target` (`SipHash`).
 ///
-/// При заданном `ops_limit` (активируется только после ≥ 1 подтверждённой ошибки)
-/// возвращает `None`, не допуская `CPU` `DoS` на графах с гигантскими хабами.
+/// Учитывает число **сырых** просмотренных рёбер до фильтрации в `bfs_ops`; при превышении
+/// `ops_limit` (активируется только после ≥ 1 ошибки) возвращает `None`.
 fn bfs_path_up<Id: Copy + Ord + Hash>(
     start: Id,
     target: Id,
     bfs_ops: &mut usize,
     ops_limit: Option<usize>,
-    mut neighbors: impl FnMut(Id, &mut Vec<Id>),
+    mut neighbors: impl FnMut(Id, &mut Vec<Id>) -> usize,
 ) -> Option<Vec<Id>> {
     if start == target {
         return Some(vec![start]);
@@ -147,8 +166,8 @@ fn bfs_path_up<Id: Copy + Ord + Hash>(
     let mut nexts = Vec::new();
     while let Some(cur) = q.pop_front() {
         nexts.clear();
-        neighbors(cur, &mut nexts);
-        *bfs_ops = bfs_ops.saturating_add(nexts.len().max(1));
+        let raw_scanned = neighbors(cur, &mut nexts);
+        *bfs_ops = bfs_ops.saturating_add(raw_scanned.max(1));
         if ops_limit.is_some_and(|lim| *bfs_ops >= lim) {
             return None;
         }

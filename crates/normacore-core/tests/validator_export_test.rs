@@ -5237,3 +5237,133 @@ fn anti_dos_diamond_hub_large_enum_array_and_deep_role_chain_stay_linear() {
         "анти-DoS сценарий должен выполняться линейно, а занял {elapsed:?}"
     );
 }
+
+/// Проверяет Fail-Closed отклонение дублирующихся имён полей в `PropertyType::Struct`
+/// (как в базовом типе, так и в сужении `override_type_constraint`) и отсутствие
+/// `"null"^^rdf:JSON` полей (`skip_serializing_if`) при экспорте `JSON-LD 1.1`.
+#[test]
+fn struct_duplicate_fields_rejected_fail_closed_and_jsonld_skips_none_json_fields() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+
+    // 1. Базовый тип `Struct` с дублирующимся именем поля `x` (второй дубль `required: true`).
+    let dup_base_prop = graph
+        .add_property(
+            "dup_base_struct",
+            "Структура с дублем поля",
+            PropertyType::Struct {
+                fields: vec![
+                    StructFieldDef {
+                        name: "x".to_owned(),
+                        field_type: PropertyType::ScalarInt,
+                        required: false,
+                    },
+                    StructFieldDef {
+                        name: "x".to_owned(),
+                        field_type: PropertyType::ScalarInt,
+                        required: true,
+                    },
+                ],
+            },
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+    // 2. Чистый базовый `Struct`, но `override_type_constraint` содержит дубль поля `x`.
+    let clean_base_prop = graph
+        .add_property(
+            "clean_base_struct",
+            "Чистая структура",
+            PropertyType::Struct {
+                fields: vec![StructFieldDef {
+                    name: "x".to_owned(),
+                    field_type: PropertyType::ScalarInt,
+                    required: true,
+                }],
+            },
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+
+    let cls = support::add_semantic_class(
+        &mut graph,
+        "DupStructWall",
+        "Стена с дублями Struct",
+        UpperRootKind::Wall,
+        wall_id,
+    );
+    graph
+        .bind_class_property(
+            cls,
+            ClassPropertyBinding {
+                prop_id: dup_base_prop,
+                required: false,
+                default_value: Some(PropertyValue::Struct(BTreeMap::new())),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    graph
+        .bind_class_property(
+            cls,
+            ClassPropertyBinding {
+                prop_id: clean_base_prop,
+                required: false,
+                default_value: None,
+                override_type_constraint: Some(PropertyType::Struct {
+                    fields: vec![
+                        StructFieldDef {
+                            name: "x".to_owned(),
+                            field_type: PropertyType::ScalarInt,
+                            required: true,
+                        },
+                        StructFieldDef {
+                            name: "x".to_owned(),
+                            field_type: PropertyType::ScalarString,
+                            required: false,
+                        },
+                    ],
+                }),
+            },
+        )
+        .unwrap();
+
+    let report = TBoxValidator::validate(&graph);
+    assert!(!report.is_valid);
+    for prop_id in [dup_base_prop, clean_base_prop] {
+        assert!(report.issues.contains(&TBoxIssue::error(
+            TBoxIssueKind::InvalidPropertyDefaultValue {
+                class_id: cls,
+                prop_id,
+            }
+        )));
+    }
+
+    // 3. В экспортированном `JSON-LD` опциональные `@json`-поля при `None` опускаются (нет `null`).
+    let jld = export_owl_jsonld(&graph, "https://normacore.org/onto#");
+    let nodes = jld.get("@graph").and_then(Value::as_array).unwrap();
+    let prop_node = nodes
+        .iter()
+        .find(|n| n.get("nc:code") == Some(&json!("clean_base_struct")))
+        .unwrap();
+    assert!(prop_node.get("nc:measurementMethod").is_none());
+    let cls_node = nodes
+        .iter()
+        .find(|n| n.get("nc:code") == Some(&json!("DupStructWall")))
+        .unwrap();
+    let own = cls_node
+        .get("nc:ownProperties")
+        .and_then(Value::as_array)
+        .unwrap();
+    for b in own {
+        if let Some(v) = b.get("defaultValue") {
+            assert!(!v.is_null());
+        }
+        if let Some(v) = b.get("overrideTypeConstraint") {
+            assert!(!v.is_null());
+        }
+    }
+}

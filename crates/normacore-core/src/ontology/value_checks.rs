@@ -21,7 +21,9 @@ const MAX_TYPE_REFINEMENT_DEPTH: usize = 32;
 struct StructTypeIndex<'a> {
     /// Число уникальных обязательных полей (`required == true`).
     required_count: usize,
-    /// Карта `имя поля -> (тип поля, флаг required)` (при дублях имени побеждает первое поле).
+    /// Признак дублирующихся имён полей (нарушает однозначность closed-record, Fail-Closed).
+    has_duplicate_fields: bool,
+    /// Карта `имя поля -> (тип поля, флаг required)`.
     fields: HashMap<&'a str, (&'a PropertyType, bool)>,
 }
 
@@ -53,16 +55,20 @@ impl<'a> TypeCache<'a> {
         self.structs.entry(key).or_insert_with(|| {
             let mut map = HashMap::with_capacity(fields.len());
             let mut required_count = 0usize;
+            let mut has_duplicate_fields = false;
             for f in fields {
-                map.entry(f.name.as_str()).or_insert_with(|| {
-                    if f.required {
-                        required_count += 1;
-                    }
-                    (&f.field_type, f.required)
-                });
+                if map
+                    .insert(f.name.as_str(), (&f.field_type, f.required))
+                    .is_some()
+                {
+                    has_duplicate_fields = true;
+                } else if f.required {
+                    required_count += 1;
+                }
             }
             StructTypeIndex {
                 required_count,
+                has_duplicate_fields,
                 fields: map,
             }
         })
@@ -152,15 +158,18 @@ fn is_type_refinement<'a>(
             is_type_refinement(b, s, depth + 1, cache)
         }
         (T::Struct { fields: b }, T::Struct { fields: s }) => {
-            // Собираем пары дочерних проверок из кэшированного индекса `base` без повторных аллокаций `base`.
-            let (base_req_count, pairs) = {
+            // Собираем пары дочерних проверок из кэшированного индекса `base`, отклоняя дубликаты полей.
+            let pairs = {
                 let idx = cache.struct_index(base, b);
+                if idx.has_duplicate_fields {
+                    return false;
+                }
                 let mut seen_sub = HashSet::with_capacity(s.len());
                 let mut matched_req = 0usize;
                 let mut checks = Vec::with_capacity(s.len());
                 for sf in s {
                     if !seen_sub.insert(sf.name.as_str()) {
-                        continue;
+                        return false;
                     }
                     let Some(&(bf_ty, bf_req)) = idx.fields.get(sf.name.as_str()) else {
                         return false;
@@ -176,9 +185,8 @@ fn is_type_refinement<'a>(
                 if matched_req != idx.required_count {
                     return false;
                 }
-                (idx.required_count, checks)
+                checks
             };
-            let _ = base_req_count;
             pairs
                 .into_iter()
                 .all(|(bt, st)| is_type_refinement(bt, st, depth + 1, cache))
@@ -250,6 +258,9 @@ fn value_matches_type<'a>(
             }
             (T::Struct { fields }, V::Struct(map)) => {
                 let idx = cache.struct_index(ty, fields);
+                if idx.has_duplicate_fields {
+                    return false;
+                }
                 let mut matched_req = 0usize;
                 for (k, v) in map {
                     let Some(&(ft, is_req)) = idx.fields.get(k.as_str()) else {

@@ -237,9 +237,9 @@ pub(super) struct JsonPropBinding {
     pub(super) property: String,
     #[serde(default)]
     pub(super) required: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) default_value: Option<PropertyValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) override_type_constraint: Option<PropertyType>,
 }
 
@@ -339,6 +339,7 @@ pub(super) enum JsonBody {
         #[serde(rename = "nc:valueType")]
         value_type: PropertyType,
         #[serde(rename = "nc:measurementMethod", default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         measurement_method: Option<MeasurementMethod>,
         #[serde(rename = "nc:jurisdictionProfile", default = "def_jur")]
         jurisdiction_profile: JurisdictionProfile,

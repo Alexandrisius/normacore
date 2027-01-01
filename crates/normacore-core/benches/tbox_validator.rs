@@ -118,7 +118,7 @@ fn build_synthetic_tbox_100k() -> (OntologyGraph, Vec<ClassId>) {
                 true,
                 false,
             );
-            // Привязываем валидное свойство на первый миксин ветки, чтобы замерять `property_checks`.
+            // Привязываем валидное свойство на первый миксин ветки, чтобы замерять `diamond_checks`/`value_checks`.
             if m_idx == 0
                 && let Some(prop_id) = thickness_prop
             {

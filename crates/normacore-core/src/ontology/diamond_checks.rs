@@ -112,6 +112,7 @@ pub(super) fn check_diamond_conflicts(
     }
 
     let mut found: Vec<(ClassId, PropId)> = Vec::new();
+    let mut strict_cache: HashMap<Vec<u32>, HashMap<u32, RoaringBitmap>> = HashMap::new();
     let mut scans = 0usize;
     for (prop_id, owners) in props {
         if emitted >= MAX_DIAMOND_ISSUES || (emitted >= 1 && scans >= MAX_DIAMOND_SCANS) {
@@ -124,6 +125,7 @@ pub(super) fn check_diamond_conflicts(
             &owners,
             &join_nodes,
             &self_conflicted,
+            &mut strict_cache,
             &mut found,
             &mut emitted,
             &mut scans,
@@ -147,6 +149,7 @@ fn check_single_prop_diamonds(
     owners: &[(ClassId, &ClassPropertyBinding)],
     join_nodes: &RoaringBitmap,
     self_conflicted: &HashSet<(ClassId, PropId)>,
+    strict_cache: &mut HashMap<Vec<u32>, HashMap<u32, RoaringBitmap>>,
     found: &mut Vec<(ClassId, PropId)>,
     emitted: &mut usize,
     scans: &mut usize,
@@ -156,9 +159,9 @@ fn check_single_prop_diamonds(
         owners_bm.insert(cid.0);
     }
 
-    // Определяем, есть ли у какого-либо владельца строгий потомок-владелец этого же свойства.
+    // Подсчитываем точное число пар строгого перекрытия `(s, s')` для выбора оптимального пути.
     let mut desc_with_sub = RoaringBitmap::new();
-    let mut has_any_override = false;
+    let mut override_pairs = 0u64;
     for &(cid, _) in owners {
         let Some(desc) = closure.descendants_of(cid) else {
             continue;
@@ -166,16 +169,27 @@ fn check_single_prop_diamonds(
         let eq_len = closure
             .equiv_group_of(cid)
             .map_or(1, |eq| eq.intersection_len(&owners_bm));
-        if desc.intersection_len(&owners_bm) > eq_len {
-            has_any_override = true;
+        let strict_cnt = desc.intersection_len(&owners_bm).saturating_sub(eq_len);
+        if strict_cnt > 0 {
+            override_pairs = override_pairs.saturating_add(strict_cnt);
             desc_with_sub |= desc;
         }
     }
 
-    let strict_below = if has_any_override {
-        compute_strict_below(graph, closure, owners, &owners_bm, &desc_with_sub)
+    // Прямой путь при малом `override_pairs` (например, `Root -> Bot` = 1 операция на 50K узлах),
+    // иначе — кэшируемый по набору владельцев обратный ДП по конденсированному подграфу.
+    let direct_strict: HashMap<u32, RoaringBitmap>;
+    let strict_below: &HashMap<u32, RoaringBitmap> = if override_pairs == 0 {
+        direct_strict = HashMap::new();
+        &direct_strict
+    } else if override_pairs <= (owners.len() as u64).saturating_mul(4) {
+        direct_strict = compute_strict_below_direct(closure, owners, &owners_bm);
+        &direct_strict
     } else {
-        HashMap::new()
+        let owners_key: Vec<u32> = owners_bm.iter().collect();
+        strict_cache.entry(owners_key).or_insert_with(|| {
+            compute_strict_below(graph, closure, owners, &owners_bm, &desc_with_sub)
+        })
     };
 
     // Объединяем живые области `live(s, p)` за $O(1)$ по ключу `(default_value, override_type)` (`SipHash`).
@@ -213,31 +227,75 @@ fn check_single_prop_diamonds(
         return;
     }
 
-    // Отбираем корневые точки конфликта среди `join_nodes` с кэшированием по `equiv_rep`.
+    // Отбираем корневые точки конфликта среди `join_nodes` с кэшированием по `equiv_rep`
+    // и честным учётом числа проверенных рёбер `checked_edges` в бюджете `scans`.
     let cands = &conflicts_bm & join_nodes;
     let mut eq_root_cache: HashMap<u32, bool> = HashMap::new();
     for raw in cands {
-        *scans = scans.saturating_add(1);
         if *emitted >= MAX_DIAMOND_ISSUES || (*emitted >= 1 && *scans >= MAX_DIAMOND_SCANS) {
             break;
         }
         let cid = ClassId(raw);
         if self_conflicted.contains(&(cid, prop_id)) {
+            *scans = scans.saturating_add(1);
             continue;
         }
-        let is_root = if let Some(eq_bm) = closure.equiv_group_of(cid) {
+        let (is_root, checked) = if let Some(eq_bm) = closure.equiv_group_of(cid) {
             let rep = eq_bm.min().unwrap_or(raw);
-            *eq_root_cache
-                .entry(rep)
-                .or_insert_with(|| is_class_root_in(graph, closure, cid, &conflicts_bm))
+            if let Some(&cached) = eq_root_cache.get(&rep) {
+                (cached, 1)
+            } else {
+                let (ok, edges) = is_class_root_in(graph, closure, cid, &conflicts_bm);
+                eq_root_cache.insert(rep, ok);
+                (ok, edges)
+            }
         } else {
             is_class_root_in(graph, closure, cid, &conflicts_bm)
         };
+        *scans = scans.saturating_add(checked.max(1));
         if is_root {
             found.push((cid, prop_id));
             *emitted += 1;
         }
     }
+}
+
+/// Прямое вычисление `strict_below` без обхода промежуточных вершин при малом числе перекрытий.
+fn compute_strict_below_direct(
+    closure: &OntologyClosure,
+    owners: &[(ClassId, &ClassPropertyBinding)],
+    owners_bm: &RoaringBitmap,
+) -> HashMap<u32, RoaringBitmap> {
+    let mut strict_below: HashMap<u32, RoaringBitmap> = HashMap::new();
+    let mut seen_reps: HashSet<u32> = HashSet::new();
+    for &(cid, _) in owners {
+        let rep = equiv_rep(closure, cid);
+        if !seen_reps.insert(rep) {
+            continue;
+        }
+        let Some(desc) = closure.descendants_of(cid) else {
+            continue;
+        };
+        let mut sub_owners = desc & owners_bm;
+        if let Some(eq) = closure.equiv_group_of(cid) {
+            sub_owners -= eq;
+        } else {
+            sub_owners.remove(cid.0);
+        }
+        if sub_owners.is_empty() {
+            continue;
+        }
+        let mut covered = RoaringBitmap::new();
+        for sub_raw in sub_owners {
+            if let Some(sd) = closure.descendants_of(ClassId(sub_raw)) {
+                covered |= sd;
+            }
+        }
+        if !covered.is_empty() {
+            strict_below.insert(rep, covered);
+        }
+    }
+    strict_below
 }
 
 /// Обратным ДП по конденсированному подграфу между предками- и потомками-владельцами
@@ -304,17 +362,22 @@ fn compute_strict_below(
                 }
             }
         }
-        let mut all = strict.clone();
         if has_owner_in_rep.contains(&rep) {
-            if !strict.is_empty() {
+            let mut all = if strict.is_empty() {
+                RoaringBitmap::new()
+            } else {
+                let copy = strict.clone();
                 strict_below.insert(rep, strict);
-            }
+                copy
+            };
             if let Some(d) = closure.descendants_of(ClassId(rep)) {
                 all |= d;
             }
-        }
-        if !all.is_empty() {
-            all_below.insert(rep, all);
+            if !all.is_empty() {
+                all_below.insert(rep, all);
+            }
+        } else if !strict.is_empty() {
+            all_below.insert(rep, strict);
         }
     }
     strict_below
