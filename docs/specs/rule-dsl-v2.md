@@ -5,11 +5,13 @@
 ## 1. Принципы дизайна (Dual-Target: Rust VM + Z3/CVC5)
 
 1. **Тотальность и завершаемость:** в языке запрещены произвольные циклы `while` и рекурсия (как в AWS Cedar и Catala).
-2. **Точная арифметика без `f64`:** все числовые значения в правилах и таблицах — `Decimal` или нормализованные целые СИ (мм, мм², м³, Па, мин) с проверкой размерности на этапе компиляции.
-3. **Явное разделение переменных (для генерации контрпримеров Z3):**
+2. **Точная арифметика без `f64`:** все числовые значения в правилах и таблицах — `ScaledI64` (нормализованные 8B целые СИ: мкм, мм², мПа, мс) с автоматическим fallback на `Decimal` при переполнении и проверкой размерности на этапе компиляции.
+3. **Явное разделение `RuleSelector` (для RoaringBitmap pushdown) и `RuleBody`, а также `context` vs `target`:**
+   - `RuleSelector` — нормализованный `OntologyScope` + `required/excluded_roles` + индексируемые `context`-конъюнкты (дедуплицируются между 100K правил и отсекают >95% нерелевантных правил за миллисекунды);
    - `context` ($x_{\text{ctx}}$) — классификационные и средовые параметры (тип помещения, класс ФПО, этаж, площадь, климат);
    - `target` ($y_{\text{var}}$) — нормируемые проектные параметры (ширина прохода, кратность воздухообмена, доля ширины радиатора, расстояние между трубами).
-4. **Четыре статуса вердикта при проверке объекта:** `COMPLIANT`, `NON_COMPLIANT`, `INSUFFICIENT_INFORMATION`, `HUMAN_REQUIRED` (плюс `INDETERMINATE` при битой геометрии по I8).
+   - Каждый квантор (`all`/`any`/`count`/`group_by`) обязан указывать `AggregationScope` (`PerSpace | PerStorey | PerFireCompartment | PerSection | PerFederation`) для потайлового параллелизма и инкрементальности.
+4. **Пять статусов вердикта (5-значная семантика, тождественная в Rust VM и SMT):** `COMPLIANT`, `NON_COMPLIANT`, `INSUFFICIENT_INFORMATION`, `HUMAN_REQUIRED`, `INDETERMINATE` (при битой геометрии или отказе оракула по I8).
 5. **Явная деонтика и приоритеты:** каждое правило несёт `modality` (`MUST | MUST_NOT | MAY | RECOMMENDED`), `authority_rank` (`lex superior`), `effective_date` (`lex posterior`), `overrides[]` (`lex specialis`), `source_span` (документ, редакция, точный пункт) и опциональный блок `except`.
 
 ## 2. SmartTables как первоклассная сущность IR
@@ -25,7 +27,7 @@
 - `DECIDABLE_TABLE` — табличное правило (мгновенная геометрическая проверка + SMT);
 - `DECIDABLE_LINEAR` (`QF_UFLIRA`) — полная математическая доказательность в Z3/CVC5;
 - `NONLINEAR_BEST_EFFORT` (`QF_NRA`) — нелинейные формулы с ограниченным таймаутом солвера;
-- `SPATIAL_ORACLE` — 3D-предикаты Tier 0 (`normacore-geo`: `radiator_window_width_ratio`, `contained_in_space`, `min_pipe_distance`, `egress_path_length`), которые в SMT моделируются как Uninterpreted Functions с линейными аксиомами границ.
+- `SPATIAL_ORACLE` — 3D-предикаты Tier 0 (`normacore-geo`), каждый из которых **обязан декларировать `SpatialLocality`** (`LocalTile { halo_m } | SameStorey | AdjacentStorey | GlobalGraph`) для out-of-core планировщика тайлов; в SMT моделируются как Uninterpreted Functions с линейными аксиомами границ.
 
 ## 4. Пилотные контрольные кейсы (Golden Set Фазы 1–2)
 

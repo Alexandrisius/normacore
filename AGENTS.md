@@ -28,25 +28,30 @@
 | `docs/process/definition-of-done.md` | **Перед PR** — чеклист DoD и протокол валидации |
 | `docs/architecture/tech-stack.md` | Перед добавлением зависимости или модуля |
 | `docs/architecture/modules.md` | Граф зависимостей крейтов Rust и слоёв |
+| `docs/architecture/adr/` | Значимые архитектурные решения (вкл. `0002-mega-bim-federation-and-out-of-core.md`) |
 | `docs/specs/rule-dsl-v2.md` | При работе с DSL, компилятором, VM или Z3 |
 | `docs/specs/upper-ontology.md` | При работе с T-Box, Staging Gate или маппингом |
+| `docs/specs/geo-algebra-solibri.md` | При работе с 3D-геометрией, IFC и эвакуацией |
 | `docs/product/vision.md` и `roadmap.md` | При планировании, создании issues и проверке скоупа |
 | `docs/product/incubator.md` | При появлении новых продуктовых идей вне плана |
 | `docs/gotchas/` | **Только файл своей области** (не читать чужие «на всякий случай») |
-| `docs/process/skills.md` | Перед созданием или обновлением навыка |
+| `docs/process/skills.md` | Реестр навыков и протокол рекурсивной памяти «Зеркало» |
+
+**Проектные навыки (`.agents/skills/`, читать при совпадении области):**
+`normacore-architect` (сложный техплан ≥2 крейтов + критики) · `mirror-skill-evolution` (обновление навыков/gotchas/инвариантов) · `rust-hpc-bigdata` (мега-BIM 1–3M эл., Sparse CSC, `RoaringBitmap`, `rkyv`/`pread` LRU) · `geo-3d-robustness` (TLAS/BLAS, `f64`, GWN, `rstar`, поэтажный `rerecast`) · `formal-smt-dsl` (Core IR, `QF_UFLIRA`, бакеты Z3, DRT).
 
 ## Инварианты (кратко; полные тексты — `docs/architecture/invariants.md`)
 
 Инварианты защищают качество ядра, но система самосовершенствуется: при доказанном дефекте инварианта агент вправе скорректировать его через ADR с обязательной проверкой свежим `nc-code-reviewer`.
 
-- **I1** — Единый Rust-бэкенд (модульный Cargo workspace: `api` + изолированный `worker`, 0 микросервисного зоопарка) + тонкий React 19 UI. В боевом бэкенде нет второго языка (Python не используется в рантайме; только внешние CLI/контейнеры вроде `z3`/`IfcConvert` при необходимости).
+- **I1** — Единый Rust-бэкенд (модульный Cargo workspace: `api` + `worker`, 0 Python в рантайме) + жёсткая граница A-Box: элементы мега-BIM (1–3M), 50–100M параметров и `COMPLIANT`-вердикты никогда не хранятся в PG18, только в шардированных снапшотах (`Parquet` + `rkyv`/BLAS в S3/NVMe, ADR-0002).
 - **I2** — Compile-time End-to-End контракты: SQLx проверяет SQL против схемы PG18; `utoipa` генерирует `contracts/openapi.json` из Rust; TS-клиент генерируется из OpenAPI.
 - **I3** — Строгий DAG зависимостей крейтов (`modules.md`); циклические зависимости и обходные импорты запрещены.
 - **I4** — Стратегия **Contract & Eval First**: сначала схема/спецификация + Golden Dataset / тесты, затем реализация ядра, затем тонкий UI.
 - **I5** — Запрет god-файлов: одна ответственность на файл; ориентир ≤ 300 строк, лимит ≤ 500 строк (исключение — таблицы данных и тесты).
 - **I6** — Typed Core IR как единственный SSOT правил: никакого node-based визуального JSON как источника правды; одно правило компилируется и в Rust VM, и в SMT-LIB2 (Z3).
 - **I7** — Саморастущая онтология защищена от «КСИ №2»: замороженные корни Upper Ontology + жёсткое разделение *Физический объект* vs *Нормативная роль* + запись агента только через Staging & Deduplication Gate.
-- **I8** — Численная и геометрическая точность: в геометрии только `f64` со сдвигом `model_origin` (без потери точности на госкоординатах), Fail-Closed на битой геометрии (`INDETERMINATE`, не `PASS`); в правилах/SMT — `Decimal`/SI-целые, никакого `f64` внутри Z3.
+- **I8** — Численная/геометрическая строгость и масштаб мега-BIM: 3D только в `f64` с единым `federation_origin`, Analytic→chunked BLAS(LRU)→TLAS, Fail-Closed (`INDETERMINATE`, не `PASS`); в правилах/SMT — `ScaledI64`/`Decimal`, 0 `f64` в Z3 (ADR-0002).
 - **I9** — Измеряемое качество AI и формальной верификации: Differential Testing (`Rust VM == Z3`) и Golden Evals в CI; регрессия точности блокирует мерж.
 - **I10** — Изменения норм и онтологии через Git-подобные **ChangeSet → Review → Publish** (иммутабельные релизы, 0 реалтайм-коллаборации / OCC / SSE Presence / Yjs).
 - **I11** — Self-hosted в Docker Compose с префиксом `normacore_` и изолированными портами `84xx`/`15xxx` (не пересекаться с `nodus_` на хосте).

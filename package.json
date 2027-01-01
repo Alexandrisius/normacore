@@ -10,7 +10,7 @@
     "pnpm": ">=11.0.0"
   },
   "scripts": {
-    "docs:budget": "node scripts/docs-budget.mjs",
+    "docs:budget": "node scripts/docs-budget.mjs && node --test scripts/docs-budget.test.mjs",
     "guard:local": "node scripts/guard-local-only.mjs --tracked",
     "guard:local:staged": "node scripts/guard-local-only.mjs --staged",
     "secrets:staged": "node scripts/secret-scan.mjs --staged",

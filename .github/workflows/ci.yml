@@ -74,8 +74,8 @@ jobs:
             dir . --config .gitleaks.toml --redact --verbose
       - name: Запрет публикации local-data/ и приватных IFC
         run: node scripts/guard-local-only.mjs --tracked
-      - name: Бюджет размеров AGENTS.md и процессных доков
-        run: node scripts/docs-budget.mjs
+      - name: Бюджет размеров AGENTS.md, навыков и тесты стража
+        run: node scripts/docs-budget.mjs && node --test scripts/docs-budget.test.mjs
 
   # Параллельная ветка 1: статика Rust (rustfmt, clippy, cargo-deny).
   rust-lint:

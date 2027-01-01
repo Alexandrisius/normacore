@@ -9,8 +9,8 @@
 
 ## Фаза 1 — Rust Engine + 3D-геометрия (живой прогон пилотных норм)
 - [ ] `normacore-core` + `normacore-dsl`: AST, Typed Core IR, единицы СИ, SmartTables (диапазоны + 1D/2D интерполяция), тайпчекер.
-- [ ] `normacore-geo`: `ifc-lite` ingest (+ `IfcConvert` fallback) → канонический снапшот (`Arrow`/`rkyv`, `f64` + `model_origin`); `parry3d-f64`, `rstar`, `i_overlay`, GWN.
-- [ ] `normacore-engine`: Witness Inverted Index, SoA, Bytecode VM, `rayon`, инвертированные R-tree джойны, 3D Evidence.
+- [ ] `normacore-geo`: пошардовый `ifc-lite` ingest (+ `IfcConvert` fallback) → 3-уровневый снапшот мега-BIM (Analytic + chunked BLAS `rkyv` 64-bit `pread` LRU + TLAS, `f64` + `federation_origin`); `parry3d-f64`, `rstar`, `i_overlay`, GWN, поэтажный `rerecast`, `MacroTopologyGraph` (ADR-0002).
+- [ ] `normacore-engine`: Sparse Typed CSC (`RoaringBitmap` + `ScaledI64` + Parquet), `RuleSelector` pushdown, `ClashMatrix`, Bytecode VM, `rayon`, `Tile+Halo`, `StreamingResultSink`, 3D Evidence.
 - **DoD Фазы 1:** 3 пилотные нормы (воздухообмен, радиатор ≥ 70% окна, арматура вне электрощитовой) + зазоры труб проходят на реальных IFC за < 3 сек с 3D Evidence и экспортом BCF.
 
 ## Фаза 2 — Движок противоречий (Z3/CVC5 + Datalog + DRT)
