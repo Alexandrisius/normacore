@@ -8,9 +8,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import process from 'node:process';
 
-/** Лимиты бюджета размера PR (аналог канона Nodus). */
-const PR_BUDGET_MAX_FILES = 20;
-const PR_BUDGET_MAX_LINES = 1200;
+/** Лимиты бюджета размера PR под эффективный контекст AI-валидаторов (люди PR не ревьюят). */
+const PR_BUDGET_MAX_FILES = 60;
+const PR_BUDGET_MAX_LINES = 5000;
 
 /** Классификаторы файлов и контент-маркеров поверхностей риска. */
 const RULES = {

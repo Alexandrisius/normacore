@@ -15,7 +15,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Проверка секретов, приватной базы local-data/ и бюджетов системных доков (всегда, ~30 сек).
+  # Детектор затронутых слоёв: docs-only не тратит время на сборку Rust и Docker Compose.
+  changes:
+    name: Детектор изменений
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      compose: ${{ steps.detect.outputs.compose }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: detect
+        name: Классификация изменённых файлов
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "compose=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          else
+            FILES=$(git diff --name-only "${BEFORE_SHA}..HEAD")
+          fi
+          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|deny\.toml|golden-datasets/|\.github/workflows/ci\.yml)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$FILES" | grep -qE '(docker-compose|compose\.prod|Dockerfile|\.github/workflows/ci\.yml)'; then
+            echo "compose=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compose=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Быстрые стражи запускаются всегда (~9 сек).
   guards:
     name: Стражи секретов, local-data и документации
     runs-on: ubuntu-latest
@@ -36,35 +77,49 @@ jobs:
       - name: Бюджет размеров AGENTS.md и процессных доков
         run: node scripts/docs-budget.mjs
 
-  # Основная проверка Rust-ядра: форматирование, clippy -D warnings, тесты и Z3-профили.
-  rust:
-    name: Rust (fmt, clippy, test, cargo-deny)
+  # Параллельная ветка 1: статика Rust (rustfmt, clippy, cargo-deny).
+  rust-lint:
+    name: Rust статика (fmt, clippy, cargo-deny)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Установка Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Кэш Cargo
-        uses: Swatinem/rust-cache@v2
-      - name: Установка Z3 для formal-тестов
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
-      - name: Проверка форматирования (rustfmt)
+      - uses: Swatinem/rust-cache@v2
+      - name: Форматирование (rustfmt)
         run: cargo fmt --all -- --check
       - name: Линтер (clippy -D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Тесты workspace (включая Differential и Golden тесты)
-        run: cargo test --workspace
-      - name: Аудит лицензий и уязвимостей (cargo-deny)
+      - name: Аудит лицензий и банов (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
 
-  # Проверка синтаксиса Docker Compose конфигов.
+  # Параллельная ветка 2: тесты Rust workspace (вкл. Z3 formal и DRT).
+  rust-test:
+    name: Rust тесты (workspace + Z3)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Установка Z3 для formal-тестов
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+      - name: Тесты workspace (unit, proptest, DRT, Golden)
+        run: cargo test --workspace
+
+  # Проверка Docker Compose только при изменении инфры.
   compose:
     name: Валидация Docker Compose
+    needs: changes
+    if: needs.changes.outputs.compose == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -78,7 +133,7 @@ jobs:
   # Единый гейт-агрегатор для branch protection ветки main.
   quality:
     name: quality-gate
-    needs: [guards, rust, compose]
+    needs: [changes, guards, rust-lint, rust-test, compose]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 3

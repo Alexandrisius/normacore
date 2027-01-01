@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
- * Единый локальный гейт NormaCore (`pnpm gate:verify`) со штампом на точный HEAD.
- * Исполнитель гоняет проверки один раз; `code-reviewer` сверяет штамп за <1 сек через `--check`.
+ * Быстрый scoped-гейт NormaCore (`pnpm gate:verify`) со штампом на точный HEAD.
+ * Автоматически определяет затронутые крейты по `git diff` и гоняет clippy/test
+ * только по ним (полный `--workspace` — при правке корня `Cargo.toml`/`normacore-core` или `--full`).
+ * Субагент `nc-code-reviewer` сверяет штамп за <1 сек через `--check`.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,7 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 const STAMP_FILE = 'normacore-gate-stamp.json';
-const STAMP_VERSION = 1;
+const STAMP_VERSION = 2;
 
 /** Выполняет read-only git-команду. */
 function git(args) {
@@ -19,6 +21,31 @@ function git(args) {
 /** Возвращает путь штампа в `.git/` (изолирован для каждого worktree). */
 function getStampPath() {
   return path.resolve(git(['rev-parse', '--git-dir']), STAMP_FILE);
+}
+
+/** Определяет затронутые крейты относительно `main` (или `null`, если нужен полный `--workspace`). */
+function detectTouchedCrates(forceFull) {
+  if (forceFull || !fs.existsSync('.git')) return null;
+  try {
+    const raw = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '-z', '--name-only', 'main'],
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+    );
+    const files = raw.split('\0').filter(Boolean);
+    if (files.length === 0) return null;
+    if (files.some((f) => f === 'Cargo.toml' || f === 'Cargo.lock' || f.startsWith('crates/normacore-core/'))) {
+      return null;
+    }
+    const crates = new Set();
+    for (const f of files) {
+      const m = f.match(/^crates\/([^/]+)\//);
+      if (m) crates.add(m[1]);
+    }
+    return crates.size > 0 ? [...crates].sort() : [];
+  } catch {
+    return null;
+  }
 }
 
 /** Запускает шаг плана и возвращает результат с длительностью. */
@@ -36,25 +63,39 @@ function runStep(step) {
   };
 }
 
-/** Формирует минимально достаточный набор шагов проверки. */
-function buildSteps() {
-  return [
+/** Формирует минимально достаточный набор проверок по затронутым слоям. */
+function buildSteps(touchedCrates) {
+  const steps = [
     { id: 'guard-local', label: 'Защита local-data/ и приватных IFC', cmd: process.execPath, args: ['scripts/guard-local-only.mjs', '--tracked'] },
     { id: 'docs-budget', label: 'Бюджет размеров системных доков', cmd: process.execPath, args: ['scripts/docs-budget.mjs'] },
-    { id: 'rust-fmt', label: 'Форматирование Rust (cargo fmt)', cmd: 'cargo', args: ['fmt', '--all', '--', '--check'] },
-    { id: 'rust-clippy', label: 'Линтер Rust (clippy -D warnings)', cmd: 'cargo', args: ['clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'] },
-    { id: 'rust-test', label: 'Тесты Rust workspace (cargo test)', cmd: 'cargo', args: ['test', '--workspace'] },
   ];
+
+  // Если Rust-файлы не затронуты (docs-only / scripts), не тратим время на cargo.
+  if (Array.isArray(touchedCrates) && touchedCrates.length === 0) {
+    return steps;
+  }
+
+  const pkgArgs = touchedCrates ? touchedCrates.flatMap((c) => ['-p', c]) : ['--workspace'];
+  const scopeLabel = touchedCrates ? touchedCrates.join(', ') : 'весь workspace';
+
+  steps.push(
+    { id: 'rust-fmt', label: 'Форматирование Rust (cargo fmt)', cmd: 'cargo', args: ['fmt', '--all', '--', '--check'] },
+    { id: 'rust-clippy', label: `Линтер Rust (${scopeLabel})`, cmd: 'cargo', args: ['clippy', ...pkgArgs, '--all-targets', '--', '-D', 'warnings'] },
+    { id: 'rust-test', label: `Тесты Rust (${scopeLabel})`, cmd: 'cargo', args: ['test', ...pkgArgs] },
+  );
+  return steps;
 }
 
-/** Точка входа CLI (`--check`, `--plan`). */
+/** Точка входа CLI (`--check`, `--plan`, `--full`). */
 function main() {
   const isCheck = process.argv.includes('--check');
   const isPlan = process.argv.includes('--plan');
-  const steps = buildSteps();
+  const forceFull = process.argv.includes('--full');
+  const touchedCrates = detectTouchedCrates(forceFull);
+  const steps = buildSteps(touchedCrates);
 
   if (isPlan) {
-    console.log('План pnpm gate:verify:');
+    console.log(`План pnpm gate:verify (scope: ${touchedCrates ? (touchedCrates.join(', ') || 'docs/scripts only') : 'full workspace'}):`);
     for (const s of steps) console.log(`  - [${s.id}] ${s.label}`);
     return;
   }
