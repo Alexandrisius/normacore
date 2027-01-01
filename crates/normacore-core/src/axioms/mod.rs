@@ -1,5 +1,5 @@
 //! Двухслойная библиотека аксиом онтологии (`C_hard` и `C_plausible`) для верификации моделей.
-//! Вычисления строго в `ExactRational` и целых числах (I8), логика — строгая Клини (`K_3`).
+//! Вычисления строго в `ExactRational` и целых числах (I8), логика — строгая Клини с ошибкой типа (`K_3 + Err`).
 
 mod standard;
 
@@ -9,6 +9,12 @@ use crate::ontology::{OntologyClosure, OntologyScope, PropertyValue};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
+
+/// Предельная глубина вложенности выражения `AxiomExpr` при рекурсивной оценке.
+///
+/// При превышении лимита (`depth > MAX_AXIOM_EXPR_DEPTH`) оценка возвращает
+/// `AxiomEvalStatus::TypeError` для защиты от переполнения стека.
+pub const MAX_AXIOM_EXPR_DEPTH: usize = 64;
 
 /// Слой аксиомы онтологии в двухслойной схеме `C_hard` / `C_plausible`.
 #[derive(
@@ -108,18 +114,19 @@ pub enum AxiomExpr {
     InClass(ClassId),
     /// Таксономический запрет одновременной принадлежности двум непересекающимся классам.
     DisjointClasses(ClassId, ClassId),
-    /// Логическая импликация `condition => consequence` (в логике `K_3`: `Or(Not(a), b)`).
+    /// Логическая импликация `condition => consequence` (в логике `K_3 + Err`: `TypeError`
+    /// доминирует на обеих ветвях, иначе `Or(Not(a), b)`).
     Implies {
         /// Посылка импликации.
         condition: Box<Self>,
         /// Следствие импликации.
         consequence: Box<Self>,
     },
-    /// Конъюнкция выражений по правилам строгой логики Клини (`K_3`).
+    /// Конъюнкция выражений по правилам строгой логики `K_3 + Err`.
     And(Vec<Self>),
-    /// Дизъюнкция выражений по правилам строгой логики Клини (`K_3`).
+    /// Дизъюнкция выражений по правилам строгой логики `K_3 + Err`.
     Or(Vec<Self>),
-    /// Отрицание выражения по правилам строгой логики Клини (`K_3`).
+    /// Отрицание выражения по правилам строгой логики `K_3 + Err` (`Not(TypeError) == TypeError`).
     Not(Box<Self>),
 }
 
@@ -138,7 +145,7 @@ pub struct OntologyAxiom {
     pub description_ru: String,
 }
 
-/// Трёхзначный результат оценки выражения аксиомы в строгой логике Клини (`K_3`).
+/// Результат оценки выражения аксиомы в строгой трёхзначной логике с ошибкой типа (`K_3 + Err`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -150,6 +157,10 @@ pub enum AxiomEvalStatus {
     Violated,
     /// Отсутствует одно или несколько требуемых свойств экземпляра.
     MissingProperty,
+    /// Поглощающая ошибка типа при оценке выражения (нечисловое значение в `PropBound`/`IntBound`,
+    /// несовместимые типы или порядковый оператор над `Bool`/`String`/`Enum`, либо превышение
+    /// предельной глубины выражения `MAX_AXIOM_EXPR_DEPTH`).
+    TypeError,
 }
 
 /// Снимок экземпляра объекта A-Box для локальной проверки аксиом онтологии.
@@ -204,60 +215,21 @@ impl AxiomLibrary {
     ) -> Vec<&OntologyAxiom> {
         self.axioms
             .iter()
-            .filter(|a| a.layer == layer && cl.resolve_scope(&a.scope).contains(class_id.0))
+            .filter(|a| a.layer == layer && cl.scope_matches_class(&a.scope, class_id))
             .collect()
     }
 
-    /// Оценивает выражение `AxiomExpr` на снимке экземпляра по строгой логике Клини (`K_3`).
+    /// Оценивает выражение `AxiomExpr` на снимке экземпляра по строгой логике `K_3 + Err`.
+    ///
+    /// Глубина рекурсии ограничена `MAX_AXIOM_EXPR_DEPTH`: при её превышении возвращается
+    /// поглощающий статус `AxiomEvalStatus::TypeError`.
     #[must_use]
     pub fn evaluate_expr(
         expr: &AxiomExpr,
         inst: &InstanceSnapshot,
         cl: &OntologyClosure,
     ) -> AxiomEvalStatus {
-        use AxiomEvalStatus::{MissingProperty as M, Satisfied as S, Violated as V};
-        use AxiomExpr as E;
-        // Комбинаторы трёхзначной логики Клини (K_3) и краткие обращения к свойствам/классам.
-        let st = |ok: bool| if ok { S } else { V };
-        let not = |x| if x == M { M } else { st(x == V) };
-        let eval = |e: &AxiomExpr| Self::evaluate_expr(e, inst, cl);
-        let prop = |id: &PropId| inst.properties.get(id);
-        let sub = |c| cl.is_subclass_of(inst.class_id, c);
-        let fold = |xs: &[AxiomExpr], stop| {
-            let r = xs.iter().try_fold(false, |m, e| match eval(e) {
-                x if x == stop => Err(stop),
-                M => Ok(true),
-                _ => Ok(m),
-            });
-            r.map_or_else(|x| x, |m| if m { M } else { not(stop) })
-        };
-        match expr {
-            E::PropBound { prop: id, min, max } => prop(id).map_or(M, |v| {
-                as_rational(v).map_or(V, |n| st(in_bounds(&n, min.as_ref(), max.as_ref())))
-            }),
-            E::IntBound { prop: id, min, max } => prop(id).map_or(M, |v| {
-                st(matches!(v, PropertyValue::Int(x)
-                    if min.is_none_or(|lo| *x >= lo) && max.is_none_or(|hi| *x <= hi)))
-            }),
-            E::PropComparison { left, op, right } => prop(left)
-                .zip(prop(right))
-                .map_or(M, |(l, r)| st(compare_values(l, *op, r))),
-            E::HasRole(r) => st(has_role(inst, *r, cl)),
-            E::InClass(c) => st(sub(*c)),
-            E::DisjointClasses(l, r) => st(!(sub(*l) && sub(*r))),
-            E::Not(inner) => not(eval(inner)),
-            E::And(items) => fold(items, V),
-            E::Or(items) => fold(items, S),
-            E::Implies {
-                condition: c,
-                consequence: q,
-            } => match not(eval(c)) {
-                S => S,
-                V => eval(q),
-                M if eval(q) == S => S,
-                M => M,
-            },
-        }
+        evaluate_expr_depth(expr, inst, cl, 0)
     }
 
     /// Оценивает одну аксиому на экземпляре; возвращает `None`, если объект вне её `scope`.
@@ -268,7 +240,8 @@ impl AxiomLibrary {
         cl: &OntologyClosure,
     ) -> Option<AxiomEvalStatus> {
         let sc = &axiom.scope;
-        let in_scope = cl.resolve_scope(sc).contains(inst.class_id.0)
+        // Zero-alloc проверка попадания класса и обязательных/исключённых ролей в `scope`.
+        let in_scope = cl.scope_matches_class(sc, inst.class_id)
             && sc.required_roles.iter().all(|&r| has_role(inst, r, cl))
             && !sc.excluded_roles.iter().any(|&r| has_role(inst, r, cl));
         in_scope.then(|| Self::evaluate_expr(&axiom.expr, inst, cl))
@@ -289,22 +262,125 @@ impl AxiomLibrary {
             .collect()
     }
 
-    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` не нарушена (`Violated`).
+    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` не нарушена (`Violated`)
+    /// и не завершилась ошибкой типа (`TypeError`, принцип Fail-Closed).
     #[must_use]
     pub fn is_hard_consistent(&self, inst: &InstanceSnapshot, cl: &OntologyClosure) -> bool {
         self.axioms
             .iter()
             .filter(|a| a.layer == AxiomLayer::Hard)
-            .all(|a| Self::evaluate_axiom(a, inst, cl) != Some(AxiomEvalStatus::Violated))
+            .all(|a| is_non_failing_status(Self::evaluate_axiom(a, inst, cl)))
     }
 
-    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` и `C_plausible` не нарушена.
+    /// Возвращает `true`, если ни одна применимая аксиома `C_hard` и `C_plausible` не нарушена
+    /// (`Violated`) и не завершилась ошибкой типа (`TypeError`, принцип Fail-Closed).
     #[must_use]
     pub fn is_plausible(&self, inst: &InstanceSnapshot, cl: &OntologyClosure) -> bool {
         self.axioms
             .iter()
-            .all(|a| Self::evaluate_axiom(a, inst, cl) != Some(AxiomEvalStatus::Violated))
+            .all(|a| is_non_failing_status(Self::evaluate_axiom(a, inst, cl)))
     }
+}
+
+/// Рекурсивно оценивает выражение `AxiomExpr` с контролем предельной глубины `depth`.
+fn evaluate_expr_depth(
+    expr: &AxiomExpr,
+    instance: &InstanceSnapshot,
+    closure: &OntologyClosure,
+    depth: usize,
+) -> AxiomEvalStatus {
+    use AxiomEvalStatus::{MissingProperty as M, Satisfied as S, TypeError as T, Violated as V};
+    use AxiomExpr as E;
+
+    if depth > MAX_AXIOM_EXPR_DEPTH {
+        return T;
+    }
+
+    // Вспомогательные замыкания для краткой оценки атомарных предикатов и переходов на уровень ниже.
+    let st = |ok: bool| if ok { S } else { V };
+    let prop = |id: &PropId| instance.properties.get(id);
+    let sub = |c| closure.is_subclass_of(instance.class_id, c);
+    let next_depth = depth.saturating_add(1);
+
+    match expr {
+        E::PropBound { prop: id, min, max } => prop(id).map_or(M, |v| {
+            as_rational(v).map_or(T, |n| st(in_bounds(&n, min.as_ref(), max.as_ref())))
+        }),
+        E::IntBound { prop: id, min, max } => prop(id).map_or(M, |v| {
+            if let PropertyValue::Int(x) = v {
+                st(min.is_none_or(|lo| *x >= lo) && max.is_none_or(|hi| *x <= hi))
+            } else {
+                T
+            }
+        }),
+        E::PropComparison { left, op, right } => prop(left)
+            .zip(prop(right))
+            .map_or(M, |(l, r)| compare_values(l, *op, r).map_or(T, st)),
+        E::HasRole(r) => st(has_role(instance, *r, closure)),
+        E::InClass(c) => st(sub(*c)),
+        E::DisjointClasses(l, r) => st(!(sub(*l) && sub(*r))),
+        E::Not(inner) => not_k3(evaluate_expr_depth(inner, instance, closure, next_depth)),
+        E::And(items) => fold_logic(items, V, S, instance, closure, next_depth),
+        E::Or(items) => fold_logic(items, S, V, instance, closure, next_depth),
+        E::Implies {
+            condition,
+            consequence,
+        } => {
+            let cond = evaluate_expr_depth(condition, instance, closure, next_depth);
+            if cond == T {
+                return T;
+            }
+            let effect = evaluate_expr_depth(consequence, instance, closure, next_depth);
+            // Строгое доминирование `TypeError` на обеих ветвях, иначе `Or(Not(cond), effect)` в `K_3`.
+            match (not_k3(cond), effect) {
+                (T, _) | (_, T) => T,
+                (S, _) | (_, S) => S,
+                (M, _) | (_, M) => M,
+                (V, V) => V,
+            }
+        }
+    }
+}
+
+/// Сворачивает список выражений в `And` или `Or` со строгим доминированием `TypeError`.
+fn fold_logic(
+    items: &[AxiomExpr],
+    absorbing: AxiomEvalStatus,
+    identity: AxiomEvalStatus,
+    instance: &InstanceSnapshot,
+    closure: &OntologyClosure,
+    next_depth: usize,
+) -> AxiomEvalStatus {
+    use AxiomEvalStatus::{MissingProperty, TypeError};
+    // Ранний выход допускается только на `TypeError`, чтобы не скрыть ошибку типа за `Violated`/`Satisfied`.
+    let mut acc = identity;
+    for expr in items {
+        match evaluate_expr_depth(expr, instance, closure, next_depth) {
+            TypeError => return TypeError,
+            st if st == absorbing => acc = absorbing,
+            MissingProperty if acc == identity => acc = MissingProperty,
+            _ => {}
+        }
+    }
+    acc
+}
+
+/// Инвертирует результат выражения по правилам логики `K_3 + Err` (`TypeError` не инвертируется).
+const fn not_k3(status: AxiomEvalStatus) -> AxiomEvalStatus {
+    match status {
+        AxiomEvalStatus::Satisfied => AxiomEvalStatus::Violated,
+        AxiomEvalStatus::Violated => AxiomEvalStatus::Satisfied,
+        AxiomEvalStatus::MissingProperty => AxiomEvalStatus::MissingProperty,
+        AxiomEvalStatus::TypeError => AxiomEvalStatus::TypeError,
+    }
+}
+
+/// Возвращает `true`, если аксиома не нарушена и не дала ошибку типа (Fail-Closed).
+const fn is_non_failing_status(status: Option<AxiomEvalStatus>) -> bool {
+    !matches!(
+        status,
+        Some(AxiomEvalStatus::Violated | AxiomEvalStatus::TypeError)
+    )
 }
 
 /// Проверяет попадание рационального числа `n` в опциональные границы `min` и `max`.
@@ -333,25 +409,38 @@ const fn cmp_ord(ord: Ordering, op: AxiomCmpOp) -> bool {
     )
 }
 
-/// Сравнивает два значения `PropertyValue` по заданному оператору `AxiomCmpOp`.
-fn compare_values(left: &PropertyValue, op: AxiomCmpOp, right: &PropertyValue) -> bool {
-    use PropertyValue as PV;
-    if let (Some(l), Some(r)) = (as_rational(left), as_rational(right)) {
-        return cmp_ord(l.cmp(&r), op);
-    }
-    let eq = |same| matches!((op, same), (AxiomCmpOp::Eq, true) | (AxiomCmpOp::Ne, false));
-    match (left, right) {
-        (PV::Date(l), PV::Date(r)) => cmp_ord(l.cmp(r), op),
-        (PV::Bool(l), PV::Bool(r)) => eq(l == r),
-        (PV::String(l) | PV::Enum(l), PV::String(r) | PV::Enum(r)) => eq(l == r),
-        _ => false,
+/// Применяет только операторы равенства (`Eq`/`Ne`); порядковые операторы возвращают `None`.
+const fn cmp_eq_only(op: AxiomCmpOp, is_equal: bool) -> Option<bool> {
+    match op {
+        AxiomCmpOp::Eq => Some(is_equal),
+        AxiomCmpOp::Ne => Some(!is_equal),
+        AxiomCmpOp::Lt | AxiomCmpOp::Le | AxiomCmpOp::Gt | AxiomCmpOp::Ge => None,
     }
 }
 
-/// Проверяет наличие роли `target` у экземпляра с учётом иерархии ролей в `OntologyClosure`.
+/// Сравнивает два значения `PropertyValue` по заданному оператору `AxiomCmpOp`.
+///
+/// Возвращает `None` (приводя к `AxiomEvalStatus::TypeError`) для несовместимых типов
+/// и при попытке применить порядковый оператор (`Lt`/`Le`/`Gt`/`Ge`) к `Bool`/`String`/`Enum`.
+fn compare_values(left: &PropertyValue, op: AxiomCmpOp, right: &PropertyValue) -> Option<bool> {
+    use PropertyValue as PV;
+    if let (Some(l), Some(r)) = (as_rational(left), as_rational(right)) {
+        return Some(cmp_ord(l.cmp(&r), op));
+    }
+    match (left, right) {
+        (PV::Date(l), PV::Date(r)) => Some(cmp_ord(l.cmp(r), op)),
+        (PV::Bool(l), PV::Bool(r)) => cmp_eq_only(op, l == r),
+        (PV::String(l) | PV::Enum(l), PV::String(r) | PV::Enum(r)) => cmp_eq_only(op, l == r),
+        _ => None,
+    }
+}
+
+/// Проверяет наличие активной роли `target` у экземпляра с учётом иерархии ролей в `OntologyClosure`.
+///
+/// Удалённые и незарегистрированные роли отсутствуют в замыкании и всегда дают `false` (Fail-Closed).
 fn has_role(inst: &InstanceSnapshot, target: RoleId, cl: &OntologyClosure) -> bool {
     inst.roles.iter().any(|&r| {
         cl.role_ancestors_of(r)
-            .map_or(r == target, |a| a.contains(target.0))
+            .is_some_and(|a| a.contains(target.0))
     })
 }

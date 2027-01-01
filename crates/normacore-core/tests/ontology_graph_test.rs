@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use normacore_core::axioms::{
     AxiomCmpOp, AxiomEvalStatus, AxiomExpr, AxiomLayer, AxiomLibrary, InstanceSnapshot,
-    OntologyAxiom, RationalBound,
+    MAX_AXIOM_EXPR_DEPTH, OntologyAxiom, RationalBound,
 };
 use normacore_core::{
     Cardinality, ClassDefinition, ClassId, ClassLifecycle, ClassMutability, ClassPropertyBinding,
@@ -160,7 +160,7 @@ mod support {
 use support::{SplitRng, assert_schema_has_properties, build_random_dag, rat, raw_class, snapshot};
 
 // =================================================================================================
-// 1. Upper Ontology: 42 корня, 10 ролей, 11 StandardProps, DisjointWith, FrozenRoot
+// 1. Upper Ontology: 42 корня, 10 ролей, 12 свойств (11 StandardProps + fire_height_ru), DisjointWith, FrozenRoot
 // =================================================================================================
 
 /// Проверяет наличие всех 42 замороженных корней Upper Ontology, их метаданных и иерархии.
@@ -250,14 +250,25 @@ fn upper_ontology_has_all_10_roles_and_disjoint_external_internal() {
     assert_eq!(UpperRoleKind::default_disjoint_pairs().len(), 1);
 }
 
-/// Проверяет все 11 стандартных свойств `StandardProps`, валидность единиц СИ и `MeasurementMethod`.
+/// Проверяет все 12 встроенных свойств Upper Ontology (11 `StandardProps` + `fire_height_ru`),
+/// валидность единиц СИ, юрисдикционные профили и `MeasurementMethod`.
 #[test]
 fn upper_ontology_standard_props_all_11_valid_units_and_methods() {
     let graph = OntologyGraph::with_upper_ontology();
     let sp = graph
         .standard_props()
         .expect("Upper Ontology обязана инициализировать StandardProps");
-    assert_eq!(graph.properties().len(), 11);
+    assert_eq!(graph.properties().len(), 12);
+
+    // Все 12 встроенных свойств обязаны иметь валидные единицы СИ и не быть устаревшими.
+    for def in graph.properties() {
+        assert!(
+            def.value_type.has_valid_units(),
+            "у свойства {} несовместимые единицы СИ",
+            def.code
+        );
+        assert!(!def.deprecated);
+    }
 
     let all_prop_ids = [
         sp.area,
@@ -279,14 +290,27 @@ fn upper_ontology_standard_props_all_11_valid_units_and_methods() {
         let def = graph
             .property(pid)
             .expect("стандартное свойство обязано быть в графе");
-        assert!(
-            def.value_type.has_valid_units(),
-            "у свойства {} несовместимые единицы СИ",
-            def.code
-        );
-        assert_eq!(def.jurisdiction_profile, JurisdictionProfile::Global);
-        assert!(!def.deprecated);
+        let expected_jp = if pid == sp.fire_height {
+            JurisdictionProfile::Specific(Jurisdiction::By)
+        } else {
+            JurisdictionProfile::Global
+        };
+        assert_eq!(def.jurisdiction_profile, expected_jp);
     }
+
+    // Проверка омонима РФ `fire_height_ru` и разделения юрисдикционных профилей (инвариант I7).
+    let fire_height_ru = graph
+        .property_by_code("fire_height_ru")
+        .expect("Upper Ontology обязана содержать свойство fire_height_ru");
+    assert_ne!(fire_height_ru.id, sp.fire_height);
+    assert_eq!(
+        fire_height_ru.jurisdiction_profile,
+        JurisdictionProfile::Specific(Jurisdiction::Ru)
+    );
+    assert_eq!(
+        fire_height_ru.measurement_method,
+        Some(MeasurementMethod::FireHeightRuSp1)
+    );
 
     assert_eq!(
         graph.property(sp.clear_width).unwrap().measurement_method,
@@ -305,8 +329,20 @@ fn upper_ontology_standard_props_all_11_valid_units_and_methods() {
         Some(MeasurementMethod::TotalArea)
     );
     assert_eq!(
+        graph.property(sp.gross_area).unwrap().measurement_method,
+        Some(MeasurementMethod::Custom("gross_external_area".to_owned()))
+    );
+    assert_ne!(
+        graph.property(sp.gross_area).unwrap().measurement_method,
+        graph.property(sp.area).unwrap().measurement_method
+    );
+    assert_eq!(
         graph.property(sp.fire_height).unwrap().measurement_method,
         Some(MeasurementMethod::FireHeightBySn20205)
+    );
+    assert_eq!(
+        graph.property(sp.slope).unwrap().measurement_method,
+        Some(MeasurementMethod::Custom("rise_over_run".to_owned()))
     );
     assert_eq!(
         graph.property(sp.floor_index).unwrap().measurement_method,
@@ -610,6 +646,314 @@ fn ontology_graph_code_lookup_and_unchecked_upsert_reindexes_code() {
     assert_eq!(graph.class_by_code("NewCode").map(|c| c.id), Some(cid));
 }
 
+/// Проверяет защиту `add_parent_edge` от циклов (прямых, непрямых, через `equivalent_to`),
+/// удалённых родителей, повышение `is_primary |= true`, ошибки `UnknownClass` и `bind_class_property`.
+#[test]
+fn ontology_graph_add_parent_edge_cycles_deleted_promote_and_unknown() {
+    let mut graph = OntologyGraph::empty();
+    let cls_a = graph
+        .add_class("ClassA", "Класс A", UpperRootKind::Space, None, false)
+        .unwrap();
+    let cls_b = graph
+        .add_class("ClassB", "Класс B", UpperRootKind::Space, None, false)
+        .unwrap();
+    let cls_c = graph
+        .add_class("ClassC", "Класс C", UpperRootKind::Space, None, false)
+        .unwrap();
+
+    // 1. Самоцикл `A -> A` запрещён независимо от `is_primary`.
+    assert_eq!(
+        graph.add_parent_edge(cls_a, cls_a, false),
+        Err(OntologyError::CycleDetected(cls_a))
+    );
+    assert_eq!(
+        graph.add_parent_edge(cls_a, cls_a, true),
+        Err(OntologyError::CycleDetected(cls_a))
+    );
+
+    // 2. Непрямой цикл: `A -> B -> C`, попытка добавить `C -> A` отклоняется.
+    graph.add_parent_edge(cls_a, cls_b, true).unwrap();
+    graph.add_parent_edge(cls_b, cls_c, true).unwrap();
+    assert_eq!(
+        graph.add_parent_edge(cls_c, cls_a, false),
+        Err(OntologyError::CycleDetected(cls_c))
+    );
+
+    // 3. Цикл через `equivalent_to`: `X -> Y`, `Y == Z`, попытка `Z -> X` или `Y -> Z` отклоняется.
+    let eq_x = graph
+        .add_class("EqX", "Класс X", UpperRootKind::Space, None, false)
+        .unwrap();
+    let eq_y = graph
+        .add_class("EqY", "Класс Y", UpperRootKind::Space, None, false)
+        .unwrap();
+    let eq_z = graph
+        .add_class("EqZ", "Класс Z", UpperRootKind::Space, None, false)
+        .unwrap();
+    graph.add_parent_edge(eq_x, eq_y, true).unwrap();
+    graph.add_equivalent_classes(eq_y, eq_z).unwrap();
+    assert_eq!(
+        graph.add_parent_edge(eq_z, eq_x, false),
+        Err(OntologyError::CycleDetected(eq_z))
+    );
+    assert_eq!(
+        graph.add_parent_edge(eq_y, eq_z, false),
+        Err(OntologyError::CycleDetected(eq_y))
+    );
+
+    // 4. Удалённый родитель запрещён и в `add_parent_edge`, и в `add_class`.
+    let doomed = graph
+        .add_class("Doomed", "Удаляемый", UpperRootKind::Space, None, false)
+        .unwrap();
+    graph.soft_delete_class(doomed).unwrap();
+    assert_eq!(
+        graph.add_parent_edge(cls_c, doomed, false),
+        Err(OntologyError::DeletedParent(doomed))
+    );
+    assert_eq!(
+        graph.add_class(
+            "ChildOfDeleted",
+            "Потомок удалённого",
+            UpperRootKind::Space,
+            Some(doomed),
+            false,
+        ),
+        Err(OntologyError::DeletedParent(doomed))
+    );
+
+    // 5. Повышение существующего ребра `is_primary |= true` без дублирования и без понижения обратно.
+    let promotable = graph
+        .add_class(
+            "Promotable",
+            "Повышаемый",
+            UpperRootKind::Space,
+            None,
+            false,
+        )
+        .unwrap();
+    graph.add_parent_edge(promotable, cls_c, false).unwrap();
+    assert_eq!(graph.class(promotable).unwrap().primary_parent(), None);
+    assert_eq!(graph.class(promotable).unwrap().parents.len(), 1);
+    graph.add_parent_edge(promotable, cls_c, true).unwrap();
+    assert_eq!(
+        graph.class(promotable).unwrap().primary_parent(),
+        Some(cls_c)
+    );
+    assert_eq!(graph.class(promotable).unwrap().parents.len(), 1);
+    graph.add_parent_edge(promotable, cls_c, false).unwrap();
+    assert_eq!(
+        graph.class(promotable).unwrap().primary_parent(),
+        Some(cls_c)
+    );
+
+    // 6. Неизвестные классы отклоняются в `add_parent_edge`, `add_disjoint_classes` и `add_equivalent_classes`.
+    let missing = ClassId(424_242);
+    assert_eq!(
+        graph.add_parent_edge(missing, cls_c, false),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.add_parent_edge(cls_c, missing, false),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.add_disjoint_classes(missing, cls_c),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.add_disjoint_classes(cls_c, missing),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.add_equivalent_classes(missing, cls_c),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.add_equivalent_classes(cls_c, missing),
+        Err(OntologyError::UnknownClass(missing))
+    );
+
+    // 7. `bind_class_property` и `set_class_has_attached_rules`: обновление и ошибки.
+    let prop = graph
+        .add_property(
+            "demo_prop",
+            "Демо-свойство",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(cls_c),
+        )
+        .unwrap();
+    let unknown_prop = PropId(999_999);
+    assert_eq!(
+        graph.bind_class_property(
+            missing,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: None,
+                override_type_constraint: None,
+            },
+        ),
+        Err(OntologyError::UnknownClass(missing))
+    );
+    assert_eq!(
+        graph.bind_class_property(
+            cls_c,
+            ClassPropertyBinding {
+                prop_id: unknown_prop,
+                required: false,
+                default_value: None,
+                override_type_constraint: None,
+            },
+        ),
+        Err(OntologyError::UnknownProperty(unknown_prop))
+    );
+    graph
+        .bind_class_property(
+            cls_c,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: Some(PropertyValue::Int(1)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    graph
+        .bind_class_property(
+            cls_c,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: true,
+                default_value: Some(PropertyValue::Int(2)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(graph.class(cls_c).unwrap().own_properties.len(), 1);
+    assert!(graph.class(cls_c).unwrap().own_properties[0].required);
+    assert_eq!(
+        graph.class(cls_c).unwrap().own_properties[0].default_value,
+        Some(PropertyValue::Int(2))
+    );
+
+    graph.set_class_has_attached_rules(cls_c, true).unwrap();
+    assert!(graph.class(cls_c).unwrap().has_attached_rules);
+    assert_eq!(
+        graph.set_class_has_attached_rules(missing, true),
+        Err(OntologyError::UnknownClass(missing))
+    );
+}
+
+/// Проверяет исчерпание 32-битного пространства ID (`IdSpaceExhausted`) и безопасный `upsert`
+/// при смене кода без удаления чужой записи из кодового индекса `IndexedStore`.
+#[test]
+fn ontology_graph_indexed_store_id_space_exhausted_and_safe_upsert() {
+    // 1. Исчерпание пространства `ClassId` после вставки `ClassId(u32::MAX)`.
+    let mut g_cls = OntologyGraph::empty();
+    g_cls.add_class_unchecked(raw_class(
+        ClassId(u32::MAX),
+        "MaxClass".to_owned(),
+        Vec::new(),
+    ));
+    assert_eq!(
+        g_cls.add_class(
+            "OverflowClass",
+            "Переполнение",
+            UpperRootKind::Space,
+            None,
+            false
+        ),
+        Err(OntologyError::IdSpaceExhausted)
+    );
+
+    // 2. Исчерпание пространства `RoleId`, `PropId`, `RelationId`.
+    g_cls.add_role_unchecked(RoleDefinition {
+        id: RoleId(u32::MAX),
+        code: "MaxRole".to_owned(),
+        label_ru: "Максимальная роль".to_owned(),
+        parents: Vec::new(),
+        applicable_to: OntologyScope::default(),
+        disjoint_with: Vec::new(),
+        external_uris: Vec::new(),
+        mutability: ClassMutability::Extensible,
+        lifecycle: ClassLifecycle::Active,
+    });
+    assert_eq!(
+        g_cls.add_role(
+            "OverflowRole",
+            "Переполнение роли",
+            Vec::new(),
+            OntologyScope::default()
+        ),
+        Err(OntologyError::IdSpaceExhausted)
+    );
+
+    g_cls.add_property_unchecked(PropertyDefinition {
+        id: PropId(u32::MAX),
+        code: "max_prop".to_owned(),
+        label_ru: "Максимальное свойство".to_owned(),
+        value_type: PropertyType::ScalarInt,
+        measurement_method: None,
+        jurisdiction_profile: JurisdictionProfile::Global,
+        owner_class: None,
+        is_derived: false,
+        external_uris: Vec::new(),
+        deprecated: false,
+    });
+    assert_eq!(
+        g_cls.add_property(
+            "overflow_prop",
+            "Переполнение свойства",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            None,
+        ),
+        Err(OntologyError::IdSpaceExhausted)
+    );
+
+    g_cls.add_relation_unchecked(RelationDefinition {
+        id: RelationId(u32::MAX),
+        code: "max_rel".to_owned(),
+        label_ru: "Максимальная связь".to_owned(),
+        domain_scope: OntologyScope::default(),
+        range_scope: OntologyScope::default(),
+        cardinality: Cardinality::new(0, None),
+        inverse: None,
+        edge_properties: Vec::new(),
+        external_uris: Vec::new(),
+    });
+    assert_eq!(
+        g_cls.add_relation(
+            "overflow_rel",
+            "Переполнение связи",
+            OntologyScope::default(),
+            OntologyScope::default(),
+            Cardinality::new(0, None),
+            None,
+        ),
+        Err(OntologyError::IdSpaceExhausted)
+    );
+
+    // 3. Безопасный `upsert` при смене кода: переименование `c1` не удаляет код, принадлежащий `c2`.
+    let mut g_upsert = OntologyGraph::empty();
+    let (c1, c2) = (ClassId(1), ClassId(2));
+    g_upsert.add_class_unchecked(raw_class(c1, "SharedCode".to_owned(), Vec::new()));
+    g_upsert.add_class_unchecked(raw_class(c2, "SharedCode".to_owned(), Vec::new()));
+    assert_eq!(g_upsert.class_by_code("SharedCode").map(|c| c.id), Some(c2));
+
+    // Меняем код `c1` на `"RenamedC1"`: `"SharedCode"` обязан остаться привязанным к `c2`.
+    g_upsert.add_class_unchecked(raw_class(c1, "RenamedC1".to_owned(), Vec::new()));
+    assert_eq!(g_upsert.class_by_code("SharedCode").map(|c| c.id), Some(c2));
+    assert_eq!(g_upsert.class_by_code("RenamedC1").map(|c| c.id), Some(c1));
+
+    // А когда переименовывается сам владелец `"SharedCode"` (`c2`), старый код корректно удаляется.
+    g_upsert.add_class_unchecked(raw_class(c2, "RenamedC2".to_owned(), Vec::new()));
+    assert_eq!(g_upsert.class_by_code("SharedCode"), None);
+    assert_eq!(g_upsert.class_by_code("RenamedC2").map(|c| c.id), Some(c2));
+}
+
 // =================================================================================================
 // 2. OntologyClosure: иерархия, resolve_scope, equivalent_to, циклы, disjoint, scopes_intersect
 // =================================================================================================
@@ -875,8 +1219,141 @@ fn closure_detects_role_hierarchy_cycle() {
     });
     assert!(matches!(
         graph.build_closure(),
-        Err(OntologyError::CycleDetected(_))
+        Err(OntologyError::RoleCycleDetected(rid)) if rid == r1 || rid == r2
     ));
+}
+
+/// Проверяет тождественность `scope_matches_class` и `resolve_scope().contains()` на всех
+/// комбинациях `include_classes`/`exclude_classes`/`include_subclasses`, включая `equivalent_to`.
+#[test]
+fn closure_scope_matches_class_identical_to_resolve_scope_with_equivalences() {
+    let mut graph = OntologyGraph::empty();
+    let root = graph
+        .add_class("Root", "Корень", UpperRootKind::Space, None, false)
+        .unwrap();
+    let eq_a = graph
+        .add_class(
+            "EqA",
+            "Эквивалент A",
+            UpperRootKind::Space,
+            Some(root),
+            false,
+        )
+        .unwrap();
+    let eq_b = graph
+        .add_class(
+            "EqB",
+            "Эквивалент B",
+            UpperRootKind::Space,
+            Some(root),
+            false,
+        )
+        .unwrap();
+    let child_a = graph
+        .add_class(
+            "ChildA",
+            "Потомок A",
+            UpperRootKind::Space,
+            Some(eq_a),
+            false,
+        )
+        .unwrap();
+    let grand_a = graph
+        .add_class(
+            "GrandA",
+            "Внук A",
+            UpperRootKind::Space,
+            Some(child_a),
+            false,
+        )
+        .unwrap();
+    let sibling = graph
+        .add_class("Sibling", "Сосед", UpperRootKind::Space, Some(root), false)
+        .unwrap();
+    let deleted = graph
+        .add_class(
+            "Deleted",
+            "Удалённый",
+            UpperRootKind::Space,
+            Some(root),
+            false,
+        )
+        .unwrap();
+    graph.add_equivalent_classes(eq_a, eq_b).unwrap();
+    graph.soft_delete_class(deleted).unwrap();
+
+    let closure = graph.build_closure().unwrap();
+    let unknown = ClassId(88_888);
+    let all_probes = [
+        root, eq_a, eq_b, child_a, grand_a, sibling, deleted, unknown,
+    ];
+
+    let include_sets = [
+        vec![],
+        vec![root],
+        vec![eq_a],
+        vec![eq_b, sibling],
+        vec![child_a],
+        vec![deleted],
+        vec![unknown],
+    ];
+    let exclude_sets = [
+        vec![],
+        vec![eq_a],
+        vec![eq_b],
+        vec![child_a],
+        vec![sibling],
+        vec![deleted],
+        vec![unknown],
+    ];
+
+    for inc in &include_sets {
+        for exc in &exclude_sets {
+            for include_subclasses in [false, true] {
+                let scope = OntologyScope {
+                    include_classes: inc.clone(),
+                    exclude_classes: exc.clone(),
+                    include_subclasses,
+                    required_roles: Vec::new(),
+                    excluded_roles: Vec::new(),
+                };
+                let resolved = closure.resolve_scope(&scope);
+                for &cid in &all_probes {
+                    assert_eq!(
+                        closure.scope_matches_class(&scope, cid),
+                        resolved.contains(cid.0),
+                        "расхождение scope_matches_class и resolve_scope для {cid:?} при scope={scope:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Явная проверка семантики `include_subclasses == false` с `equivalent_to`.
+    let exact_eq = OntologyScope {
+        include_classes: vec![eq_a],
+        exclude_classes: Vec::new(),
+        include_subclasses: false,
+        required_roles: Vec::new(),
+        excluded_roles: Vec::new(),
+    };
+    assert!(closure.scope_matches_class(&exact_eq, eq_a));
+    assert!(closure.scope_matches_class(&exact_eq, eq_b));
+    assert!(!closure.scope_matches_class(&exact_eq, child_a));
+    assert!(!closure.scope_matches_class(&exact_eq, deleted));
+    assert!(!closure.scope_matches_class(&exact_eq, unknown));
+
+    // Исключение эквивалентного `eq_b` при `include_subclasses == false` исключает и `eq_a`.
+    let exact_eq_excluded = OntologyScope {
+        include_classes: vec![eq_a],
+        exclude_classes: vec![eq_b],
+        include_subclasses: false,
+        required_roles: Vec::new(),
+        excluded_roles: Vec::new(),
+    };
+    assert!(!closure.scope_matches_class(&exact_eq_excluded, eq_a));
+    assert!(!closure.scope_matches_class(&exact_eq_excluded, eq_b));
+    assert!(closure.resolve_scope(&exact_eq_excluded).is_empty());
 }
 
 /// Проверяет транзитивное наследование `DisjointWith` для подролей и `scopes_intersect`.
@@ -1250,15 +1727,16 @@ fn soft_delete_class_excludes_deleted_from_closure_and_effective_properties() {
         )
         .unwrap();
     graph
-        .class_mut(mid)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: custom_prop,
-            required: true,
-            default_value: Some(PropertyValue::String("mid".to_owned())),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            mid,
+            ClassPropertyBinding {
+                prop_id: custom_prop,
+                required: true,
+                default_value: Some(PropertyValue::String("mid".to_owned())),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
 
     // До удаления `leaf` наследует `mid_tag` и является подклассом `space`.
     assert!(
@@ -1315,6 +1793,61 @@ fn soft_delete_class_multiple_orphans_returned_sorted() {
     assert_eq!(orphaned, vec![child_lo, child_mid, child_hi]);
 }
 
+/// Проверяет идемпотентность повторного вызова `soft_delete_class` на уже удалённом классе.
+#[test]
+fn soft_delete_class_repeated_call_is_idempotent() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let space = graph.root_class_id(UpperRootKind::Space).unwrap();
+
+    let parent = graph
+        .add_class(
+            "OldGroup",
+            "Старая группа",
+            UpperRootKind::Space,
+            Some(space),
+            false,
+        )
+        .unwrap();
+    let child = graph
+        .add_class(
+            "SubRoom",
+            "Подкомната",
+            UpperRootKind::Space,
+            Some(parent),
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(graph.soft_delete_class(parent), Ok(vec![child]));
+    assert_eq!(
+        graph.class(child).unwrap().lifecycle,
+        ClassLifecycle::Orphan
+    );
+
+    // Повторное удаление уже удалённого класса ничего не меняет и возвращает `Ok(vec![])`.
+    assert_eq!(graph.soft_delete_class(parent), Ok(Vec::new()));
+    assert_eq!(
+        graph.class(parent).unwrap().lifecycle,
+        ClassLifecycle::Deleted
+    );
+    assert_eq!(
+        graph.class(child).unwrap().lifecycle,
+        ClassLifecycle::Orphan
+    );
+
+    // Даже после восстановления `child` через нового родителя повторное удаление `parent` безопасно.
+    graph.add_parent_edge(child, space, true).unwrap();
+    assert_eq!(
+        graph.class(child).unwrap().lifecycle,
+        ClassLifecycle::Active
+    );
+    assert_eq!(graph.soft_delete_class(parent), Ok(Vec::new()));
+    assert_eq!(
+        graph.class(child).unwrap().lifecycle,
+        ClassLifecycle::Active
+    );
+}
+
 // =================================================================================================
 // 4. Детерминированное diamond-наследование (effective_properties)
 // =================================================================================================
@@ -1350,7 +1883,7 @@ fn effective_properties_simple_chain_and_child_override() {
         )
         .unwrap();
 
-    graph.class_mut(base).unwrap().own_properties.extend([
+    for binding in [
         ClassPropertyBinding {
             prop_id: p_a,
             required: false,
@@ -1363,17 +1896,20 @@ fn effective_properties_simple_chain_and_child_override() {
             default_value: Some(PropertyValue::Int(20)),
             override_type_constraint: None,
         },
-    ]);
+    ] {
+        graph.bind_class_property(base, binding).unwrap();
+    }
     graph
-        .class_mut(leaf)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: p_a,
-            required: true,
-            default_value: Some(PropertyValue::Int(99)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            leaf,
+            ClassPropertyBinding {
+                prop_id: p_a,
+                required: true,
+                default_value: Some(PropertyValue::Int(99)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
 
     let eff = graph.effective_properties(leaf).unwrap();
     assert_eq!(eff.len(), 2);
@@ -1434,35 +1970,38 @@ fn effective_properties_consistent_diamond_succeeds_deterministically() {
         .unwrap();
 
     graph
-        .class_mut(root)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: p_root,
-            required: true,
-            default_value: Some(PropertyValue::Int(7)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            root,
+            ClassPropertyBinding {
+                prop_id: p_root,
+                required: true,
+                default_value: Some(PropertyValue::Int(7)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
     graph
-        .class_mut(left)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: p_left,
-            required: false,
-            default_value: Some(PropertyValue::Bool(true)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            left,
+            ClassPropertyBinding {
+                prop_id: p_left,
+                required: false,
+                default_value: Some(PropertyValue::Bool(true)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
     graph
-        .class_mut(right)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: p_right,
-            required: false,
-            default_value: Some(PropertyValue::String("ok".to_owned())),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            right,
+            ClassPropertyBinding {
+                prop_id: p_right,
+                required: false,
+                default_value: Some(PropertyValue::String("ok".to_owned())),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
 
     let eff = graph.effective_properties(bottom).unwrap();
     assert_eq!(eff.len(), 3);
@@ -1474,10 +2013,11 @@ fn effective_properties_consistent_diamond_succeeds_deterministically() {
     assert_eq!(eff[2].source_class, right);
 }
 
-/// Проверяет приоритет `primary`-ветки в согласованном ромбе, когда обе ветки переопределяют свойство одинаково.
+/// Проверяет приоритет `primary`-ветки для `source_class` и монотонное объединение `required`
+/// (`any` по LSP) при согласованном diamond-наследовании.
 #[test]
 fn effective_properties_diamond_primary_branch_wins_when_consistent() {
-    let build_with_primary = |primary_is_left: bool| {
+    let build_with_primary = |primary_is_left: bool, left_req: bool, right_req: bool| {
         let mut graph = OntologyGraph::empty();
         let root = graph
             .add_class("Root", "Корень", UpperRootKind::Wall, None, false)
@@ -1508,32 +2048,42 @@ fn effective_properties_diamond_primary_branch_wins_when_consistent() {
                 Some(root),
             )
             .unwrap();
-        for (cls, req) in [(left, true), (right, false)] {
+        for (cls, req) in [(left, left_req), (right, right_req)] {
             graph
-                .class_mut(cls)
-                .unwrap()
-                .own_properties
-                .push(ClassPropertyBinding {
-                    prop_id: prop,
-                    required: req,
-                    default_value: Some(PropertyValue::Int(42)),
-                    override_type_constraint: None,
-                });
+                .bind_class_property(
+                    cls,
+                    ClassPropertyBinding {
+                        prop_id: prop,
+                        required: req,
+                        default_value: Some(PropertyValue::Int(42)),
+                        override_type_constraint: None,
+                    },
+                )
+                .unwrap();
         }
         (graph, left, right, bottom)
     };
 
-    let (g1, l1, _, b1) = build_with_primary(true);
+    let (g1, l1, _, b1) = build_with_primary(true, true, false);
     let eff1 = g1.effective_properties(b1).unwrap();
     assert_eq!(eff1.len(), 1);
     assert_eq!(eff1[0].source_class, l1);
     assert!(eff1[0].binding.required);
 
-    let (g2, _, r2, b2) = build_with_primary(false);
+    // `primary`-веткой является `right` (`required = false`), но по LSP `required` объединяется
+    // монотонно (`any` по обеим веткам) и обязан оставаться `true`.
+    let (g2, _, r2, b2) = build_with_primary(false, true, false);
     let eff2 = g2.effective_properties(b2).unwrap();
     assert_eq!(eff2.len(), 1);
     assert_eq!(eff2[0].source_class, r2);
-    assert!(!eff2[0].binding.required);
+    assert!(eff2[0].binding.required);
+
+    // Только когда на обеих ветках `required == false`, итоговое свойство необязательно.
+    let (g3, _, r3, b3) = build_with_primary(false, false, false);
+    let eff3 = g3.effective_properties(b3).unwrap();
+    assert_eq!(eff3.len(), 1);
+    assert_eq!(eff3[0].source_class, r3);
+    assert!(!eff3[0].binding.required);
 }
 
 /// Проверяет обнаружение `DiamondPropertyConflict` при разных `default_value` в ветках ромба.
@@ -1565,25 +2115,27 @@ fn effective_properties_diamond_conflict_on_default_value() {
         )
         .unwrap();
     graph
-        .class_mut(left)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: true,
-            default_value: Some(PropertyValue::Int(45)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            left,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: true,
+                default_value: Some(PropertyValue::Int(45)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
     graph
-        .class_mut(right)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: true,
-            default_value: Some(PropertyValue::Int(60)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            right,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: true,
+                default_value: Some(PropertyValue::Int(60)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
 
     assert_eq!(
         graph.effective_properties(bottom),
@@ -1625,29 +2177,31 @@ fn effective_properties_diamond_conflict_on_override_type_constraint() {
         )
         .unwrap();
     graph
-        .class_mut(left)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: false,
-            default_value: None,
-            override_type_constraint: Some(PropertyType::ScalarEnum {
-                allowed_values: vec!["K0".to_owned(), "K1".to_owned()],
-            }),
-        });
+        .bind_class_property(
+            left,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: None,
+                override_type_constraint: Some(PropertyType::ScalarEnum {
+                    allowed_values: vec!["K0".to_owned(), "K1".to_owned()],
+                }),
+            },
+        )
+        .unwrap();
     graph
-        .class_mut(right)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: false,
-            default_value: None,
-            override_type_constraint: Some(PropertyType::ScalarEnum {
-                allowed_values: vec!["K0".to_owned(), "K2".to_owned()],
-            }),
-        });
+        .bind_class_property(
+            right,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: None,
+                override_type_constraint: Some(PropertyType::ScalarEnum {
+                    allowed_values: vec!["K0".to_owned(), "K2".to_owned()],
+                }),
+            },
+        )
+        .unwrap();
 
     assert_eq!(
         graph.effective_properties(bottom),
@@ -1690,15 +2244,16 @@ fn effective_properties_diamond_conflict_resolved_by_child_override() {
         .unwrap();
     for (cls, v) in [(left, 1), (right, 2)] {
         graph
-            .class_mut(cls)
-            .unwrap()
-            .own_properties
-            .push(ClassPropertyBinding {
-                prop_id: prop,
-                required: false,
-                default_value: Some(PropertyValue::Int(v)),
-                override_type_constraint: None,
-            });
+            .bind_class_property(
+                cls,
+                ClassPropertyBinding {
+                    prop_id: prop,
+                    required: false,
+                    default_value: Some(PropertyValue::Int(v)),
+                    override_type_constraint: None,
+                },
+            )
+            .unwrap();
     }
     assert!(matches!(
         graph.effective_properties(bottom),
@@ -1707,15 +2262,16 @@ fn effective_properties_diamond_conflict_resolved_by_child_override() {
 
     // Явное собственное переопределение на `bottom` снимает конфликт.
     graph
-        .class_mut(bottom)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: true,
-            default_value: Some(PropertyValue::Int(3)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            bottom,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: true,
+                default_value: Some(PropertyValue::Int(3)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
     let eff = graph.effective_properties(bottom).unwrap();
     assert_eq!(eff.len(), 1);
     assert_eq!(eff[0].source_class, bottom);
@@ -1752,25 +2308,27 @@ fn effective_properties_subclass_dominates_ancestor_and_error_cases() {
         .unwrap();
     // `root` задаёт `1`, `left` (подкласс `root`) переопределяет на `2`, `right` не переопределяет.
     graph
-        .class_mut(root)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: false,
-            default_value: Some(PropertyValue::Int(1)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            root,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: Some(PropertyValue::Int(1)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
     graph
-        .class_mut(left)
-        .unwrap()
-        .own_properties
-        .push(ClassPropertyBinding {
-            prop_id: prop,
-            required: false,
-            default_value: Some(PropertyValue::Int(2)),
-            override_type_constraint: None,
-        });
+        .bind_class_property(
+            left,
+            ClassPropertyBinding {
+                prop_id: prop,
+                required: false,
+                default_value: Some(PropertyValue::Int(2)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
 
     let eff = graph.effective_properties(bottom).unwrap();
     assert_eq!(eff.len(), 1);
@@ -1797,6 +2355,238 @@ fn effective_properties_subclass_dominates_ancestor_and_error_cases() {
         graph.effective_properties(bottom),
         Err(OntologyError::CycleDetected(_))
     ));
+}
+
+/// Проверяет `effective_properties` с `equivalent_to` (наследование и детекция цикла),
+/// а также с двумя `is_primary`-родителями, добавленными через `add_parent_edge_unchecked`.
+#[test]
+fn effective_properties_with_equivalences_cycle_and_dual_primary_edges() {
+    // 1. Наследование свойств через эквивалентность `a == b`, где `b -> parent_b`, и дочерний `child_a -> a`.
+    let mut g_eq = OntologyGraph::empty();
+    let parent_b = g_eq
+        .add_class("ParentB", "Родитель B", UpperRootKind::Space, None, false)
+        .unwrap();
+    let a = g_eq
+        .add_class("ClassA", "Класс A", UpperRootKind::Space, None, false)
+        .unwrap();
+    let b = g_eq
+        .add_class(
+            "ClassB",
+            "Класс B",
+            UpperRootKind::Space,
+            Some(parent_b),
+            false,
+        )
+        .unwrap();
+    let child_a = g_eq
+        .add_class("ChildA", "Потомок A", UpperRootKind::Space, Some(a), false)
+        .unwrap();
+    g_eq.add_equivalent_classes(a, b).unwrap();
+
+    let prop_a = g_eq
+        .add_property(
+            "prop_a",
+            "Свойство A",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(a),
+        )
+        .unwrap();
+    let prop_b = g_eq
+        .add_property(
+            "prop_b",
+            "Свойство B",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(b),
+        )
+        .unwrap();
+    let prop_parent = g_eq
+        .add_property(
+            "prop_parent_b",
+            "Свойство родителя B",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(parent_b),
+        )
+        .unwrap();
+    for (cls, pid, val) in [(a, prop_a, 1), (b, prop_b, 2), (parent_b, prop_parent, 3)] {
+        g_eq.bind_class_property(
+            cls,
+            ClassPropertyBinding {
+                prop_id: pid,
+                required: false,
+                default_value: Some(PropertyValue::Int(val)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+    }
+
+    for target in [a, b, child_a] {
+        let eff = g_eq.effective_properties(target).unwrap();
+        let ids: BTreeSet<PropId> = eff.iter().map(|ip| ip.binding.prop_id).collect();
+        assert_eq!(ids, BTreeSet::from([prop_a, prop_b, prop_parent]));
+    }
+
+    // Конфликт одного свойства на эквивалентных `a` и `b` ловится как `DiamondPropertyConflict` на `child_a`.
+    let p_conflict = g_eq
+        .add_property(
+            "prop_conflict",
+            "Конфликтное",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            None,
+        )
+        .unwrap();
+    g_eq.bind_class_property(
+        a,
+        ClassPropertyBinding {
+            prop_id: p_conflict,
+            required: false,
+            default_value: Some(PropertyValue::Int(10)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    g_eq.bind_class_property(
+        b,
+        ClassPropertyBinding {
+            prop_id: p_conflict,
+            required: false,
+            default_value: Some(PropertyValue::Int(20)),
+            override_type_constraint: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        g_eq.effective_properties(child_a),
+        Err(OntologyError::DiamondPropertyConflict { class_id, prop_id, .. })
+            if class_id == child_a && prop_id == p_conflict
+    ));
+
+    // 2. Цикл через `equivalent_to`: `c1 -> c2 -> c3` и `c1 == c3`.
+    let mut g_cyc = OntologyGraph::empty();
+    let (c1, c2, c3) = (ClassId(1), ClassId(2), ClassId(3));
+    g_cyc.add_class_unchecked(raw_class(
+        c1,
+        "C1".to_owned(),
+        vec![ParentEdge {
+            parent: c2,
+            is_primary: true,
+        }],
+    ));
+    g_cyc.add_class_unchecked(raw_class(
+        c2,
+        "C2".to_owned(),
+        vec![ParentEdge {
+            parent: c3,
+            is_primary: true,
+        }],
+    ));
+    g_cyc.add_class_unchecked(raw_class(c3, "C3".to_owned(), Vec::new()));
+    g_cyc.add_equivalent_classes(c1, c3).unwrap();
+    assert!(matches!(
+        g_cyc.effective_properties(c1),
+        Err(OntologyError::CycleDetected(_))
+    ));
+
+    // 3. Два `is_primary`-родителя через `add_parent_edge_unchecked`: обе ветки (и их предки) наследуются.
+    let mut g_dual = OntologyGraph::empty();
+    let grand_p2 = g_dual
+        .add_class("GrandP2", "Дед 2", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let p1 = g_dual
+        .add_class("Pri1", "Основной 1", UpperRootKind::Wall, None, false)
+        .unwrap();
+    let p2 = g_dual
+        .add_class(
+            "Pri2",
+            "Основной 2",
+            UpperRootKind::Wall,
+            Some(grand_p2),
+            false,
+        )
+        .unwrap();
+    let child = g_dual
+        .add_class(
+            "DualChild",
+            "Двойной потомок",
+            UpperRootKind::Wall,
+            None,
+            false,
+        )
+        .unwrap();
+    g_dual
+        .add_parent_edge_unchecked(
+            child,
+            ParentEdge {
+                parent: p1,
+                is_primary: true,
+            },
+        )
+        .unwrap();
+    g_dual
+        .add_parent_edge_unchecked(
+            child,
+            ParentEdge {
+                parent: p2,
+                is_primary: true,
+            },
+        )
+        .unwrap();
+
+    let prop1 = g_dual
+        .add_property(
+            "from_p1",
+            "От P1",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(p1),
+        )
+        .unwrap();
+    let prop2 = g_dual
+        .add_property(
+            "from_p2",
+            "От P2",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(p2),
+        )
+        .unwrap();
+    let prop_grand = g_dual
+        .add_property(
+            "from_grand_p2",
+            "От деда P2",
+            PropertyType::ScalarInt,
+            None,
+            JurisdictionProfile::Global,
+            Some(grand_p2),
+        )
+        .unwrap();
+    for (cls, pid) in [(p1, prop1), (p2, prop2), (grand_p2, prop_grand)] {
+        g_dual
+            .bind_class_property(
+                cls,
+                ClassPropertyBinding {
+                    prop_id: pid,
+                    required: false,
+                    default_value: None,
+                    override_type_constraint: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let eff_dual = g_dual.effective_properties(child).unwrap();
+    let dual_ids: BTreeSet<PropId> = eff_dual.iter().map(|ip| ip.binding.prop_id).collect();
+    assert_eq!(dual_ids, BTreeSet::from([prop1, prop2, prop_grand]));
 }
 
 // =================================================================================================
@@ -2075,7 +2865,7 @@ fn schemars_generates_valid_schemas_for_context_and_ontology_types() {
 }
 
 // =================================================================================================
-// 6. AxiomLibrary (C_hard / C_plausible), Kleene K_3, serde_json и schemars
+// 6. AxiomLibrary (C_hard / C_plausible), логика K_3 + Err, serde_json и schemars
 // =================================================================================================
 
 /// Проверяет состав `with_standard_building_axioms`, фильтрацию по слоям и `axioms_for_class`.
@@ -2688,7 +3478,7 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
         AxiomEvalStatus::Violated
     );
 
-    // Сравнение дат, булевых, строк и несовместимых типов.
+    // Сравнение дат, булевых, строк, перечислений, несовместимых типов и порядковых операторов.
     let typed = snapshot(
         space,
         Vec::new(),
@@ -2705,6 +3495,9 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
             (PropId(4), PropertyValue::Bool(false)),
             (PropId(5), PropertyValue::String("A".to_owned())),
             (PropId(6), PropertyValue::Enum("A".to_owned())),
+            (PropId(7), PropertyValue::String("B".to_owned())),
+            (PropId(8), PropertyValue::Enum("B".to_owned())),
+            (PropId(9), PropertyValue::Rational(rat(5, 2))),
         ],
     );
     assert_eq!(
@@ -2743,18 +3536,21 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
         ),
         AxiomEvalStatus::Satisfied
     );
-    // Несовместимые типы (`Date` vs `Bool`) -> `Violated`; нечисловой тип в `PropBound`/`IntBound` -> `Violated`.
+
+    // Несовместимые типы (`Date` vs `Bool`) и нечисловые типы в `PropBound`/`IntBound` -> `TypeError`.
+    let bad_cmp = AxiomExpr::PropComparison {
+        left: PropId(1),
+        op: AxiomCmpOp::Eq,
+        right: PropId(3),
+    };
     assert_eq!(
-        AxiomLibrary::evaluate_expr(
-            &AxiomExpr::PropComparison {
-                left: PropId(1),
-                op: AxiomCmpOp::Eq,
-                right: PropId(3)
-            },
-            &typed,
-            &closure,
-        ),
-        AxiomEvalStatus::Violated
+        AxiomLibrary::evaluate_expr(&bad_cmp, &typed, &closure),
+        AxiomEvalStatus::TypeError
+    );
+    // `Not(TypeError)` обязан оставаться `TypeError`, а не инвертироваться в `Satisfied`.
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&AxiomExpr::Not(Box::new(bad_cmp)), &typed, &closure),
+        AxiomEvalStatus::TypeError
     );
     assert_eq!(
         AxiomLibrary::evaluate_expr(
@@ -2766,7 +3562,7 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
             &typed,
             &closure,
         ),
-        AxiomEvalStatus::Violated
+        AxiomEvalStatus::TypeError
     );
     assert_eq!(
         AxiomLibrary::evaluate_expr(
@@ -2778,8 +3574,50 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
             &typed,
             &closure,
         ),
-        AxiomEvalStatus::Violated
+        AxiomEvalStatus::TypeError
     );
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(
+            &AxiomExpr::IntBound {
+                prop: PropId(9),
+                min: Some(0),
+                max: Some(10)
+            },
+            &typed,
+            &closure,
+        ),
+        AxiomEvalStatus::TypeError
+    );
+
+    // Порядковые операторы (`Lt`/`Le`/`Gt`/`Ge`) над `Bool`/`String`/`Enum` -> `TypeError` и `Not(TypeError) == TypeError`.
+    let ordered_ops = [
+        AxiomCmpOp::Lt,
+        AxiomCmpOp::Le,
+        AxiomCmpOp::Gt,
+        AxiomCmpOp::Ge,
+    ];
+    let unordered_pairs = [
+        (PropId(3), PropId(4)), // Bool vs Bool
+        (PropId(5), PropId(7)), // String vs String
+        (PropId(5), PropId(6)), // String vs Enum
+        (PropId(6), PropId(8)), // Enum vs Enum
+    ];
+    for (left, right) in unordered_pairs {
+        for op in ordered_ops {
+            let cmp = AxiomExpr::PropComparison { left, op, right };
+            assert_eq!(
+                AxiomLibrary::evaluate_expr(&cmp, &typed, &closure),
+                AxiomEvalStatus::TypeError,
+                "ожидался TypeError для ({left:?} {op:?} {right:?})"
+            );
+            assert_eq!(
+                AxiomLibrary::evaluate_expr(&AxiomExpr::Not(Box::new(cmp)), &typed, &closure),
+                AxiomEvalStatus::TypeError,
+                "Not(TypeError) обязан оставаться TypeError для ({left:?} {op:?} {right:?})"
+            );
+        }
+    }
+
     // Отсутствующее свойство в `PropComparison` -> `MissingProperty`.
     assert_eq!(
         AxiomLibrary::evaluate_expr(
@@ -2795,15 +3633,16 @@ fn axiom_library_comparison_operators_bounds_and_value_types() {
     );
 }
 
-/// Проверяет полную таблицу истинности строгой трёхзначной логики Клини `K_3` (`Not`, `And`, `Or`, `Implies`).
+/// Проверяет полную 4×4 таблицу истинности строгой логики Клини с ошибкой типа `K_3 + Err`
+/// (`Not`, `And`, `Or`, `Implies`), включая строгое доминирование `TypeError`.
 #[test]
 fn axiom_library_k3_complete_truth_table() {
-    use AxiomEvalStatus::{MissingProperty as M, Satisfied as S, Violated as V};
+    use AxiomEvalStatus::{MissingProperty as M, Satisfied as S, TypeError as T, Violated as V};
 
     let graph = OntologyGraph::with_upper_ontology();
     let closure = OntologyClosure::build_from_graph(&graph).unwrap();
     let space = graph.root_class_id(UpperRootKind::Space).unwrap();
-    let (p_ok, p_bad, p_miss) = (PropId(1), PropId(2), PropId(3));
+    let (p_ok, p_bad, p_miss, p_err) = (PropId(1), PropId(2), PropId(3), PropId(4));
 
     let inst = snapshot(
         space,
@@ -2811,6 +3650,7 @@ fn axiom_library_k3_complete_truth_table() {
         [
             (p_ok, PropertyValue::Int(10)),
             (p_bad, PropertyValue::Int(-10)),
+            (p_err, PropertyValue::String("not_int".to_owned())),
         ],
     );
     let expr_for = |st: AxiomEvalStatus| match st {
@@ -2829,10 +3669,15 @@ fn axiom_library_k3_complete_truth_table() {
             min: Some(0),
             max: None,
         },
+        T => AxiomExpr::IntBound {
+            prop: p_err,
+            min: Some(0),
+            max: None,
+        },
     };
 
-    // Проверка базовых атомов и `Not`.
-    for (st, expected_not) in [(S, V), (V, S), (M, M)] {
+    // Проверка всех 4 базовых атомов и `Not` (`Not(TypeError) == TypeError`).
+    for (st, expected_not) in [(S, V), (V, S), (M, M), (T, T)] {
         assert_eq!(
             AxiomLibrary::evaluate_expr(&expr_for(st), &inst, &closure),
             st
@@ -2853,17 +3698,24 @@ fn axiom_library_k3_complete_truth_table() {
         V
     );
 
-    // Полная 3x3 таблица `And`.
+    // Полная 4×4 таблица `And` (строгое доминирование `TypeError` даже рядом с `Violated`).
     let and_table = [
         (S, S, S),
         (S, V, V),
         (S, M, M),
+        (S, T, T),
         (V, S, V),
         (V, V, V),
         (V, M, V),
+        (V, T, T),
         (M, S, M),
         (M, V, V),
         (M, M, M),
+        (M, T, T),
+        (T, S, T),
+        (T, V, T),
+        (T, M, T),
+        (T, T, T),
     ];
     for (a, b, expected) in and_table {
         let expr = AxiomExpr::And(vec![expr_for(a), expr_for(b)]);
@@ -2874,17 +3726,24 @@ fn axiom_library_k3_complete_truth_table() {
         );
     }
 
-    // Полная 3x3 таблица `Or`.
+    // Полная 4×4 таблица `Or` (строгое доминирование `TypeError` даже рядом с `Satisfied`).
     let or_table = [
         (S, S, S),
         (S, V, S),
         (S, M, S),
+        (S, T, T),
         (V, S, S),
         (V, V, V),
         (V, M, M),
+        (V, T, T),
         (M, S, S),
         (M, V, M),
         (M, M, M),
+        (M, T, T),
+        (T, S, T),
+        (T, V, T),
+        (T, M, T),
+        (T, T, T),
     ];
     for (a, b, expected) in or_table {
         let expr = AxiomExpr::Or(vec![expr_for(a), expr_for(b)]);
@@ -2895,17 +3754,24 @@ fn axiom_library_k3_complete_truth_table() {
         );
     }
 
-    // Полная 3x3 таблица `Implies(a, b)` и тождество `Implies(a, b) == Or(Not(a), b)`.
+    // Полная 4×4 таблица `Implies(a, b)` и тождество `Implies(a, b) == Or(Not(a), b)`.
     let implies_table = [
         (S, S, S),
         (S, V, V),
         (S, M, M),
+        (S, T, T),
         (V, S, S),
         (V, V, S),
         (V, M, S),
+        (V, T, T),
         (M, S, S),
         (M, V, M),
         (M, M, M),
+        (M, T, T),
+        (T, S, T),
+        (T, V, T),
+        (T, M, T),
+        (T, T, T),
     ];
     for (a, b, expected) in implies_table {
         let imp = AxiomExpr::Implies {
@@ -3012,11 +3878,12 @@ fn axiom_library_serde_json_roundtrip_and_schemars() {
     let decoded: AxiomLibrary = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, lib);
 
-    // Проверяем round-trip статусов оценки.
+    // Проверяем round-trip статусов оценки (включая `TypeError`).
     for st in [
         AxiomEvalStatus::Satisfied,
         AxiomEvalStatus::Violated,
         AxiomEvalStatus::MissingProperty,
+        AxiomEvalStatus::TypeError,
     ] {
         let s = serde_json::to_string(&st).unwrap();
         assert_eq!(serde_json::from_str::<AxiomEvalStatus>(&s).unwrap(), st);
@@ -3041,6 +3908,267 @@ fn axiom_library_serde_json_roundtrip_and_schemars() {
     ] {
         assert!(schema_val.is_object());
     }
+}
+
+/// Проверяет контрактную согласованность T-Box и `AxiomLibrary`: каждый `PropId`, используемый
+/// в любой стандартной аксиоме, обязан присутствовать в `effective_properties(cid)` для каждого
+/// класса `cid` из `axiom.scope` и его замыкания `resolve_scope`.
+#[test]
+fn tbox_and_standard_axiom_library_property_contract_consistency() {
+    /// Рекурсивно собирает все идентификаторы свойств `PropId`, упоминаемые в `AxiomExpr`.
+    fn collect_expr_props(expr: &AxiomExpr, out: &mut BTreeSet<PropId>) {
+        match expr {
+            AxiomExpr::PropBound { prop, .. } | AxiomExpr::IntBound { prop, .. } => {
+                out.insert(*prop);
+            }
+            AxiomExpr::PropComparison { left, right, .. } => {
+                out.insert(*left);
+                out.insert(*right);
+            }
+            AxiomExpr::HasRole(_) | AxiomExpr::InClass(_) | AxiomExpr::DisjointClasses(_, _) => {}
+            AxiomExpr::Implies {
+                condition,
+                consequence,
+            } => {
+                collect_expr_props(condition, out);
+                collect_expr_props(consequence, out);
+            }
+            AxiomExpr::And(items) | AxiomExpr::Or(items) => {
+                for item in items {
+                    collect_expr_props(item, out);
+                }
+            }
+            AxiomExpr::Not(inner) => collect_expr_props(inner, out),
+        }
+    }
+
+    let graph = OntologyGraph::with_upper_ontology();
+    let closure = graph.build_closure().unwrap();
+    let lib = AxiomLibrary::with_standard_building_axioms(&graph);
+
+    let mut checked_prop_axioms = 0usize;
+    for axiom in lib.axioms() {
+        let mut used_props = BTreeSet::new();
+        collect_expr_props(&axiom.expr, &mut used_props);
+        if used_props.is_empty() {
+            continue;
+        }
+        checked_prop_axioms += 1;
+
+        let resolved = closure.resolve_scope(&axiom.scope);
+        assert!(
+            !resolved.is_empty(),
+            "область аксиомы `{}` не покрывает ни одного активного класса",
+            axiom.id
+        );
+        for &explicit_cid in &axiom.scope.include_classes {
+            assert!(
+                resolved.contains(explicit_cid.0),
+                "класс {explicit_cid:?} из scope аксиомы `{}` отсутствует в resolve_scope",
+                axiom.id
+            );
+        }
+
+        for raw_cid in resolved {
+            let cid = ClassId(raw_cid);
+            let eff_props: HashSet<PropId> = graph
+                .effective_properties(cid)
+                .unwrap()
+                .into_iter()
+                .map(|ip| ip.binding.prop_id)
+                .collect();
+            for &pid in &used_props {
+                assert!(
+                    eff_props.contains(&pid),
+                    "контракт T-Box <-> AxiomLibrary нарушен: свойство {pid:?} из аксиомы `{}` отсутствует в effective_properties({cid:?})",
+                    axiom.id
+                );
+            }
+        }
+    }
+    assert!(checked_prop_axioms >= 16);
+}
+
+/// Проверяет принцип Fail-Closed для `has_role`: удалённые и неизвестные роли всегда дают `false`.
+#[test]
+fn axiom_library_has_role_fail_closed_for_deleted_and_unknown_roles() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let space = graph.root_class_id(UpperRootKind::Space).unwrap();
+    let deleted_role = RoleId(5_000);
+    let unknown_role = RoleId(77_777);
+
+    graph.add_role_unchecked(RoleDefinition {
+        id: deleted_role,
+        code: "ObsoleteRole".to_owned(),
+        label_ru: "Удалённая роль".to_owned(),
+        parents: Vec::new(),
+        applicable_to: OntologyScope::for_class(space),
+        disjoint_with: Vec::new(),
+        external_uris: Vec::new(),
+        mutability: ClassMutability::Extensible,
+        lifecycle: ClassLifecycle::Deleted,
+    });
+    let closure = graph.build_closure().unwrap();
+    assert_eq!(closure.role_ancestors_of(deleted_role), None);
+    assert_eq!(closure.role_ancestors_of(unknown_role), None);
+
+    // Даже если роли записаны напрямую в `inst.roles`, `has_role` обязан вернуть `false` (Fail-Closed).
+    let inst = snapshot(space, vec![deleted_role, unknown_role], []);
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&AxiomExpr::HasRole(deleted_role), &inst, &closure),
+        AxiomEvalStatus::Violated
+    );
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&AxiomExpr::HasRole(unknown_role), &inst, &closure),
+        AxiomEvalStatus::Violated
+    );
+
+    for role in [deleted_role, unknown_role] {
+        let req_axiom = OntologyAxiom {
+            id: format!("req.role.{}", role.0),
+            layer: AxiomLayer::Hard,
+            scope: OntologyScope {
+                include_classes: vec![space],
+                include_subclasses: true,
+                required_roles: vec![role],
+                ..OntologyScope::default()
+            },
+            expr: AxiomExpr::InClass(space),
+            description_ru: "Аксиома с неактивной обязательной ролью.".to_owned(),
+        };
+        assert_eq!(
+            AxiomLibrary::evaluate_axiom(&req_axiom, &inst, &closure),
+            None
+        );
+
+        let excl_axiom = OntologyAxiom {
+            id: format!("excl.role.{}", role.0),
+            layer: AxiomLayer::Hard,
+            scope: OntologyScope {
+                include_classes: vec![space],
+                include_subclasses: true,
+                excluded_roles: vec![role],
+                ..OntologyScope::default()
+            },
+            expr: AxiomExpr::InClass(space),
+            description_ru: "Аксиома с неактивной исключённой ролью.".to_owned(),
+        };
+        assert_eq!(
+            AxiomLibrary::evaluate_axiom(&excl_axiom, &inst, &closure),
+            Some(AxiomEvalStatus::Satisfied)
+        );
+    }
+}
+
+/// Проверяет принцип Fail-Closed для `is_hard_consistent` и `is_plausible` при `TypeError`.
+#[test]
+fn axiom_library_fail_closed_on_type_error_for_hard_and_plausible() {
+    let graph = OntologyGraph::with_upper_ontology();
+    let closure = graph.build_closure().unwrap();
+    let lib = AxiomLibrary::with_standard_building_axioms(&graph);
+    let sp = graph.standard_props().unwrap();
+    let space = graph.root_class_id(UpperRootKind::Space).unwrap();
+
+    // 1. `TypeError` в слое `Hard` (`area` строкового типа) -> оба предиката возвращают `false`.
+    let bad_hard = snapshot(
+        space,
+        Vec::new(),
+        [(sp.area, PropertyValue::String("двадцать".to_owned()))],
+    );
+    assert!(
+        lib.evaluate_layer(AxiomLayer::Hard, &bad_hard, &closure)
+            .iter()
+            .any(|&(_, st)| st == AxiomEvalStatus::TypeError)
+    );
+    assert!(!lib.is_hard_consistent(&bad_hard, &closure));
+    assert!(!lib.is_plausible(&bad_hard, &closure));
+
+    // 2. `TypeError` только в слое `Plausible` (`floor_index` строкового типа) ->
+    //    `is_hard_consistent == true`, но `is_plausible == false`.
+    let bad_plausible = snapshot(
+        space,
+        Vec::new(),
+        [(sp.floor_index, PropertyValue::String("третий".to_owned()))],
+    );
+    assert!(
+        lib.evaluate_layer(AxiomLayer::Plausible, &bad_plausible, &closure)
+            .iter()
+            .any(|&(_, st)| st == AxiomEvalStatus::TypeError)
+    );
+    assert!(lib.is_hard_consistent(&bad_plausible, &closure));
+    assert!(!lib.is_plausible(&bad_plausible, &closure));
+
+    // 3. `TypeError` внутри `Not(...)` в `Hard`-аксиоме всё равно делает модель невалидной.
+    let mut custom_lib = AxiomLibrary::new();
+    custom_lib.add_axiom(OntologyAxiom {
+        id: "hard.negated_type_error".to_owned(),
+        layer: AxiomLayer::Hard,
+        scope: OntologyScope::for_class(space),
+        expr: AxiomExpr::Not(Box::new(AxiomExpr::IntBound {
+            prop: sp.floor_index,
+            min: Some(0),
+            max: None,
+        })),
+        description_ru: "Отрицание ошибки типа не должно давать Satisfied.".to_owned(),
+    });
+    assert!(!custom_lib.is_hard_consistent(&bad_plausible, &closure));
+    assert!(!custom_lib.is_plausible(&bad_plausible, &closure));
+}
+
+/// Проверяет защиту от глубокой рекурсии в `AxiomLibrary::evaluate_expr` (`65` вложенных `Not`)
+/// и в `PropertyType::has_valid_units` (`35` вложенных `Array` и `Struct`).
+#[test]
+fn recursion_depth_guards_for_axiom_expr_and_property_type() {
+    let graph = OntologyGraph::with_upper_ontology();
+    let closure = graph.build_closure().unwrap();
+    let space = graph.root_class_id(UpperRootKind::Space).unwrap();
+    let inst = snapshot(space, Vec::new(), []);
+
+    // Строим цепочку из `depth` вложенных `AxiomExpr::Not` над истинным атомом `InClass(space)`.
+    let wrap_not = |depth: usize| {
+        let mut expr = AxiomExpr::InClass(space);
+        for _ in 0..depth {
+            expr = AxiomExpr::Not(Box::new(expr));
+        }
+        expr
+    };
+
+    // Ровно на границе `MAX_AXIOM_EXPR_DEPTH` (`64`, чётное число `Not`) оценка завершается успешно.
+    assert_eq!(MAX_AXIOM_EXPR_DEPTH, 64);
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&wrap_not(MAX_AXIOM_EXPR_DEPTH), &inst, &closure),
+        AxiomEvalStatus::Satisfied
+    );
+    // При `65` вложенных `Not` срабатывает защитный лимит глубины -> `TypeError`.
+    assert_eq!(
+        AxiomLibrary::evaluate_expr(&wrap_not(65), &inst, &closure),
+        AxiomEvalStatus::TypeError
+    );
+
+    // Защита от глубокой рекурсии в `PropertyType::has_valid_units` (`32` допустимо, `35` -> `false`).
+    let wrap_array = |depth: usize| {
+        let mut ty = PropertyType::ScalarInt;
+        for _ in 0..depth {
+            ty = PropertyType::Array {
+                item_type: Box::new(ty),
+            };
+        }
+        ty
+    };
+    assert!(wrap_array(32).has_valid_units());
+    assert!(!wrap_array(35).has_valid_units());
+
+    let mut deep_struct = PropertyType::ScalarInt;
+    for idx in 0..35 {
+        deep_struct = PropertyType::Struct {
+            fields: vec![StructFieldDef {
+                name: format!("f_{idx}"),
+                field_type: deep_struct,
+                required: true,
+            }],
+        };
+    }
+    assert!(!deep_struct.has_valid_units());
 }
 
 // =================================================================================================
@@ -3109,7 +4237,15 @@ proptest! {
                 expected_bm.insert(cls_id.0);
             }
         }
-        prop_assert_eq!(resolved, expected_bm);
+        prop_assert_eq!(&resolved, &expected_bm);
+        // Тождественность `scope_matches_class` и `resolve_scope().contains()` на всех узлах DAG.
+        for &cls_id in &ids {
+            prop_assert_eq!(
+                closure.scope_matches_class(&scope, cls_id),
+                resolved.contains(cls_id.0)
+            );
+        }
+        prop_assert!(!closure.scope_matches_class(&scope, ClassId(u32::MAX)));
     }
 
     /// Свойство: добавление эквивалентностей внутри одного уровня случайного DAG разделяет
@@ -3169,6 +4305,26 @@ proptest! {
             for &v in &ids {
                 let desc_v = closure.descendants_of(v).unwrap();
                 prop_assert_eq!(anc_u.contains(v.0), desc_v.contains(u.0));
+            }
+        }
+
+        // Проверяем тождественность `scope_matches_class` и `resolve_scope().contains()` при наличии `equivalent_to`.
+        let inc_sample: Vec<ClassId> = (0..3).map(|_| ids[rng.next_usize(total)]).collect();
+        let exc_sample: Vec<ClassId> = (0..2).map(|_| ids[rng.next_usize(total)]).collect();
+        for include_subclasses in [false, true] {
+            let scope = OntologyScope {
+                include_classes: inc_sample.clone(),
+                exclude_classes: exc_sample.clone(),
+                include_subclasses,
+                required_roles: Vec::new(),
+                excluded_roles: Vec::new(),
+            };
+            let resolved = closure.resolve_scope(&scope);
+            for &u in &ids {
+                prop_assert_eq!(
+                    closure.scope_matches_class(&scope, u),
+                    resolved.contains(u.0)
+                );
             }
         }
     }
@@ -3249,18 +4405,26 @@ proptest! {
                 props.push(pid);
             }
             // Свойство `0` переопределяется на обеих ветках (согласовано или конфликтно).
-            g.class_mut(left_branch).unwrap().own_properties.push(ClassPropertyBinding {
-                prop_id: props[0],
-                required: false,
-                default_value: Some(PropertyValue::Int(left_v)),
-                override_type_constraint: None,
-            });
-            g.class_mut(right_branch).unwrap().own_properties.push(ClassPropertyBinding {
-                prop_id: props[0],
-                required: false,
-                default_value: Some(PropertyValue::Int(right_v)),
-                override_type_constraint: None,
-            });
+            g.bind_class_property(
+                left_branch,
+                ClassPropertyBinding {
+                    prop_id: props[0],
+                    required: false,
+                    default_value: Some(PropertyValue::Int(left_v)),
+                    override_type_constraint: None,
+                },
+            )
+            .unwrap();
+            g.bind_class_property(
+                right_branch,
+                ClassPropertyBinding {
+                    prop_id: props[0],
+                    required: false,
+                    default_value: Some(PropertyValue::Int(right_v)),
+                    override_type_constraint: None,
+                },
+            )
+            .unwrap();
             // Остальные свойства разбросаны по `root`, `left_branch`, `right_branch`.
             for (idx, &pid) in props.iter().enumerate().skip(1) {
                 let owner = match idx % 3 {
@@ -3268,12 +4432,16 @@ proptest! {
                     1 => left_branch,
                     _ => right_branch,
                 };
-                g.class_mut(owner).unwrap().own_properties.push(ClassPropertyBinding {
-                    prop_id: pid,
-                    required: false,
-                    default_value: Some(PropertyValue::Int(i64::try_from(idx).unwrap())),
-                    override_type_constraint: None,
-                });
+                g.bind_class_property(
+                    owner,
+                    ClassPropertyBinding {
+                        prop_id: pid,
+                        required: false,
+                        default_value: Some(PropertyValue::Int(i64::try_from(idx).unwrap())),
+                        override_type_constraint: None,
+                    },
+                )
+                .unwrap();
             }
             (g, bottom, props)
         };
@@ -3302,12 +4470,17 @@ proptest! {
             prop_assert!(is_conflict);
             // После явного переопределения на `bottom` конфликт обязан исчезнуть.
             let mut g_fixed = g_normal;
-            g_fixed.class_mut(b_normal).unwrap().own_properties.push(ClassPropertyBinding {
-                prop_id: props[0],
-                required: true,
-                default_value: Some(PropertyValue::Int(0)),
-                override_type_constraint: None,
-            });
+            g_fixed
+                .bind_class_property(
+                    b_normal,
+                    ClassPropertyBinding {
+                        prop_id: props[0],
+                        required: true,
+                        default_value: Some(PropertyValue::Int(0)),
+                        override_type_constraint: None,
+                    },
+                )
+                .unwrap();
             let resolved = g_fixed.effective_properties(b_normal).expect("переопределение снимает конфликт");
             prop_assert_eq!(resolved[0].source_class, b_normal);
         }

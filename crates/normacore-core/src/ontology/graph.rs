@@ -5,14 +5,16 @@ use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 use crate::ids::{ClassId, PropId, RelationId, RoleId};
-use crate::ontology::inheritance::rebalance_after_delete;
-use crate::ontology::roots::{StandardProps, UpperRoleKind, UpperRootKind};
 pub(crate) use crate::ontology::seed::IndexedStore;
-use crate::ontology::seed::seed_upper_ontology;
-use crate::ontology::types::{
-    Cardinality, ClassDefinition, ClassLifecycle, ClassMutability, JurisdictionProfile,
-    MeasurementMethod, OntologyScope, ParentEdge, PropertyDefinition, PropertyType,
-    RelationDefinition, RoleDefinition,
+use crate::ontology::{
+    inheritance::{reaches_upward, rebalance_after_delete},
+    roots::{StandardProps, UpperRoleKind, UpperRootKind},
+    seed::{new_class_def, new_property_def, new_relation_def, new_role_def, seed_upper_ontology},
+    types::{
+        Cardinality, ClassDefinition, ClassLifecycle, ClassPropertyBinding, JurisdictionProfile,
+        MeasurementMethod, OntologyScope, ParentEdge, PropertyDefinition, PropertyType,
+        RelationDefinition, RoleDefinition,
+    },
 };
 
 use self::OntologyError as E;
@@ -53,9 +55,18 @@ pub enum OntologyError {
     /// Попытка назначить классу более одного основного (`is_primary`) родителя.
     #[error("класс ClassId({}) уже имеет основного (is_primary) родителя", .0.0)]
     MultiplePrimaryParents(ClassId),
-    /// Обнаружен цикл в иерархии наследования или эквивалентности.
+    /// Обнаружен цикл в иерархии наследования или эквивалентности классов.
     #[error("обнаружен цикл наследования с участием ClassId({})", .0.0)]
     CycleDetected(ClassId),
+    /// Обнаружен цикл в иерархии наследования ролей.
+    #[error("обнаружен цикл наследования ролей с участием {0:?}")]
+    RoleCycleDetected(RoleId),
+    /// Исчерпано плотное 32-битное пространство идентификаторов сущностей T-Box.
+    #[error("исчерпано плотное пространство u32-идентификаторов T-Box")]
+    IdSpaceExhausted,
+    /// Попытка сослаться на мягко удалённый родительский класс.
+    #[error("нельзя ссылаться на удалённый родительский класс {0:?}")]
+    DeletedParent(ClassId),
     /// Неразрешимый ромбовидный конфликт унаследованного свойства без переопределения.
     #[error("конфликт PropId({}) на ClassId({})", .prop_id.0, .class_id.0)]
     DiamondPropertyConflict {
@@ -128,10 +139,45 @@ impl OntologyGraph {
         self.classes.get(id)
     }
 
-    /// Возвращает изменяемую ссылку на класс по его `ClassId`.
+    /// Возвращает изменяемую ссылку на класс по его `ClassId` (только внутри крейта).
     #[must_use]
-    pub fn class_mut(&mut self, id: ClassId) -> Option<&mut ClassDefinition> {
+    pub(crate) fn class_mut(&mut self, id: ClassId) -> Option<&mut ClassDefinition> {
         self.classes.get_mut(id)
+    }
+
+    /// Привязывает или обновляет собственное свойство `binding` у класса `class_id`.
+    pub fn bind_class_property(
+        &mut self,
+        class_id: ClassId,
+        binding: ClassPropertyBinding,
+    ) -> Result<(), OntologyError> {
+        let has_prop = self.property(binding.prop_id).is_some();
+        let cls = self.class_mut(class_id).ok_or(E::UnknownClass(class_id))?;
+        if !has_prop {
+            return Err(E::UnknownProperty(binding.prop_id));
+        }
+        let existing = cls
+            .own_properties
+            .iter_mut()
+            .find(|b| b.prop_id == binding.prop_id);
+        if let Some(ex) = existing {
+            *ex = binding;
+        } else {
+            cls.own_properties.push(binding);
+        }
+        Ok(())
+    }
+
+    /// Устанавливает флаг наличия привязанных нормативных правил у класса `class_id`.
+    pub fn set_class_has_attached_rules(
+        &mut self,
+        class_id: ClassId,
+        attached: bool,
+    ) -> Result<(), OntologyError> {
+        self.class_mut(class_id)
+            .ok_or(E::UnknownClass(class_id))?
+            .has_attached_rules = attached;
+        Ok(())
     }
 
     /// Возвращает класс по его уникальному коду.
@@ -199,7 +245,10 @@ impl OntologyGraph {
     ) -> Result<ClassId, OntologyError> {
         let mut parents = Vec::new();
         if let Some(parent) = primary_parent {
-            self.class(parent).ok_or(E::UnknownClass(parent))?;
+            let p_cls = self.class(parent).ok_or(E::UnknownClass(parent))?;
+            if p_cls.is_deleted() {
+                return Err(E::DeletedParent(parent));
+            }
             parents.push(ParentEdge {
                 parent,
                 is_primary: true,
@@ -210,21 +259,7 @@ impl OntologyGraph {
             E::DuplicateClassCode,
             ClassId,
             |c| &c.code,
-            |id, code| ClassDefinition {
-                id,
-                code,
-                label_ru: label_ru.into(),
-                root,
-                parents,
-                own_properties: Vec::new(),
-                disjoint_with: Vec::new(),
-                equivalent_to: Vec::new(),
-                external_uris: Vec::new(),
-                mutability: ClassMutability::Extensible,
-                lifecycle: ClassLifecycle::Active,
-                is_abstract,
-                has_attached_rules: false,
-            },
+            |id, code| new_class_def(id, code, label_ru.into(), root, parents, is_abstract),
         )
     }
 
@@ -233,31 +268,42 @@ impl OntologyGraph {
         self.classes.upsert(def.id, def.id.0, def, |c| &c.code);
     }
 
-    /// Добавляет ребро `child -> parent`, проверяя замороженность и единственность `is_primary`.
+    /// Добавляет ребро `child -> parent`, проверяя циклы, статус родителя, `FrozenRoot` и `is_primary`.
     pub fn add_parent_edge(
         &mut self,
         child: ClassId,
         parent: ClassId,
         is_primary: bool,
     ) -> Result<(), OntologyError> {
-        let p_active = !self
-            .class(parent)
-            .ok_or(E::UnknownClass(parent))?
-            .is_deleted();
-        let cls = self.class_mut(child).ok_or(E::UnknownClass(child))?;
-        if cls.is_frozen() {
+        if child == parent {
+            return Err(E::CycleDetected(child));
+        }
+        let p_cls = self.class(parent).ok_or(E::UnknownClass(parent))?;
+        if p_cls.is_deleted() {
+            return Err(E::DeletedParent(parent));
+        }
+        let child_cls = self.class(child).ok_or(E::UnknownClass(child))?;
+        if child_cls.is_frozen() {
             return Err(E::FrozenRootMutation(child));
         }
-        let pri_other = |e: &ParentEdge| e.is_primary && e.parent != parent;
-        if is_primary && cls.parents.iter().any(pri_other) {
+        if is_primary
+            && child_cls
+                .parents
+                .iter()
+                .any(|e| e.is_primary && e.parent != parent)
+        {
             return Err(E::MultiplePrimaryParents(child));
         }
+        if reaches_upward(self, parent, child) {
+            return Err(E::CycleDetected(child));
+        }
+        let cls = self.class_mut(child).ok_or(E::UnknownClass(child))?;
         if let Some(edge) = cls.parents.iter_mut().find(|e| e.parent == parent) {
             edge.is_primary |= is_primary;
         } else {
             cls.parents.push(ParentEdge { parent, is_primary });
         }
-        if p_active && cls.lifecycle == ClassLifecycle::Orphan {
+        if cls.lifecycle == ClassLifecycle::Orphan {
             cls.lifecycle = ClassLifecycle::Active;
         }
         Ok(())
@@ -269,8 +315,10 @@ impl OntologyGraph {
         child: ClassId,
         edge: ParentEdge,
     ) -> Result<(), OntologyError> {
-        let cls = self.class_mut(child).ok_or(E::UnknownClass(child))?;
-        cls.parents.push(edge);
+        self.class_mut(child)
+            .ok_or(E::UnknownClass(child))?
+            .parents
+            .push(edge);
         Ok(())
     }
 
@@ -315,24 +363,14 @@ impl OntologyGraph {
         applicable_to: OntologyScope,
     ) -> Result<RoleId, OntologyError> {
         for &pid in &parents {
-            self.role(pid).ok_or(OntologyError::UnknownRole(pid))?;
+            self.role(pid).ok_or(E::UnknownRole(pid))?;
         }
         self.roles.insert_new(
             code.into(),
-            OntologyError::DuplicateRoleCode,
+            E::DuplicateRoleCode,
             RoleId,
             |r| &r.code,
-            |id, code| RoleDefinition {
-                id,
-                code,
-                label_ru: label_ru.into(),
-                parents,
-                applicable_to,
-                disjoint_with: Vec::new(),
-                external_uris: Vec::new(),
-                mutability: ClassMutability::Extensible,
-                lifecycle: ClassLifecycle::Active,
-            },
+            |id, code| new_role_def(id, code, label_ru.into(), parents, applicable_to),
         )
     }
 
@@ -359,17 +397,16 @@ impl OntologyGraph {
             E::DuplicatePropertyCode,
             PropId,
             |p| &p.code,
-            |id, code| PropertyDefinition {
-                id,
-                code,
-                label_ru: label_ru.into(),
-                value_type,
-                measurement_method,
-                jurisdiction_profile,
-                owner_class,
-                is_derived: false,
-                external_uris: Vec::new(),
-                deprecated: false,
+            |id, code| {
+                new_property_def(
+                    id,
+                    code,
+                    label_ru.into(),
+                    value_type,
+                    measurement_method,
+                    jurisdiction_profile,
+                    owner_class,
+                )
             },
         )
     }
@@ -397,16 +434,16 @@ impl OntologyGraph {
             E::DuplicateRelationCode,
             RelationId,
             |r| &r.code,
-            |id, code| RelationDefinition {
-                id,
-                code,
-                label_ru: label_ru.into(),
-                domain_scope,
-                range_scope,
-                cardinality,
-                inverse,
-                edge_properties: Vec::new(),
-                external_uris: Vec::new(),
+            |id, code| {
+                new_relation_def(
+                    id,
+                    code,
+                    label_ru.into(),
+                    domain_scope,
+                    range_scope,
+                    cardinality,
+                    inverse,
+                )
             },
         )
     }
@@ -416,20 +453,22 @@ impl OntologyGraph {
         self.relations.upsert(def.id, def.id.0, def, |r| &r.code);
     }
 
-    /// Мягко удаляет расширяемый класс без каскадного удаления потомков.
-    ///
-    /// Запрещает удаление `FrozenRoot`, переводит осиротевших детей в `ClassLifecycle::Orphan`
-    /// и при потере `is_primary`-родителя переназначает его минимальному активному по `ClassId`.
+    /// Мягко удаляет расширяемый класс без каскада (идемпотентно; `FrozenRoot` запрещён;
+    /// осиротевшие переходят в `Orphan`, `is_primary` переназначается минимальному активному).
     pub fn soft_delete_class(&mut self, id: ClassId) -> Result<Vec<ClassId>, OntologyError> {
         let cls = self.class_mut(id).ok_or(E::UnknownClass(id))?;
         if cls.is_frozen() {
             return Err(E::FrozenRootMutation(id));
         }
+        if cls.is_deleted() {
+            return Ok(Vec::new());
+        }
         cls.lifecycle = ClassLifecycle::Deleted;
-        Ok(rebalance_after_delete(&mut self.classes.items, id))
+        Ok(rebalance_after_delete(&mut self.classes, id))
     }
 
-    /// Вычисляет эффективные свойства класса с проверкой циклов и diamond-конфликтов.
+    /// Вычисляет эффективные свойства класса с проверкой циклов, учётом `equivalent_to`
+    /// и монотонным объединением `required` (`any` по LSP) при согласованном diamond.
     pub fn effective_properties(
         &self,
         class_id: ClassId,

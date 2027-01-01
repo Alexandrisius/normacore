@@ -1,18 +1,181 @@
-//! Детерминированное наследование свойств классов T-Box с проверкой циклов,
-//! обнаружением ромбовидных конфликтов (diamond) и перебалансировкой `is_primary` при удалении.
+//! Детерминированное наследование свойств классов T-Box с проверкой циклов (включая
+//! `equivalent_to`), обнаружением diamond-конфликтов и перебалансировкой `is_primary` при удалении.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
+use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ids::{ClassId, PropId};
-use crate::ontology::closure::{build_plain_ancestors, kahn_topo};
-use crate::ontology::graph::{OntologyError, OntologyGraph};
+use crate::ontology::graph::{IndexedStore, OntologyError, OntologyGraph};
 use crate::ontology::types::{
     ClassDefinition, ClassLifecycle, ClassPropertyBinding, InheritedProperty,
 };
 
-/// Детерминированно вычисляет эффективные свойства класса с защитой от циклов и diamond.
+/// Система непересекающихся множеств (DSU) с итеративным сжатием путей для `equivalent_to`.
+pub(super) struct Dsu(Vec<usize>);
+
+impl Dsu {
+    /// Создаёт структуру DSU из `n` изолированных одноэлементных компонент.
+    pub(super) fn new(n: usize) -> Self {
+        Self((0..n).collect())
+    }
+
+    /// Возвращает представителя компоненты с итеративным сжатием пути.
+    pub(super) fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            let p = self.0[x];
+            self.0[x] = self.0[p];
+            x = p;
+        }
+        x
+    }
+
+    /// Объединяет компоненты двух вершин.
+    pub(super) fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.0[rb] = ra;
+        }
+    }
+}
+
+/// Итеративная топологическая сортировка Кана (от корней к листьям).
+pub(super) fn kahn_topo(parents_of: &[Vec<usize>]) -> Result<Vec<usize>, usize> {
+    let n = parents_of.len();
+    let (mut children, mut in_deg) = (vec![Vec::new(); n], vec![0usize; n]);
+    for (u, parents) in parents_of.iter().enumerate() {
+        in_deg[u] = parents.len();
+        for &p in parents {
+            children[p].push(u);
+        }
+    }
+    let mut queue: VecDeque<usize> = (0..n).filter(|&u| in_deg[u] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &c in &children[u] {
+            in_deg[c] -= 1;
+            if in_deg[c] == 0 {
+                queue.push_back(c);
+            }
+        }
+    }
+    if order.len() == n {
+        Ok(order)
+    } else {
+        Err(in_deg.iter().position(|&d| d > 0).unwrap_or(0))
+    }
+}
+
+/// Строит `ancestors` в топологическом порядке для DAG без эквивалентностей.
+pub(super) fn build_plain_ancestors<Id: Copy>(
+    ids: &[Id],
+    raw_of: fn(Id) -> u32,
+    parents_of: &[Vec<usize>],
+    topo: &[usize],
+) -> Vec<RoaringBitmap> {
+    let mut anc = vec![RoaringBitmap::new(); ids.len()];
+    for &u in topo {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(raw_of(ids[u]));
+        for &p in &parents_of[u] {
+            bm |= &anc[p];
+        }
+        anc[u] = bm;
+    }
+    anc
+}
+
+/// Вычисляет `ancestors` и карту групп эквивалентности для конденсированного DAG `equivalent_to`.
+pub(super) fn build_equiv_ancestors(
+    ids: &[ClassId],
+    parents_of: &[Vec<usize>],
+    dsu: &mut Dsu,
+) -> Result<(Vec<RoaringBitmap>, FxHashMap<ClassId, RoaringBitmap>), OntologyError> {
+    let n = ids.len();
+    let (mut root_to_comp, mut comp_of, mut members) = (
+        FxHashMap::default(),
+        vec![0usize; n],
+        Vec::<Vec<usize>>::new(),
+    );
+    for (u, slot) in comp_of.iter_mut().enumerate() {
+        let c = *root_to_comp.entry(dsu.find(u)).or_insert_with(|| {
+            members.push(Vec::new());
+            members.len() - 1
+        });
+        *slot = c;
+        members[c].push(u);
+    }
+    let mut comp_parents: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+    for (u, ps) in parents_of.iter().enumerate() {
+        let cu = comp_of[u];
+        comp_parents[cu].extend(ps.iter().map(|&p| comp_of[p]).filter(|&cp| cp != cu));
+    }
+    for cp in &mut comp_parents {
+        cp.sort_unstable();
+        cp.dedup();
+    }
+    let comp_topo = kahn_topo(&comp_parents).map_err(|bad| {
+        OntologyError::CycleDetected(ids[members[bad].first().copied().unwrap_or(0)])
+    })?;
+    let mut comp_anc = vec![RoaringBitmap::new(); members.len()];
+    let mut equiv_groups: FxHashMap<ClassId, RoaringBitmap> = FxHashMap::default();
+    for c in comp_topo {
+        let mut bm = RoaringBitmap::new();
+        for &m in &members[c] {
+            bm.insert(ids[m].0);
+        }
+        if members[c].len() > 1 {
+            for &m in &members[c] {
+                equiv_groups.insert(ids[m], bm.clone());
+            }
+        }
+        for &pc in &comp_parents[c] {
+            bm |= &comp_anc[pc];
+        }
+        comp_anc[c] = bm;
+    }
+    let ancestors = (0..n).map(|u| comp_anc[comp_of[u]].clone()).collect();
+    Ok((ancestors, equiv_groups))
+}
+
+/// Проверяет, достижим ли `target` вверх от `start` по активным `parents` и `equivalent_to`.
+pub(super) fn reaches_upward(graph: &OntologyGraph, start: ClassId, target: ClassId) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![start];
+    visited.insert(start);
+    while let Some(cur) = stack.pop() {
+        let Some(cls) = graph.class(cur) else {
+            continue;
+        };
+        if cls.is_deleted() {
+            continue;
+        }
+        let nexts = cls
+            .parents
+            .iter()
+            .map(|e| e.parent)
+            .chain(cls.equivalent_to.iter().copied());
+        for nxt in nexts {
+            if graph.class(nxt).is_some_and(|c| !c.is_deleted()) {
+                if nxt == target {
+                    return true;
+                }
+                if visited.insert(nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Детерминированно вычисляет эффективные свойства класса с защитой от циклов, учётом
+/// симметричной эквивалентности `equivalent_to` и монотонным слиянием `required` (`any`).
 pub(crate) fn compute_effective_properties(
     graph: &OntologyGraph,
     class_id: ClassId,
@@ -26,7 +189,9 @@ pub(crate) fn compute_effective_properties(
     }
     let is_active = |id: ClassId| graph.class(id).is_some_and(|c| !c.is_deleted());
 
-    // 1. Детерминированная цепочка достижимых предков: `self` -> `primary` -> остальные по ID.
+    // 1. Детерминированная цепочка достижимых предков и эквивалентных классов:
+    //    `self` -> `primary` -> остальные активные родители (включая возможный 2-й `is_primary`)
+    //    -> активные эквивалентные соседи `equivalent_to` (по возрастанию `ClassId`).
     let (mut chain, mut seen) = (Vec::new(), FxHashSet::default());
     push_primary_chain(graph, Some(class_id), &mut seen, &mut chain);
     let mut cursor = 0;
@@ -37,23 +202,34 @@ pub(crate) fn compute_effective_properties(
             let mut rest: Vec<ClassId> = cls
                 .parents
                 .iter()
-                .filter(|e| !e.is_primary)
                 .map(|e| e.parent)
-                .filter(|&p| is_active(p))
+                .filter(|&p| is_active(p) && !seen.contains(&p))
                 .collect();
             rest.sort_unstable();
             rest.dedup();
             for p in rest {
                 push_primary_chain(graph, Some(p), &mut seen, &mut chain);
             }
+            let mut equivs: Vec<ClassId> = cls
+                .equivalent_to
+                .iter()
+                .copied()
+                .filter(|&eq| is_active(eq) && !seen.contains(&eq))
+                .collect();
+            equivs.sort_unstable();
+            equivs.dedup();
+            for eq in equivs {
+                push_primary_chain(graph, Some(eq), &mut seen, &mut chain);
+            }
         }
     }
 
-    // 2. Детекция циклов, построение `ancestors` и сбор `own_properties` за один проход.
+    // 2. Детекция циклов (вкл. DSU-конденсацию `equivalent_to`), построение `anc` и `own_properties`.
     let idx_of: FxHashMap<ClassId, usize> =
         chain.iter().enumerate().map(|(i, &c)| (c, i)).collect();
     let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); chain.len()];
     let mut by_prop: BTreeMap<PropId, Vec<(ClassId, &ClassPropertyBinding)>> = BTreeMap::new();
+    let mut has_equiv = false;
     for (u, &cid) in chain.iter().enumerate() {
         if let Some(cls) = graph.class(cid) {
             parents_of[u].extend(
@@ -63,15 +239,39 @@ pub(crate) fn compute_effective_properties(
             );
             parents_of[u].sort_unstable();
             parents_of[u].dedup();
+            if !has_equiv
+                && cls
+                    .equivalent_to
+                    .iter()
+                    .any(|eq| *eq != cid && idx_of.contains_key(eq))
+            {
+                has_equiv = true;
+            }
             for b in &cls.own_properties {
                 by_prop.entry(b.prop_id).or_default().push((cid, b));
             }
         }
     }
     let topo = kahn_topo(&parents_of).map_err(|bad| OntologyError::CycleDetected(chain[bad]))?;
-    let anc = build_plain_ancestors(&chain, |id| id.0, &parents_of, &topo);
+    let anc = if has_equiv {
+        let mut dsu = Dsu::new(chain.len());
+        for (u, &cid) in chain.iter().enumerate() {
+            if let Some(cls) = graph.class(cid) {
+                for &eq in &cls.equivalent_to {
+                    if let Some(&v) = idx_of.get(&eq)
+                        && u != v
+                    {
+                        dsu.union(u, v);
+                    }
+                }
+            }
+        }
+        build_equiv_ancestors(&chain, &parents_of, &mut dsu)?.0
+    } else {
+        build_plain_ancestors(&chain, |id| id.0, &parents_of, &topo)
+    };
 
-    // 3. Выбор не-доминируемых источников привязки и проверка ромбовидных конфликтов.
+    // 3. Выбор строго не-доминируемых источников, проверка diamond и монотонное слияние `required`.
     let mut result = Vec::with_capacity(by_prop.len());
     for (prop_id, entries) in by_prop {
         if let Some(&(src, bind)) = entries.first()
@@ -87,11 +287,12 @@ pub(crate) fn compute_effective_properties(
             .iter()
             .copied()
             .filter(|&(src, _)| {
+                let si = idx_of.get(&src).copied();
                 !entries.iter().any(|&(other, _)| {
                     other != src
-                        && idx_of
-                            .get(&other)
-                            .is_some_and(|&oi| anc[oi].contains(src.0))
+                        && idx_of.get(&other).is_some_and(|&oi| {
+                            anc[oi].contains(src.0) && si.is_none_or(|s| !anc[s].contains(other.0))
+                        })
                 })
             })
             .collect();
@@ -110,8 +311,10 @@ pub(crate) fn compute_effective_properties(
             }
         }
         if let Some(&(source_class, binding)) = min_srcs.first() {
+            let mut merged = binding.clone();
+            merged.required = min_srcs.iter().any(|(_, b)| b.required);
             result.push(InheritedProperty {
-                binding: binding.clone(),
+                binding: merged,
                 source_class,
             });
         }
@@ -119,28 +322,39 @@ pub(crate) fn compute_effective_properties(
     Ok(result)
 }
 
-/// Переназначает `is_primary`-родителей у потомков удалённого класса и возвращает осиротевших.
+/// Переназначает `is_primary`-родителей у прямых потомков `deleted_id` без построения
+/// глобального множества активных классов и возвращает отсортированный список осиротевших.
 pub(super) fn rebalance_after_delete(
-    classes: &mut [ClassDefinition],
+    classes_store: &mut IndexedStore<ClassId, ClassDefinition>,
     deleted_id: ClassId,
 ) -> Vec<ClassId> {
-    let active: FxHashSet<ClassId> = classes
+    // 1. За один проход находим индексы прямых активных детей удалённого класса.
+    let child_indices: Vec<usize> = classes_store
+        .items
         .iter()
-        .filter(|c| !c.is_deleted())
-        .map(|c| c.id)
+        .enumerate()
+        .filter(|(_, c)| !c.is_deleted() && c.parents.iter().any(|e| e.parent == deleted_id))
+        .map(|(idx, _)| idx)
         .collect();
+
+    // 2. Проверяем оставшихся родителей через O(1)-индекс `classes_store.get` и обновляем детей.
     let mut orphaned = Vec::new();
-    for cls in classes {
-        if cls.is_deleted() || !cls.parents.iter().any(|e| e.parent == deleted_id) {
-            continue;
-        }
+    for idx in child_indices {
         let (mut has_pri, mut min_p) = (false, None::<ClassId>);
+        for edge in &classes_store.items[idx].parents {
+            if edge.parent != deleted_id
+                && classes_store
+                    .get(edge.parent)
+                    .is_some_and(|p| !p.is_deleted())
+            {
+                has_pri |= edge.is_primary;
+                min_p = Some(min_p.map_or(edge.parent, |cur| cur.min(edge.parent)));
+            }
+        }
+        let cls = &mut classes_store.items[idx];
         for edge in &mut cls.parents {
             if edge.parent == deleted_id {
                 edge.is_primary = false;
-            } else if active.contains(&edge.parent) {
-                has_pri |= edge.is_primary;
-                min_p = Some(min_p.map_or(edge.parent, |cur| cur.min(edge.parent)));
             }
         }
         if let Some(p) = min_p {

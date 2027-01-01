@@ -1,11 +1,39 @@
 //! Стандартная двухслойная библиотека строительных аксиом по `Upper Ontology`.
 //! Определяет `AxiomLibrary::with_standard_building_axioms` и хелперы ограничений `C_hard`/`C_plausible`.
 
+use std::num::NonZeroI128;
+
 use crate::ids::{ClassId, PropId};
 use crate::math::ExactRational;
+use crate::math::rational::gcd_u128;
 use crate::ontology::{OntologyGraph, OntologyScope, UpperRoleKind, UpperRootKind};
 
 use super::{AxiomCmpOp, AxiomExpr, AxiomLayer, AxiomLibrary, OntologyAxiom, RationalBound};
+
+/// Преобразует положительную константу в `NonZeroI128` на этапе компиляции.
+const fn nz_pos(value: i128) -> NonZeroI128 {
+    match NonZeroI128::new(value) {
+        Some(v) => v,
+        None => NonZeroI128::MAX,
+    }
+}
+
+/// Ненулевой знаменатель `2` для нижней границы площади (`0.5 м²`).
+const DEN_2: NonZeroI128 = nz_pos(2);
+/// Ненулевой знаменатель `5` для нижней границы высоты помещения (`1.8 м`).
+const DEN_5: NonZeroI128 = nz_pos(5);
+/// Ненулевой знаменатель `10` для нижней границы ширины проёмов (`0.3 м`).
+const DEN_10: NonZeroI128 = nz_pos(10);
+/// Ненулевой знаменатель `200` для нижней границы толщины ограждений (`0.005 м`).
+const DEN_200: NonZeroI128 = nz_pos(200);
+
+/// Статическая проверка знаменателей и взаимной простоты константных дробей `C_plausible`.
+const _: () = {
+    assert!(DEN_2.get() == 2 && gcd_u128(1, 2) == 1);
+    assert!(DEN_5.get() == 5 && gcd_u128(9, 5) == 1);
+    assert!(DEN_10.get() == 10 && gcd_u128(3, 10) == 1);
+    assert!(DEN_200.get() == 200 && gcd_u128(1, 200) == 1);
+};
 
 impl AxiomLibrary {
     /// Формирует стандартную двухслойную библиотеку строительных аксиом по `Upper Ontology`.
@@ -73,33 +101,33 @@ impl AxiomLibrary {
             (
                 sp,
                 "space.area_range",
-                rng(ar, 1, 2, 100_000),
+                rng(ar, reduced_rat(1, DEN_2), 100_000),
                 "Площадь [0.5, 1e5].",
             ),
             (
                 sp,
                 "space.ceiling_height_range",
-                rng(ch, 9, 5, 30),
+                rng(ch, reduced_rat(9, DEN_5), 30),
                 "Высота [1.8, 30].",
             ),
             (fl, "space.floor_index_range", floor, "Этаж [-10, 150]."),
             (
                 op,
                 "opening.clear_width_range",
-                rng(cw, 3, 10, 20),
-                "В свету [0.3, 20]",
+                rng(cw, reduced_rat(3, DEN_10), 20),
+                "В свету [0.3, 20].",
             ),
             (
                 op,
                 "opening.opening_width_range",
-                rng(ow, 3, 10, 25),
-                "Проём [0.3, 25]",
+                rng(ow, reduced_rat(3, DEN_10), 25),
+                "Проём [0.3, 25].",
             ),
             (
                 env,
                 "envelope.thickness_range",
-                rng(th, 1, 200, 5),
-                "Толщ. [0.005, 5]",
+                rng(th, reduced_rat(1, DEN_200), 5),
+                "Толщ. [0.005, 5].",
             ),
         ];
         for (roots, suffix, expr, desc) in plausible_specs {
@@ -112,6 +140,11 @@ impl AxiomLibrary {
     }
 }
 
+/// Строит каноническое `ExactRational` из статически проверенной сокращённой дроби `num / den`.
+const fn reduced_rat(num: i128, den: NonZeroI128) -> ExactRational {
+    ExactRational::from_small_reduced_unchecked(num, den)
+}
+
 /// Строит выражение строгой положительности свойства (`prop > 0`).
 const fn pos(prop: PropId) -> AxiomExpr {
     AxiomExpr::PropBound {
@@ -121,9 +154,8 @@ const fn pos(prop: PropId) -> AxiomExpr {
     }
 }
 
-/// Строит выражение нестрогого интервала `[lo_num / lo_den, hi]` в `ExactRational`.
-fn rng(prop: PropId, lo_num: i128, lo_den: i128, hi: i64) -> AxiomExpr {
-    let lo = ExactRational::new(lo_num, lo_den).unwrap_or_default();
+/// Строит выражение нестрогого интервала `[lo, hi]` в `ExactRational` без скрытых фолбэков.
+const fn rng(prop: PropId, lo: ExactRational, hi: i64) -> AxiomExpr {
     AxiomExpr::PropBound {
         prop,
         min: Some(RationalBound::inclusive(lo)),

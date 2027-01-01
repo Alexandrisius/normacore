@@ -1,7 +1,5 @@
 //! Типы данных T-Box онтологии: свойства, методики измерения, классы, роли, связи и области.
-//!
-//! Все числовые значения представлены строго в `ExactRational` и целых типах без чисел с плавающей
-//! точкой (инвариант I8).
+//! Числовые значения представлены строго в `ExactRational` и целых типах (инвариант I8).
 
 use std::collections::BTreeMap;
 
@@ -93,11 +91,10 @@ impl FireResistanceRating {
     /// Возвращает `true`, если не задан ни один предел огнестойкости.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.r.is_none()
-            && self.e.is_none()
-            && self.i.is_none()
-            && self.w.is_none()
-            && self.s.is_none()
+        matches!(
+            [self.r, self.e, self.i, self.w, self.s],
+            [None, None, None, None, None]
+        )
     }
 }
 
@@ -169,25 +166,37 @@ pub enum PropertyType {
 }
 
 impl PropertyType {
-    /// Проверяет согласованность всех вложенных пар `(quantity, canonical_unit)` по таблице СИ.
+    /// Максимальная глубина рекурсии при проверке единиц измерения в `PropertyType`.
+    const MAX_PROPERTY_TYPE_DEPTH: usize = 32;
+
+    /// Проверяет согласованность единиц СИ; при глубине > `MAX_PROPERTY_TYPE_DEPTH` возвращает `false`.
     #[must_use]
     pub fn has_valid_units(&self) -> bool {
+        self.valid_at(0)
+    }
+
+    /// Рекурсивно проверяет совместимость единиц измерения с контролем глубины `d`.
+    fn valid_at(&self, d: usize) -> bool {
+        use PropertyType as T;
+        if d > Self::MAX_PROPERTY_TYPE_DEPTH {
+            return false;
+        }
         match self {
-            Self::ScalarQuantity {
-                quantity,
-                canonical_unit,
+            T::ScalarQuantity {
+                quantity: q,
+                canonical_unit: u,
             }
-            | Self::Range {
-                quantity,
-                canonical_unit,
-            } => canonical_unit.is_compatible_with(*quantity),
-            Self::Array { item_type } => item_type.has_valid_units(),
-            Self::Struct { fields } => fields.iter().all(|f| f.field_type.has_valid_units()),
-            Self::ScalarInt
-            | Self::ScalarBool
-            | Self::ScalarString
-            | Self::ScalarEnum { .. }
-            | Self::ScalarDate => true,
+            | T::Range {
+                quantity: q,
+                canonical_unit: u,
+            } => u.is_compatible_with(*q),
+            T::Array { item_type } => item_type.valid_at(d + 1),
+            T::Struct { fields } => fields.iter().all(|f| f.field_type.valid_at(d + 1)),
+            T::ScalarInt
+            | T::ScalarBool
+            | T::ScalarString
+            | T::ScalarEnum { .. }
+            | T::ScalarDate => true,
         }
     }
 }
@@ -370,11 +379,7 @@ impl OntologyScope {
     /// Создаёт область применимости для одного класса и всех его подклассов.
     #[must_use]
     pub fn for_class(class_id: ClassId) -> Self {
-        Self {
-            include_classes: vec![class_id],
-            include_subclasses: true,
-            ..Self::default()
-        }
+        Self::for_classes([class_id])
     }
 
     /// Создаёт область применимости для набора классов и всех их подклассов.
@@ -446,10 +451,8 @@ impl Cardinality {
     /// Проверяет корректность кардинальности (`min <= max` при наличии верхней границы).
     #[must_use]
     pub const fn is_valid(self) -> bool {
-        match self.max {
-            Some(max) => self.min <= max,
-            None => true,
-        }
+        let Some(max) = self.max else { return true };
+        self.min <= max
     }
 }
 

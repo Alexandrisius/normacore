@@ -1,6 +1,5 @@
 //! Предвычисленное замыкание `OntologyClosure` на `RoaringBitmap` для классов и ролей T-Box.
 
-use std::collections::VecDeque;
 use std::hash::Hash;
 
 use roaring::RoaringBitmap;
@@ -8,61 +7,10 @@ use rustc_hash::FxHashMap;
 
 use crate::ids::{ClassId, RoleId};
 use crate::ontology::graph::{OntologyError, OntologyGraph};
+use crate::ontology::inheritance::{Dsu, build_equiv_ancestors, build_plain_ancestors, kahn_topo};
 use crate::ontology::types::OntologyScope;
 
-/// Система непересекающихся множеств (DSU) с итеративным сжатием путей для `equivalent_to`.
-struct Dsu(Vec<usize>);
-
-impl Dsu {
-    /// Возвращает представителя компоненты с итеративным сжатием пути.
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.0[x] != x {
-            let p = self.0[x];
-            self.0[x] = self.0[p];
-            x = p;
-        }
-        x
-    }
-
-    /// Объединяет компоненты двух вершин.
-    fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra != rb {
-            self.0[rb] = ra;
-        }
-    }
-}
-
-/// Итеративная топологическая сортировка Кана (от корней к листьям).
-pub(super) fn kahn_topo(parents_of: &[Vec<usize>]) -> Result<Vec<usize>, usize> {
-    let n = parents_of.len();
-    let (mut children, mut in_deg) = (vec![Vec::new(); n], vec![0usize; n]);
-    for (u, parents) in parents_of.iter().enumerate() {
-        in_deg[u] = parents.len();
-        for &p in parents {
-            children[p].push(u);
-        }
-    }
-    let mut queue: VecDeque<usize> = (0..n).filter(|&u| in_deg[u] == 0).collect();
-    let mut order = Vec::with_capacity(n);
-    while let Some(u) = queue.pop_front() {
-        order.push(u);
-        for &c in &children[u] {
-            in_deg[c] -= 1;
-            if in_deg[c] == 0 {
-                queue.push_back(c);
-            }
-        }
-    }
-    if order.len() == n {
-        Ok(order)
-    } else {
-        Err(in_deg.iter().position(|&d| d > 0).unwrap_or(0))
-    }
-}
-
-/// Промежуточные плотно проиндексированные таблицы одного DAG (классов или ролей):
-/// отсортированные активные ID, обратный индекс, списки родителей и пары `DisjointWith`.
+/// Промежуточные плотно проиндексированные таблицы одного DAG (классов или ролей).
 struct IndexedDag<Id> {
     sorted: Vec<Id>,
     id_to_idx: FxHashMap<Id, usize>,
@@ -72,6 +20,7 @@ struct IndexedDag<Id> {
 
 impl<Id: Copy + Eq + Hash> IndexedDag<Id> {
     /// Строит `descendants` за один прямой проход по возрастанию ID (0 bitmap-мержей).
+    /// При плотных последовательных ID `0..n` использует прямую индексацию без `FxHashMap::get`.
     fn descendants(
         &self,
         ancestors: &[RoaringBitmap],
@@ -79,11 +28,25 @@ impl<Id: Copy + Eq + Hash> IndexedDag<Id> {
         from_raw: fn(u32) -> Id,
     ) -> Vec<RoaringBitmap> {
         let mut out = vec![RoaringBitmap::new(); self.sorted.len()];
-        for (v_idx, &v_id) in self.sorted.iter().enumerate() {
-            let v_raw = raw_of(v_id);
-            for a_raw in &ancestors[v_idx] {
-                if let Some(&a_idx) = self.id_to_idx.get(&from_raw(a_raw)) {
-                    let _ = out[a_idx].try_push(v_raw);
+        let is_dense = self.sorted.last().is_some_and(|&last| {
+            u32::try_from(self.sorted.len() - 1).is_ok_and(|max_raw| raw_of(last) == max_raw)
+        });
+        if is_dense {
+            for (v_idx, &v_id) in self.sorted.iter().enumerate() {
+                let v_raw = raw_of(v_id);
+                for a_raw in &ancestors[v_idx] {
+                    if let Some(slot) = usize::try_from(a_raw).ok().and_then(|i| out.get_mut(i)) {
+                        let _ = slot.try_push(v_raw);
+                    }
+                }
+            }
+        } else {
+            for (v_idx, &v_id) in self.sorted.iter().enumerate() {
+                let v_raw = raw_of(v_id);
+                for a_raw in &ancestors[v_idx] {
+                    if let Some(&a_idx) = self.id_to_idx.get(&from_raw(a_raw)) {
+                        let _ = out[a_idx].try_push(v_raw);
+                    }
                 }
             }
         }
@@ -138,78 +101,109 @@ fn push_disjoint<Id: Copy + Ord + Hash>(
     }
 }
 
-/// Строит `ancestors` в топологическом порядке для DAG без эквивалентностей.
-pub(super) fn build_plain_ancestors<Id: Copy>(
-    ids: &[Id],
+/// Строит симметричный индекс несовместимости `id -> RoaringBitmap` для $O(|anc|)$-проверок.
+fn build_disjoint_index<Id: Copy>(
+    pairs: &[(Id, Id)],
     raw_of: fn(Id) -> u32,
-    parents_of: &[Vec<usize>],
-    topo: &[usize],
-) -> Vec<RoaringBitmap> {
-    let mut anc = vec![RoaringBitmap::new(); ids.len()];
-    for &u in topo {
-        let mut bm = RoaringBitmap::new();
-        bm.insert(raw_of(ids[u]));
-        for &p in &parents_of[u] {
-            bm |= &anc[p];
-        }
-        anc[u] = bm;
+) -> FxHashMap<u32, RoaringBitmap> {
+    let mut index: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
+    for &(a, b) in pairs {
+        let (ra, rb) = (raw_of(a), raw_of(b));
+        index.entry(ra).or_default().insert(rb);
+        index.entry(rb).or_default().insert(ra);
     }
-    anc
+    index
+}
+
+/// Проверяет непересекаемость двух битмапов предков `aa` и `ab` по симметричному индексу.
+fn ancestors_disjoint(
+    aa: &RoaringBitmap,
+    ab: &RoaringBitmap,
+    targets: &FxHashMap<u32, RoaringBitmap>,
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let (lo, hi) = if aa.len() <= ab.len() {
+        (aa, ab)
+    } else {
+        (ab, aa)
+    };
+    lo.iter()
+        .any(|id| targets.get(&id).is_some_and(|t| !t.is_disjoint(hi)))
 }
 
 /// Предвычисленное транзитивное замыкание DAG классов и ролей T-Box на `RoaringBitmap`.
 ///
-/// Использует плотную индексацию `ClassId/RoleId -> usize`, защищённую от разреженных ID при
-/// импорте, хранит битмапы предков/потомков и пары `DisjointWith`, гарантируя `is_subclass_of` за $O(1)$.
+/// Использует плотную индексацию `ClassId`/`RoleId -> usize`, битмапы предков/потомков,
+/// карту групп эквивалентности `equivalent_to` и индексы `DisjointWith` для проверок за $O(1)$/$O(|anc|)$.
 #[derive(Debug, Clone)]
 pub struct OntologyClosure {
     class_id_to_idx: FxHashMap<ClassId, usize>,
     idx_to_class_id: Vec<ClassId>,
     ancestors: Vec<RoaringBitmap>,
     descendants: Vec<RoaringBitmap>,
+    equiv_groups: FxHashMap<ClassId, RoaringBitmap>,
     role_id_to_idx: FxHashMap<RoleId, usize>,
     idx_to_role_id: Vec<RoleId>,
     role_ancestors: Vec<RoaringBitmap>,
     role_descendants: Vec<RoaringBitmap>,
     disjoint_pairs: Vec<(ClassId, ClassId)>,
     role_disjoint_pairs: Vec<(RoleId, RoleId)>,
+    disjoint_class_targets: FxHashMap<u32, RoaringBitmap>,
+    disjoint_role_targets: FxHashMap<u32, RoaringBitmap>,
 }
 
 impl OntologyClosure {
     /// Строит рефлексивное транзитивное замыкание по активным (не-`Deleted`) классам и ролям.
     ///
-    /// Учитывает симметричную эквивалентность `equivalent_to` и возвращает
-    /// `OntologyError::CycleDetected` при обнаружении цикла наследования или эквивалентности.
+    /// Учитывает симметричную эквивалентность `equivalent_to`, возвращает
+    /// `OntologyError::CycleDetected` при цикле классов и `OntologyError::RoleCycleDetected` при цикле ролей.
     pub fn build_from_graph(graph: &OntologyGraph) -> Result<Self, OntologyError> {
+        let mut has_equiv = false;
         let cls_dag = collect_dag(
             graph.classes(),
             |c| (!c.is_deleted()).then_some(c.id),
             |d, map, ps, ds| {
                 ps.extend(d.parents.iter().filter_map(|e| map.get(&e.parent).copied()));
                 push_disjoint(d.id, &d.disjoint_with, map, ds);
-            },
-        );
-        let mut dsu = Dsu((0..cls_dag.sorted.len()).collect());
-        let mut has_equiv = false;
-        for (u, &cid) in cls_dag.sorted.iter().enumerate() {
-            let Some(d) = graph.class(cid) else { continue };
-            for &eq in &d.equivalent_to {
-                if let Some(&v) = cls_dag.id_to_idx.get(&eq)
-                    && u != v
+                if !has_equiv
+                    && d.equivalent_to
+                        .iter()
+                        .any(|&eq| eq != d.id && map.contains_key(&eq))
                 {
-                    dsu.union(u, v);
                     has_equiv = true;
                 }
-            }
-        }
+            },
+        );
         let topo = kahn_topo(&cls_dag.parents_of)
             .map_err(|bad| OntologyError::CycleDetected(cls_dag.sorted[bad]))?;
-        let ancestors = if has_equiv {
+        let (ancestors, equiv_groups) = if has_equiv {
+            let mut dsu = Dsu::new(cls_dag.sorted.len());
+            for d in graph.classes() {
+                if d.is_deleted() || d.equivalent_to.is_empty() {
+                    continue;
+                }
+                let Some(&u) = cls_dag.id_to_idx.get(&d.id) else {
+                    continue;
+                };
+                for &eq in &d.equivalent_to {
+                    if let Some(&v) = cls_dag.id_to_idx.get(&eq)
+                        && u != v
+                    {
+                        dsu.union(u, v);
+                    }
+                }
+            }
             build_equiv_ancestors(&cls_dag.sorted, &cls_dag.parents_of, &mut dsu)?
         } else {
-            build_plain_ancestors(&cls_dag.sorted, |id| id.0, &cls_dag.parents_of, &topo)
+            (
+                build_plain_ancestors(&cls_dag.sorted, |id| id.0, &cls_dag.parents_of, &topo),
+                FxHashMap::default(),
+            )
         };
         let descendants = cls_dag.descendants(&ancestors, |id| id.0, ClassId);
+        let disjoint_class_targets = build_disjoint_index(&cls_dag.disjoint_pairs, |id| id.0);
 
         let role_dag = collect_dag(
             graph.roles(),
@@ -220,22 +214,26 @@ impl OntologyClosure {
             },
         );
         let r_topo = kahn_topo(&role_dag.parents_of)
-            .map_err(|bad| OntologyError::CycleDetected(ClassId(role_dag.sorted[bad].0)))?;
+            .map_err(|bad| OntologyError::RoleCycleDetected(role_dag.sorted[bad]))?;
         let role_ancestors =
             build_plain_ancestors(&role_dag.sorted, |id| id.0, &role_dag.parents_of, &r_topo);
         let role_descendants = role_dag.descendants(&role_ancestors, |id| id.0, RoleId);
+        let disjoint_role_targets = build_disjoint_index(&role_dag.disjoint_pairs, |id| id.0);
 
         Ok(Self {
             class_id_to_idx: cls_dag.id_to_idx,
             idx_to_class_id: cls_dag.sorted,
             ancestors,
             descendants,
+            equiv_groups,
             role_id_to_idx: role_dag.id_to_idx,
             idx_to_role_id: role_dag.sorted,
             role_ancestors,
             role_descendants,
             disjoint_pairs: cls_dag.disjoint_pairs,
             role_disjoint_pairs: role_dag.disjoint_pairs,
+            disjoint_class_targets,
+            disjoint_role_targets,
         })
     }
 
@@ -294,7 +292,31 @@ impl OntologyClosure {
         &self.role_disjoint_pairs
     }
 
+    /// Проверяет без аллокаций `RoaringBitmap`, попадает ли класс `class_id` в область `scope`.
+    ///
+    /// Учитывает `include_classes`, `exclude_classes`, флаг `include_subclasses` и классы
+    /// эквивалентности `equivalent_to` (ролевые фильтры `scope` проверяются отдельно).
+    #[must_use]
+    pub fn scope_matches_class(&self, scope: &OntologyScope, class_id: ClassId) -> bool {
+        let Some(anc) = self.ancestors_of(class_id) else {
+            return false;
+        };
+        let matches_one = |target: ClassId| -> bool {
+            if scope.include_subclasses {
+                anc.contains(target.0)
+            } else if let Some(eq) = self.equiv_groups.get(&target) {
+                eq.contains(class_id.0)
+            } else {
+                class_id == target
+            }
+        };
+        scope.include_classes.iter().copied().any(matches_one)
+            && !scope.exclude_classes.iter().copied().any(matches_one)
+    }
+
     /// Разворачивает область `OntologyScope` в битмап покрываемых активных `ClassId`.
+    ///
+    /// При `include_subclasses == false` включает весь класс эквивалентности каждого `cid`.
     #[must_use]
     pub fn resolve_scope(&self, scope: &OntologyScope) -> RoaringBitmap {
         let expand = |ids: &[ClassId]| -> RoaringBitmap {
@@ -304,6 +326,8 @@ impl OntologyClosure {
                     if let Some(d) = self.descendants_of(cid) {
                         bm |= d;
                     }
+                } else if let Some(eq) = self.equiv_groups.get(&cid) {
+                    bm |= eq;
                 } else if self.class_id_to_idx.contains_key(&cid) {
                     bm.insert(cid.0);
                 }
@@ -317,36 +341,47 @@ impl OntologyClosure {
         result
     }
 
-    /// Проверяет, непересекаются ли классы `a` и `b` с учётом наследования `DisjointWith`.
+    /// Проверяет за $O(|anc|)$, непересекаются ли классы `a` и `b` с учётом `DisjointWith`.
     #[must_use]
     pub fn are_classes_disjoint(&self, a: ClassId, b: ClassId) -> bool {
         let (Some(aa), Some(ab)) = (self.ancestors_of(a), self.ancestors_of(b)) else {
             return false;
         };
-        self.disjoint_pairs.iter().any(|&(d1, d2)| {
-            (aa.contains(d1.0) && ab.contains(d2.0)) || (aa.contains(d2.0) && ab.contains(d1.0))
-        })
+        ancestors_disjoint(aa, ab, &self.disjoint_class_targets)
     }
 
-    /// Проверяет, несовместимы ли роли `a` и `b` с учётом иерархии ролей и `DisjointWith`.
+    /// Проверяет за $O(|anc|)$, несовместимы ли роли `a` и `b` с учётом иерархии и `DisjointWith`.
     #[must_use]
     pub fn are_roles_disjoint(&self, a: RoleId, b: RoleId) -> bool {
         let (Some(aa), Some(ab)) = (self.role_ancestors_of(a), self.role_ancestors_of(b)) else {
             return false;
         };
-        self.role_disjoint_pairs.iter().any(|&(d1, d2)| {
-            (aa.contains(d1.0) && ab.contains(d2.0)) || (aa.contains(d2.0) && ab.contains(d1.0))
-        })
+        ancestors_disjoint(aa, ab, &self.disjoint_role_targets)
     }
 
     /// Проверяет, может ли объект одновременно попасть в обе области `left` и `right`.
     #[must_use]
     pub fn scopes_intersect(&self, left: &OntologyScope, right: &OntologyScope) -> bool {
-        if self
-            .resolve_scope(left)
-            .is_disjoint(&self.resolve_scope(right))
+        let classes_hit = if left.exclude_classes.is_empty()
+            && right.exclude_classes.is_empty()
+            && left.include_classes.len() == 1
+            && right.include_classes.len() == 1
+            && left.include_subclasses
+            && right.include_subclasses
         {
+            self.descendants_of(left.include_classes[0])
+                .zip(self.descendants_of(right.include_classes[0]))
+                .is_some_and(|(l, r)| !l.is_disjoint(r))
+        } else {
+            !self
+                .resolve_scope(left)
+                .is_disjoint(&self.resolve_scope(right))
+        };
+        if !classes_hit {
             return false;
+        }
+        if left.required_roles.is_empty() && right.required_roles.is_empty() {
+            return true;
         }
         let mut req_anc = RoaringBitmap::new();
         for &role in left.required_roles.iter().chain(&right.required_roles) {
@@ -361,55 +396,10 @@ impl OntologyClosure {
             .chain(&right.excluded_roles)
             .any(|ex| req_anc.contains(ex.0));
         !excl_hit
-            && !self
-                .role_disjoint_pairs
-                .iter()
-                .any(|&(d1, d2)| req_anc.contains(d1.0) && req_anc.contains(d2.0))
+            && !req_anc.iter().any(|r| {
+                self.disjoint_role_targets
+                    .get(&r)
+                    .is_some_and(|targets| !targets.is_disjoint(&req_anc))
+            })
     }
-}
-
-/// Вычисляет `ancestors` для конденсированного DAG компонент эквивалентности `equivalent_to`.
-fn build_equiv_ancestors(
-    ids: &[ClassId],
-    parents_of: &[Vec<usize>],
-    dsu: &mut Dsu,
-) -> Result<Vec<RoaringBitmap>, OntologyError> {
-    let n = ids.len();
-    let (mut root_to_comp, mut comp_of, mut members) = (
-        FxHashMap::default(),
-        vec![0usize; n],
-        Vec::<Vec<usize>>::new(),
-    );
-    for (u, slot) in comp_of.iter_mut().enumerate() {
-        let c = *root_to_comp.entry(dsu.find(u)).or_insert_with(|| {
-            members.push(Vec::new());
-            members.len() - 1
-        });
-        *slot = c;
-        members[c].push(u);
-    }
-    let mut comp_parents: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
-    for (u, ps) in parents_of.iter().enumerate() {
-        let cu = comp_of[u];
-        comp_parents[cu].extend(ps.iter().map(|&p| comp_of[p]).filter(|&cp| cp != cu));
-    }
-    for cp in &mut comp_parents {
-        cp.sort_unstable();
-        cp.dedup();
-    }
-    let comp_topo = kahn_topo(&comp_parents).map_err(|bad| {
-        OntologyError::CycleDetected(ids[members[bad].first().copied().unwrap_or(0)])
-    })?;
-    let mut comp_anc = vec![RoaringBitmap::new(); members.len()];
-    for c in comp_topo {
-        let mut bm = RoaringBitmap::new();
-        for &m in &members[c] {
-            let _ = bm.try_push(ids[m].0);
-        }
-        for &pc in &comp_parents[c] {
-            bm |= &comp_anc[pc];
-        }
-        comp_anc[c] = bm;
-    }
-    Ok((0..n).map(|u| comp_anc[comp_of[u]].clone()).collect())
 }
