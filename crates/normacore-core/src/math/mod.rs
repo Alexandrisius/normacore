@@ -2,6 +2,7 @@
 //! и компактное хранение для Sparse Typed CSC (`ScaledI64`, `ColumnScale`).
 
 pub mod codec;
+mod ops;
 pub mod rational;
 pub mod rounding;
 pub mod scaled;
