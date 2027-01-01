@@ -338,6 +338,11 @@ name = "normacore-dsl"
 version = "0.1.0"
 dependencies = [
  "normacore-core",
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

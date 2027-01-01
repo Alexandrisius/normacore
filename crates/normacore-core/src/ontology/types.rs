@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::Jurisdiction;
 use crate::date::NormDate;
-use crate::ids::{ClassId, PropId, RelationId, RoleId};
+use crate::ids::{ClassId, PropId, RoleId};
 use crate::math::ExactRational;
 use crate::ontology::roots::UpperRootKind;
 use crate::units::{PhysicalQuantity, UnitOfMeasure};
@@ -96,6 +96,27 @@ impl FireResistanceRating {
             [None, None, None, None, None]
         )
     }
+
+    /// Проверяет покомпонентно, удовлетворяет ли фактический предел `self` требуемому `required`.
+    ///
+    /// Для каждого заданного (`Some`) компонента `R/E/I/W/S` в `required` требуется, чтобы
+    /// соответствующий компонент в `self` был задан и не меньше требуемого; пустое `required`
+    /// считается выполненным.
+    #[must_use]
+    pub const fn meets(self, required: Self) -> bool {
+        const fn ge_opt(act: Option<u16>, req: Option<u16>) -> bool {
+            match (act, req) {
+                (_, None) => true,
+                (Some(a), Some(r)) => a >= r,
+                (None, Some(_)) => false,
+            }
+        }
+        ge_opt(self.r, required.r)
+            && ge_opt(self.e, required.e)
+            && ge_opt(self.i, required.i)
+            && ge_opt(self.w, required.w)
+            && ge_opt(self.s, required.s)
+    }
 }
 
 /// Описание одного слоя многослойной строительной конструкции (`MaterialLayerSet`).
@@ -146,6 +167,8 @@ pub enum PropertyType {
     },
     /// Календарная дата нормативного документа или события (`NormDate`).
     ScalarDate,
+    /// Композитный предел огнестойкости конструкции (`FireResistanceRating`, `R/E/I/W/S`).
+    FireRating,
     /// Диапазон физической величины `[min, max]` с контролем размерности СИ.
     Range {
         /// Физическая размерность границ диапазона.
@@ -196,7 +219,8 @@ impl PropertyType {
             | T::ScalarBool
             | T::ScalarString
             | T::ScalarEnum { .. }
-            | T::ScalarDate => true,
+            | T::ScalarDate
+            | T::FireRating => true,
         }
     }
 }
@@ -430,60 +454,4 @@ impl RoleDefinition {
     }
 }
 
-/// Кардинальность типизированной связи `[min, max]` (`None` — верхняя граница не ограничена).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct Cardinality {
-    /// Минимальное число исходящих связей.
-    pub min: u32,
-    /// Максимальное число исходящих связей (`None` — неограниченно).
-    pub max: Option<u32>,
-}
-
-impl Cardinality {
-    /// Создаёт кардинальность с указанными нижней и верхней границами.
-    #[must_use]
-    pub const fn new(min: u32, max: Option<u32>) -> Self {
-        Self { min, max }
-    }
-
-    /// Проверяет корректность кардинальности (`min <= max` при наличии верхней границы).
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        let Some(max) = self.max else { return true };
-        self.min <= max
-    }
-}
-
-/// Определение типизированной направленной связи между объектами в T-Box онтологии.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RelationDefinition {
-    /// Плотный идентификатор связи.
-    pub id: RelationId,
-    /// Уникальный машиночитаемый код связи (например, `"bounded_by"`, `"located_in"`).
-    pub code: String,
-    /// Отображаемое название связи на русском языке.
-    pub label_ru: String,
-    /// Область классов-источников (домен связи).
-    pub domain_scope: OntologyScope,
-    /// Область классов-приёмников (кодомен / диапазон связи).
-    pub range_scope: OntologyScope,
-    /// Кардинальность связи.
-    pub cardinality: Cardinality,
-    /// Опциональный идентификатор обратной связи (`inverse`).
-    pub inverse: Option<RelationId>,
-    /// Дополнительные атрибуты на самом ребре связи (например, площадь контакта).
-    pub edge_properties: Vec<PropId>,
-    /// Внешние справочные URI (IFC `IfcRel*`, `bSDD`, OWL).
-    pub external_uris: Vec<String>,
-}
-
-/// Унаследованная или собственная привязка свойства с указанием класса-источника.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InheritedProperty {
-    /// Привязка свойства (обязательность, значение по умолчанию, ограничение типа).
-    pub binding: ClassPropertyBinding,
-    /// Класс, определивший эту привязку (сам класс или один из его активных предков).
-    pub source_class: ClassId,
-}
+pub use crate::ontology::relation::{Cardinality, InheritedProperty, RelationDefinition};

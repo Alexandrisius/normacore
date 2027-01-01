@@ -13,6 +13,7 @@ mod inheritance;
 mod jsonld_schema;
 mod local_checks;
 pub mod pitfalls;
+mod relation;
 pub mod roots;
 mod seed;
 mod tarjan;

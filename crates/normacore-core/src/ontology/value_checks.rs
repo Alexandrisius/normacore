@@ -146,7 +146,8 @@ fn is_type_refinement<'a>(
         (T::ScalarInt, T::ScalarInt)
         | (T::ScalarBool, T::ScalarBool)
         | (T::ScalarString, T::ScalarString)
-        | (T::ScalarDate, T::ScalarDate) => true,
+        | (T::ScalarDate, T::ScalarDate)
+        | (T::FireRating, T::FireRating) => true,
         (T::ScalarEnum { allowed_values: b }, T::ScalarEnum { allowed_values: s }) => {
             if s.is_empty() {
                 return false;
@@ -245,6 +246,7 @@ fn value_matches_type<'a>(
             | (T::ScalarBool, V::Bool(_))
             | (T::ScalarString, V::String(_))
             | (T::ScalarDate, V::Date(_))
+            | (T::FireRating, V::FireRating(_))
             | (T::Range { .. }, V::Range { .. })
             | (T::Array { .. }, V::MaterialLayers(_))
             | (T::Struct { .. }, V::FireRating(_) | V::MaterialLayers(_)) => {}
