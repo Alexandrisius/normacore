@@ -23,8 +23,10 @@ pub use table::{
 };
 pub use types::{
     AggregationScope, CORE_IR_SCHEMA_VERSION, ClauseVerifiability, DecidabilityProfile,
-    IrValidationError, LiteralValue, MAX_CROSS_REF_DEPTH, MAX_DERIVED_LAYERS, MAX_DERIVED_PER_PKG,
-    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_IN_SET_ITEMS, MAX_MODIFIERS_PER_TABLE, MAX_RULES_PER_PKG,
-    MAX_SOURCE_BYTES, MAX_TABLE_AXES, MAX_TABLE_ENTRIES, MAX_TABLES_PER_PKG, MandatoryLevel,
-    ProjectContextField, RuleHeader, SiteContextField, SpatialLocality, SpatialPredicateKind,
+    IrValidationError, LiteralValue, MAX_ALTERNATIVE_BRANCHES, MAX_CROSS_REF_DEPTH,
+    MAX_DERIVED_LAYERS, MAX_DERIVED_PER_PKG, MAX_EVAL_STEPS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
+    MAX_IN_SET_ITEMS, MAX_META_LIST_ITEMS, MAX_MODIFIERS_PER_TABLE, MAX_RULES_PER_PKG,
+    MAX_SCOPE_ITEMS, MAX_SELECTOR_PREDICATES, MAX_SOURCE_BYTES, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES,
+    MAX_TABLE_ENTRIES, MAX_TABLES_PER_PKG, MandatoryLevel, ProjectContextField, RuleHeader,
+    SiteContextField, SpatialLocality, SpatialPredicateKind,
 };

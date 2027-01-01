@@ -1,8 +1,8 @@
 //! Базовые типы, лимиты `DoS`, деонтика и литералы `Core IR` (`normacore-dsl`).
 
 use normacore_core::{
-    ClassId, DeonticModality, ExactRational, FireResistanceRating, NormDate, PhysicalQuantity,
-    PropertyType, UnitOfMeasure,
+    ClassId, DeonticModality, ExactRational, FireResistanceRating, NormDate, OntologyScope,
+    PhysicalQuantity, PropertyType, UnitOfMeasure,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,8 +32,20 @@ pub const MAX_DERIVED_LAYERS: u16 = 64;
 pub const MAX_CROSS_REF_DEPTH: usize = 8;
 /// Максимальный размер исходного текста правила `Rule DSL` в байтах (`2 MiB`).
 pub const MAX_SOURCE_BYTES: usize = 2_097_152;
-/// Максимальное число элементов в множестве `Expr::InSet`.
+/// Максимальное число элементов в множестве `Expr::InSet`, `PropIn` и `TableDomain::EnumSet`.
 pub const MAX_IN_SET_ITEMS: usize = 1_024;
+/// Максимальное число альтернативных веток `AlternativeCompliance.branches` в одном правиле.
+pub const MAX_ALTERNATIVE_BRANCHES: usize = 64;
+/// Максимальное число предикатов `RuleSelector.context_predicates` в одном правиле.
+pub const MAX_SELECTOR_PREDICATES: usize = 128;
+/// Максимальное число классов/ролей в одном списке `OntologyScope`.
+pub const MAX_SCOPE_ITEMS: usize = 512;
+/// Максимальное число параметров одного вызова `Expr::SpatialCall`.
+pub const MAX_SPATIAL_PARAMS: usize = 32;
+/// Максимальное число элементов в мета-списках (`overrides`, `references`, `depends_on`, `required_evidence`).
+pub const MAX_META_LIST_ITEMS: usize = 256;
+/// Стандартный бюджет шагов вычисления для защиты от экспоненциального DAG CPU `DoS`.
+pub const MAX_EVAL_STEPS: usize = 65_536;
 
 /// Ошибка структурной валидации `Core IR` при десериализации или проверке инвариантов.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -99,11 +111,79 @@ pub enum IrValidationError {
     /// Дублирующийся идентификатор в пакете `RulePackageIr`.
     #[error("дублирующийся идентификатор {kind}: `{id}`")]
     DuplicateId {
-        /// Категория сущности (`rule`, `table`, `derived_property`).
+        /// Категория сущности (`rule`, `table`, `derived_property`, `table_modifier`).
         kind: &'static str,
         /// Повторяющийся идентификатор.
         id: String,
     },
+    /// Пустой обязательный идентификатор сущности (`doc_id`, `rule.id`, `clause_id`, `modifier.id`).
+    #[error("пустой обязательный идентификатор {kind}")]
+    EmptyIdentifier {
+        /// Имя поля идентификатора.
+        kind: &'static str,
+    },
+    /// Недопустимый номер слоя `DerivedPropertyDef` (разрешены строго `1..=MAX_DERIVED_LAYERS`).
+    #[error("недопустимый слой производного свойства {layer} (ожидается 1..={max})")]
+    InvalidDerivedLayer {
+        /// Заданный номер слоя.
+        layer: u16,
+        /// Верхняя граница слоя.
+        max: u16,
+    },
+    /// Структурная ошибка узла выражения `Expr`.
+    #[error("некорректное выражение Core IR: {0}")]
+    InvalidExpr(&'static str),
+    /// Структурная ошибка области применимости или селектора правила.
+    #[error("некорректная область применимости / селектор: {0}")]
+    InvalidScope(&'static str),
+    /// Входной JSON-буфер превышает лимит `MAX_SOURCE_BYTES`.
+    #[error("размер входного документа ({actual} байт) превышает лимит {max} байт")]
+    SourceTooLarge {
+        /// Фактический размер в байтах.
+        actual: usize,
+        /// Предельно допустимый размер.
+        max: usize,
+    },
+    /// Ошибка разбора `JSON` при ограниченной десериализации пакета.
+    #[error("ошибка разбора JSON Core IR: {0}")]
+    JsonParse(String),
+}
+
+/// Проверяет, что длина коллекции `actual` не превышает верхний предел `max`.
+pub(crate) const fn check_limit(
+    kind: &'static str,
+    actual: usize,
+    max: usize,
+) -> Result<(), IrValidationError> {
+    if actual > max {
+        Err(IrValidationError::CollectionLimitExceeded { kind, actual, max })
+    } else {
+        Ok(())
+    }
+}
+
+/// Проверяет лимиты списков `OntologyScope` (защита от `DoS`).
+pub(crate) fn validate_ontology_scope(scope: &OntologyScope) -> Result<(), IrValidationError> {
+    check_limit(
+        "scope.include_classes",
+        scope.include_classes.len(),
+        MAX_SCOPE_ITEMS,
+    )?;
+    check_limit(
+        "scope.exclude_classes",
+        scope.exclude_classes.len(),
+        MAX_SCOPE_ITEMS,
+    )?;
+    check_limit(
+        "scope.required_roles",
+        scope.required_roles.len(),
+        MAX_SCOPE_ITEMS,
+    )?;
+    check_limit(
+        "scope.excluded_roles",
+        scope.excluded_roles.len(),
+        MAX_SCOPE_ITEMS,
+    )
 }
 
 /// Уровень обязательности применения нормативного положения.
@@ -181,7 +261,7 @@ pub enum ClauseVerifiability {
 pub enum DecidabilityProfile {
     /// Чистая таблица решений (геометрическая проверка + `QF_LRA`).
     DecidableTable,
-    /// Линейная арифметика и конечные домены (`QF_UFLIRA`).
+    /// Линейная арифметика и конечные домены (`QF_LRA` / `QF_LIRA`, без `UF`).
     DecidableLinear,
     /// Ограниченные кванторы / агрегации с `AggregationScope`.
     AggregateBounded,

@@ -1,7 +1,8 @@
-//! Движок вычисления нормативных таблиц `SmartTables v3` (интерполяция и сноски-модификаторы).
+//! Движок вычисления нормативных таблиц `SmartTables v3` (интерполяция, `EvalBudget` и модификаторы).
 
+mod axis_ops;
 pub mod eval;
 pub mod interp;
 mod modifiers;
 
-pub use eval::evaluate_table;
+pub use eval::{evaluate_table, evaluate_table_with_budget};

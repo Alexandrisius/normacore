@@ -4,4 +4,6 @@ pub mod context;
 pub mod value;
 
 pub use context::EvalContext;
-pub use value::{EvalError, EvalVal, RuntimeValue, eval_and, eval_implies, eval_not, eval_or};
+pub use value::{
+    EvalBudget, EvalError, EvalVal, RuntimeValue, eval_and, eval_implies, eval_not, eval_or,
+};

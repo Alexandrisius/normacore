@@ -1043,3 +1043,594 @@ fn override_cell_formula_then_scale_and_wrong_arity() {
         })
     );
 }
+
+#[test]
+fn asymmetric_2d_all_triangles_edges_and_linear_reproduction() {
+    let num = |n: i64| CellValue::Value(LiteralValue::Rational(rat(n)));
+    let mut cb = no_expr;
+
+    // 1. Асимметричный `Bilinear` (u=0.2, v=0.7) на 4 различных углах (10, 40, 20, 90):
+    // (0.8*0.3)*10 + (0.2*0.3)*40 + (0.8*0.7)*20 + (0.2*0.7)*90
+    // = 2.4 + 2.4 + 11.2 + 12.6 = 28.6 = 143/5.
+    let bilin = grid_2d_table(
+        InterpolationMode::Interpolate2DBilinear {
+            axis_x: 0,
+            axis_y: 1,
+        },
+        num(10),
+        num(40),
+        num(20),
+        num(90),
+    );
+    assert_eq!(
+        evaluate_table(
+            &bilin,
+            &[
+                RuntimeValue::Rational(rat(2)),
+                RuntimeValue::Rational(rat(7))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            frac(143, 5),
+            UnitOfMeasure::Meter
+        )))
+    );
+
+    // 2. `Main` в верхнем треугольнике `u < v` (`u=0.2, v=0.7`) НЕ касается `z10` (`Prohibited`)!
+    // (1-0.7)*10 + (0.7-0.2)*20 + 0.2*90 = 3 + 10 + 18 = 31.
+    let main_upper = grid_2d_table(
+        InterpolationMode::Interpolate2DSimplicial {
+            axis_x: 0,
+            axis_y: 1,
+            diagonal: SimplicialDiagonal::Main,
+        },
+        num(10),
+        CellValue::Prohibited,
+        num(20),
+        num(90),
+    );
+    assert_eq!(
+        evaluate_table(
+            &main_upper,
+            &[
+                RuntimeValue::Rational(rat(2)),
+                RuntimeValue::Rational(rat(7))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(31),
+            UnitOfMeasure::Meter
+        )))
+    );
+
+    // 3. Вертикальная грань `x == 0, y == 4` НЕ касается правого столбца (`Prohibited`)!
+    // 10 + 0.4 * (20 - 10) = 14.
+    let vert_edge = grid_2d_table(
+        InterpolationMode::Interpolate2DSimplicial {
+            axis_x: 0,
+            axis_y: 1,
+            diagonal: SimplicialDiagonal::Main,
+        },
+        num(10),
+        CellValue::Prohibited,
+        num(20),
+        CellValue::Prohibited,
+    );
+    assert_eq!(
+        evaluate_table(
+            &vert_edge,
+            &[
+                RuntimeValue::Rational(rat(0)),
+                RuntimeValue::Rational(rat(4))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(14),
+            UnitOfMeasure::Meter
+        )))
+    );
+
+    // 4. `Anti` в верхнем треугольнике `u + v > 1` (`u=0.6, v=0.7`, `u+v=1.3`) НЕ касается `z00`!
+    // (1-0.7)*40 + (1-0.6)*20 + (1.3-1)*90 = 12 + 8 + 27 = 47.
+    let anti_upper = grid_2d_table(
+        InterpolationMode::Interpolate2DSimplicial {
+            axis_x: 0,
+            axis_y: 1,
+            diagonal: SimplicialDiagonal::Anti,
+        },
+        CellValue::Prohibited,
+        num(40),
+        num(20),
+        num(90),
+    );
+    assert_eq!(
+        evaluate_table(
+            &anti_upper,
+            &[
+                RuntimeValue::Rational(rat(6)),
+                RuntimeValue::Rational(rat(7))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(47),
+            UnitOfMeasure::Meter
+        )))
+    );
+
+    // 5. `Anti` точно на побочной диагонали `u + v == 1` (`u=0.3, v=0.7`): только `z10=40` и `z01=20`!
+    // 0.3*40 + 0.7*20 = 12 + 14 = 26.
+    let anti_diag = grid_2d_table(
+        InterpolationMode::Interpolate2DSimplicial {
+            axis_x: 0,
+            axis_y: 1,
+            diagonal: SimplicialDiagonal::Anti,
+        },
+        CellValue::Prohibited,
+        num(40),
+        num(20),
+        CellValue::Prohibited,
+    );
+    assert_eq!(
+        evaluate_table(
+            &anti_diag,
+            &[
+                RuntimeValue::Rational(rat(3)),
+                RuntimeValue::Rational(rat(7))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(26),
+            UnitOfMeasure::Meter
+        )))
+    );
+}
+
+#[test]
+fn slice_overlap_in_1d_output_unit_none_and_percent_consistency() {
+    let mut cb = no_expr;
+
+    // 1. Перекрытие срезов в 1D (`width in [0, 50]` на x=10 и `width in [40, 100]` на x=20):
+    // на запросе `(45, 15)` обязателен Fail-Closed `TableOverlap` (нельзя интерполировать между срезами!).
+    let overlap_1d = SmartTable {
+        id: "slice_overlap_1d".to_owned(),
+        source_span: "Тест перекрытия срезов".to_owned(),
+        axes: vec![
+            TableAxis {
+                name: "width".to_owned(),
+                domain: TableDomain::RationalRange {
+                    min: rat(0),
+                    max: rat(100),
+                    inclusive_min: true,
+                    inclusive_max: true,
+                },
+                match_mode: AxisMatchMode::Range,
+                unit: None,
+            },
+            TableAxis {
+                name: "length".to_owned(),
+                domain: TableDomain::RationalRange {
+                    min: rat(10),
+                    max: rat(20),
+                    inclusive_min: true,
+                    inclusive_max: true,
+                },
+                match_mode: AxisMatchMode::Interpolate,
+                unit: None,
+            },
+        ],
+        interpolation: InterpolationMode::Interpolate1D { axis: 1 },
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![
+            TableEntry {
+                keys: vec![
+                    AxisKey::RationalRange {
+                        min: rat(0),
+                        max: rat(50),
+                        inclusive_min: true,
+                        inclusive_max: true,
+                    },
+                    AxisKey::Exact(LiteralValue::Rational(rat(10))),
+                ],
+                cell: CellValue::Value(LiteralValue::Int(100)),
+            },
+            TableEntry {
+                keys: vec![
+                    AxisKey::RationalRange {
+                        min: rat(40),
+                        max: rat(100),
+                        inclusive_min: true,
+                        inclusive_max: true,
+                    },
+                    AxisKey::Exact(LiteralValue::Rational(rat(20))),
+                ],
+                cell: CellValue::Value(LiteralValue::Int(200)),
+            },
+        ],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    assert_eq!(
+        evaluate_table(
+            &overlap_1d,
+            &[
+                RuntimeValue::Rational(rat(45)),
+                RuntimeValue::Rational(rat(15))
+            ],
+            None,
+            &mut cb,
+            0,
+        ),
+        EvalVal::Err(EvalError::TableOverlap("slice_overlap_1d".into()))
+    );
+
+    // 2. `output_unit: None` при `ScalarQuantity { Length, Meter }`: точный узел и интерполяция оба `Quantity(Meter)`!
+    let no_unit_tbl = SmartTable {
+        id: "no_output_unit".to_owned(),
+        source_span: "Тест output_unit=None".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::RationalRange {
+                min: rat(0),
+                max: rat(10),
+                inclusive_min: true,
+                inclusive_max: true,
+            },
+            match_mode: AxisMatchMode::Interpolate,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::Interpolate1D { axis: 0 },
+        output_type: PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Length,
+            canonical_unit: UnitOfMeasure::Meter,
+        },
+        output_unit: None,
+        entries: vec![
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(0)))],
+                cell: CellValue::Value(LiteralValue::Rational(rat(10))),
+            },
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(10)))],
+                cell: CellValue::Value(LiteralValue::Rational(rat(20))),
+            },
+        ],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    assert_eq!(
+        evaluate_table(
+            &no_unit_tbl,
+            &[RuntimeValue::Rational(rat(0))],
+            None,
+            &mut cb,
+            0
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(10),
+            UnitOfMeasure::Meter
+        )))
+    );
+    assert_eq!(
+        evaluate_table(
+            &no_unit_tbl,
+            &[RuntimeValue::Rational(rat(5))],
+            None,
+            &mut cb,
+            0
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+            rat(15),
+            UnitOfMeasure::Meter
+        )))
+    );
+
+    // 3. `Percent`: формула `Rational(1/2)` (= 50%) и табличный `Rational(100)` (= 100%) -> середина ровно 75%!
+    let pct_tbl = SmartTable {
+        id: "percent_interp".to_owned(),
+        source_span: "Тест процентов".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::RationalRange {
+                min: rat(0),
+                max: rat(10),
+                inclusive_min: true,
+                inclusive_max: true,
+            },
+            match_mode: AxisMatchMode::Interpolate,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::Interpolate1D { axis: 0 },
+        output_type: PropertyType::ScalarQuantity {
+            quantity: PhysicalQuantity::Dimensionless,
+            canonical_unit: UnitOfMeasure::Ratio,
+        },
+        output_unit: Some(UnitOfMeasure::Percent),
+        entries: vec![
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(0)))],
+                cell: CellValue::Formula(Expr::Literal(LiteralValue::Rational(frac(1, 2)))),
+            },
+            TableEntry {
+                keys: vec![AxisKey::Exact(LiteralValue::Rational(rat(10)))],
+                cell: CellValue::Value(LiteralValue::Rational(rat(100))),
+            },
+        ],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut eval_lit = |e: &Expr, _: usize| match e {
+        Expr::Literal(l) => EvalVal::Ok(RuntimeValue::from_literal(l)),
+        _ => EvalVal::Missing,
+    };
+    assert_eq!(
+        evaluate_table(
+            &pct_tbl,
+            &[RuntimeValue::Rational(rat(5))],
+            None,
+            &mut eval_lit,
+            0
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Quantity {
+            value: rat(75),
+            quantity: PhysicalQuantity::Dimensionless,
+            unit: UnitOfMeasure::Percent,
+        }))
+    );
+}
+
+/// Рекурсивный драйвер DAG-теста, проверяющий сквозной `EvalBudget` на ветвящихся таблицах.
+fn run_dag(
+    tbl: &SmartTable,
+    lvl: i64,
+    depth: usize,
+    budget: &mut normacore_dsl::EvalBudget,
+) -> EvalVal<TableEvalOutcome> {
+    let mut rec = |e: &Expr, d: usize, b: &mut normacore_dsl::EvalBudget| match e {
+        Expr::Literal(LiteralValue::Bool(v)) => EvalVal::Ok(RuntimeValue::Bool(*v)),
+        _ if lvl <= 0 => EvalVal::Ok(RuntimeValue::Int(1)),
+        _ => match run_dag(tbl, lvl - 1, d, b) {
+            EvalVal::Ok(TableEvalOutcome::Value(v)) => EvalVal::Ok(v),
+            EvalVal::Err(err) => EvalVal::Err(err),
+            _ => EvalVal::Missing,
+        },
+    };
+    normacore_dsl::evaluate_table_with_budget(
+        tbl,
+        &[RuntimeValue::Int(lvl)],
+        None,
+        &mut rec,
+        depth,
+        budget,
+    )
+}
+
+#[test]
+fn lazy_first_match_cumulative_err_over_missing_temp_scale_and_dag_budget() {
+    let base_tbl = SmartTable {
+        id: "mod_semantics".to_owned(),
+        source_span: "Тест семантики модификаторов".to_owned(),
+        axes: vec![TableAxis {
+            name: "x".to_owned(),
+            domain: TableDomain::IntRange { min: 1, max: 5 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::Exact(LiteralValue::Int(1))],
+            cell: CellValue::Value(LiteralValue::Int(10)),
+        }],
+        modifier_policy: ModifierPolicy::FirstMatch,
+        modifiers: vec![
+            TableModifier {
+                id: "m1".to_owned(),
+                source_note: "1".to_owned(),
+                when: Expr::Literal(LiteralValue::Int(1)),
+                op: ModifierOp::Scale(rat(2)),
+            },
+            TableModifier {
+                id: "m2".to_owned(),
+                source_note: "2".to_owned(),
+                when: Expr::Literal(LiteralValue::Int(2)),
+                op: ModifierOp::Scale(rat(5)),
+            },
+        ],
+    };
+
+    // 1. FirstMatch ленивый: (m1=true, m2=Missing) -> 20 (НЕ трогает недостижимый m2!).
+    let mut eval_t_m = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Int(1)) => EvalVal::Ok(RuntimeValue::Bool(true)),
+        _ => EvalVal::Missing,
+    };
+    assert_eq!(
+        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_t_m, 0),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(20)))
+    );
+
+    // FirstMatch: (m1=false, m2=true) -> 50.
+    let mut eval_f_t = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Int(1)) => EvalVal::Ok(RuntimeValue::Bool(false)),
+        _ => EvalVal::Ok(RuntimeValue::Bool(true)),
+    };
+    assert_eq!(
+        evaluate_table(&base_tbl, &[RuntimeValue::Int(1)], None, &mut eval_f_t, 0),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(50)))
+    );
+
+    // 2. Cumulative: m1 (`when=true`, `OverrideCell(Missing)`) + m2 (`when=true`, `OverrideCell(Err)`) -> `Err`!
+    let mut cum_err = base_tbl.clone();
+    cum_err.modifier_policy = ModifierPolicy::Cumulative;
+    cum_err.modifiers = vec![
+        TableModifier {
+            id: "ov_miss".to_owned(),
+            source_note: "1".to_owned(),
+            when: Expr::Literal(LiteralValue::Bool(true)),
+            op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(LiteralValue::Int(1)))),
+        },
+        TableModifier {
+            id: "ov_err".to_owned(),
+            source_note: "2".to_owned(),
+            when: Expr::Literal(LiteralValue::Bool(true)),
+            op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(LiteralValue::Int(2)))),
+        },
+    ];
+    let mut eval_ov = |e: &Expr, _: usize| match e {
+        Expr::Literal(LiteralValue::Bool(b)) => EvalVal::Ok(RuntimeValue::Bool(*b)),
+        Expr::Literal(LiteralValue::Int(1)) => EvalVal::Missing,
+        _ => EvalVal::Err(EvalError::DivisionByZero),
+    };
+    assert_eq!(
+        evaluate_table(&cum_err, &[RuntimeValue::Int(1)], None, &mut eval_ov, 0),
+        EvalVal::Err(EvalError::DivisionByZero)
+    );
+
+    // 3. Fail-Closed в рантайме: программная таблица с `Temperature` + `Scale` -> `InvalidTemperatureOp`,
+    // а `Scale(0)` -> `NonPositiveScale`.
+    let mut temp_rt = base_tbl.clone();
+    temp_rt.output_type = PropertyType::ScalarQuantity {
+        quantity: PhysicalQuantity::Temperature,
+        canonical_unit: UnitOfMeasure::Kelvin,
+    };
+    temp_rt.output_unit = Some(UnitOfMeasure::Celsius);
+    temp_rt.entries[0].cell = CellValue::Value(LiteralValue::Rational(rat(20)));
+    temp_rt.modifiers = vec![TableModifier {
+        id: "t_scale".to_owned(),
+        source_note: "1".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(rat(2)),
+    }];
+    let mut eval_true = |_: &Expr, _: usize| EvalVal::Ok(RuntimeValue::Bool(true));
+    assert_eq!(
+        evaluate_table(&temp_rt, &[RuntimeValue::Int(1)], None, &mut eval_true, 0),
+        EvalVal::Err(EvalError::InvalidTemperatureOp("table_modifier_scale"))
+    );
+
+    let mut zero_scale = base_tbl;
+    zero_scale.modifiers = vec![TableModifier {
+        id: "zero".to_owned(),
+        source_note: "1".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(ExactRational::zero()),
+    }];
+    assert_eq!(
+        evaluate_table(
+            &zero_scale,
+            &[RuntimeValue::Int(1)],
+            None,
+            &mut eval_true,
+            0
+        ),
+        EvalVal::Err(EvalError::NonPositiveScale)
+    );
+
+    // 4. Защита от экспоненциального DAG CPU `DoS` через сквозной `EvalBudget`:
+    // таблица ветвится на 2 рекурсивных вызова `eval_expr` на каждом уровне глубины (`2^20` без бюджета).
+    let dag_tbl = SmartTable {
+        id: "dag_dos".to_owned(),
+        source_span: "DAG DoS".to_owned(),
+        axes: vec![TableAxis {
+            name: "lvl".to_owned(),
+            domain: TableDomain::IntRange { min: 0, max: 30 },
+            match_mode: AxisMatchMode::Exact,
+            unit: None,
+        }],
+        interpolation: InterpolationMode::ExactMatch,
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: vec![TableEntry {
+            keys: vec![AxisKey::IntRange { min: 0, max: 30 }],
+            cell: CellValue::Formula(Expr::Literal(LiteralValue::Int(1))),
+        }],
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![
+            TableModifier {
+                id: "branch_a".to_owned(),
+                source_note: "a".to_owned(),
+                when: Expr::Literal(LiteralValue::Bool(true)),
+                op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(LiteralValue::Int(
+                    1,
+                )))),
+            },
+            TableModifier {
+                id: "branch_b".to_owned(),
+                source_note: "b".to_owned(),
+                when: Expr::Literal(LiteralValue::Bool(true)),
+                op: ModifierOp::OverrideCell(CellValue::Formula(Expr::Literal(LiteralValue::Int(
+                    1,
+                )))),
+            },
+        ],
+    };
+    let mut small_budget = normacore_dsl::EvalBudget::new(40);
+    assert_eq!(
+        run_dag(&dag_tbl, 20, 0, &mut small_budget),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 40 })
+    );
+}
+
+proptest! {
+    #[test]
+    fn prop_2d_exact_linear_function_reproduction(
+        a in -20i64..=20,
+        b in -20i64..=20,
+        c in -50i64..=50,
+        ux in 0i64..=10,
+        vy in 0i64..=10,
+    ) {
+        // Для любой аффинной функции f(x, y) = a*x + b*y + c все три 2D-режима обязаны
+        // воспроизводить её с нулевой погрешностью на любой точке (ux, vy) in [0, 10]^2!
+        let f = |x: i64, y: i64| CellValue::Value(LiteralValue::Rational(rat(a * x + b * y + c)));
+        let expected = rat(a * ux + b * vy + c);
+        let mut cb = no_expr;
+        for mode in [
+            InterpolationMode::Interpolate2DSimplicial {
+                axis_x: 0,
+                axis_y: 1,
+                diagonal: SimplicialDiagonal::Main,
+            },
+            InterpolationMode::Interpolate2DSimplicial {
+                axis_x: 0,
+                axis_y: 1,
+                diagonal: SimplicialDiagonal::Anti,
+            },
+            InterpolationMode::Interpolate2DBilinear {
+                axis_x: 0,
+                axis_y: 1,
+            },
+        ] {
+            let tbl = grid_2d_table(mode, f(0, 0), f(10, 0), f(0, 10), f(10, 10));
+            let res = evaluate_table(
+                &tbl,
+                &[RuntimeValue::Rational(rat(ux)), RuntimeValue::Rational(rat(vy))],
+                None,
+                &mut cb,
+                0,
+            );
+            prop_assert_eq!(
+                res,
+                EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::quantity(
+                    expected.clone(),
+                    UnitOfMeasure::Meter
+                )))
+            );
+        }
+    }
+}

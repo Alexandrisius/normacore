@@ -1,16 +1,13 @@
-//! Точная рациональная 1D/2D интерполяция и `ExactRational`-арифметика осей и диапазонов
-//! `SmartTables v3` (0 `f64`, формулы тождественны `Z3` `QF_LRA`/`QF_NRA`, инварианты I8 и I9).
+//! Точная рациональная 1D/2D интерполяция (`O(M)` 1-проход + `SipHash`) `SmartTables v3`
+//! (0 `f64`, формулы тождественны `Z3` `QF_LRA`/`QF_NRA`, инварианты I8 и I9).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use std::collections::{HashMap, HashSet};
 
-use normacore_core::{ExactRational, PhysicalQuantity, convert_exact};
+use normacore_core::ExactRational;
 
-use crate::eval::value::{EvalError as E, EvalVal as V, RuntimeValue as Rv};
-use crate::ir::{
-    AxisKey, LiteralValue as Lit, ModifierOp as Op, SimplicialDiagonal, TableAxis, TableEntry,
-};
+use crate::eval::value::{EvalError as E, EvalVal as V};
+use crate::ir::SimplicialDiagonal;
 
 /// Угол прямоугольной ячейки 2D-сетки `[x0, x1] × [y0, y1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,7 +63,45 @@ pub enum GridHit<T> {
     Interpolated(ExactRational),
 }
 
-/// Результат поиска координаты `target` в отсортированном `BTreeSet` (узел, скобка или дыра).
+/// Однопроходный трекер скобки `(exact | lo < target < hi | gap)` без `BTreeSet` и `O(M log M)`.
+#[derive(Default)]
+struct BracketTracker {
+    exact: bool,
+    lo: Option<ExactRational>,
+    hi: Option<ExactRational>,
+}
+
+impl BracketTracker {
+    /// Обновляет скобку по координате `c` относительно `target` (клон только при улучшении рекорда).
+    fn observe(&mut self, c: &ExactRational, target: &ExactRational) {
+        match c.cmp(target) {
+            Ordering::Equal => self.exact = true,
+            Ordering::Less => {
+                if self.lo.as_ref().is_none_or(|best| c > best) {
+                    self.lo = Some(c.clone());
+                }
+            }
+            Ordering::Greater => {
+                if self.hi.as_ref().is_none_or(|best| c < best) {
+                    self.hi = Some(c.clone());
+                }
+            }
+        }
+    }
+
+    /// Преобразует накопленное состояние в `AxisBracket`.
+    fn finish(self, target: &ExactRational) -> AxisBracket {
+        if self.exact {
+            AxisBracket::Exact(target.clone())
+        } else if let (Some(a), Some(b)) = (self.lo, self.hi) {
+            AxisBracket::Between(a, b)
+        } else {
+            AxisBracket::Gap
+        }
+    }
+}
+
+/// Результат однопроходного поиска координаты `target` (узел, скобка или дыра).
 enum AxisBracket {
     Exact(ExactRational),
     Between(ExactRational, ExactRational),
@@ -176,7 +211,7 @@ where
     if has_missing { V::Missing } else { V::Ok(acc) }
 }
 
-/// Собирает 1D-срез с проверкой дублей (`TableOverlap`) и вычисляет точку `x`.
+/// Однопроходно проверяет дубли (`TableOverlap`) и вычисляет 1D-точку `x` за $O(M)$.
 #[must_use]
 pub fn eval_1d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
     table_id: &str,
@@ -184,28 +219,39 @@ pub fn eval_1d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
     entries: impl IntoIterator<Item = Result<(ExactRational, T), E>>,
     eval_num: F,
 ) -> V<GridHit<T>> {
-    let mut nodes = BTreeMap::new();
+    let mut seen: HashSet<ExactRational> = HashSet::new();
+    let mut exact: Option<T> = None;
+    let mut lo: Option<(ExactRational, T)> = None;
+    let mut hi: Option<(ExactRational, T)> = None;
     for item in entries {
         let (coord, val) = match item {
             Ok(p) => p,
             Err(e) => return V::Err(e),
         };
-        if nodes.insert(coord, val).is_some() {
+        match coord.cmp(x) {
+            Ordering::Equal => exact = Some(val),
+            Ordering::Less if lo.as_ref().is_none_or(|(b, _)| coord > *b) => {
+                lo = Some((coord.clone(), val));
+            }
+            Ordering::Greater if hi.as_ref().is_none_or(|(b, _)| coord < *b) => {
+                hi = Some((coord.clone(), val));
+            }
+            Ordering::Less | Ordering::Greater => {}
+        }
+        if !seen.insert(coord) {
             return V::Err(E::TableOverlap(table_id.to_owned()));
         }
     }
-    if let Some(&exact) = nodes.get(x) {
-        return V::Ok(GridHit::Exact(exact));
+    if let Some(hit) = exact {
+        return V::Ok(GridHit::Exact(hit));
     }
-    let lo = nodes.range(..x).next_back();
-    let hi = nodes.range((Bound::Excluded(x), Bound::Unbounded)).next();
-    let (Some((x0, &v0)), Some((x1, &v1))) = (lo, hi) else {
+    let (Some((x0, v0)), Some((x1, v1))) = (lo, hi) else {
         return V::Err(E::TableGap(table_id.to_owned()));
     };
-    eval_1d_pair(x, x0, x1, (Some(v0), Some(v1)), table_id, eval_num).map(GridHit::Interpolated)
+    eval_1d_pair(x, &x0, &x1, (Some(v0), Some(v1)), table_id, eval_num).map(GridHit::Interpolated)
 }
 
-/// Собирает 2D-сетку с проверкой дублей (`TableOverlap`) и вычисляет точку `(x, y)`.
+/// Однопроходно строит `SipHash`-сетку с проверкой дублей и вычисляет 2D-точку `(x, y)` за $O(M)$.
 #[must_use]
 pub fn eval_2d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
     table_id: &str,
@@ -216,29 +262,30 @@ pub fn eval_2d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
 ) -> V<GridHit<T>> {
     use AxisBracket as B;
     use GridCorner as C;
-    let (mut xs, mut ys, mut cells) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+    let (x, y) = target_xy;
+    let (mut bx, mut by) = (BracketTracker::default(), BracketTracker::default());
+    let mut cells: HashMap<(ExactRational, ExactRational), T> = HashMap::new();
     for item in entries {
         let ((cx, cy), val) = match item {
             Ok(p) => p,
             Err(e) => return V::Err(e),
         };
-        xs.insert(cx.clone());
-        ys.insert(cy.clone());
+        bx.observe(&cx, x);
+        by.observe(&cy, y);
         if cells.insert((cx, cy), val).is_some() {
             return V::Err(E::TableOverlap(table_id.to_owned()));
         }
     }
-    let (x, y) = target_xy;
     let gap = || V::Err(E::TableGap(table_id.to_owned()));
-    let at = |cx: &ExactRational, cy: &ExactRational| cells.get(&(cx.clone(), cy.clone())).copied();
-    match (bracket_set(&xs, x), bracket_set(&ys, y)) {
+    let at = |kx: &ExactRational, ky: &ExactRational| cells.get(&(kx.clone(), ky.clone())).copied();
+    match (bx.finish(x), by.finish(y)) {
         (B::Gap, _) | (_, B::Gap) => gap(),
-        (B::Exact(xk), B::Exact(ym)) => at(&xk, &ym).map_or_else(gap, |v| V::Ok(GridHit::Exact(v))),
-        (B::Between(x0, x1), B::Exact(ym)) => eval_1d_pair(
+        (B::Exact(xk), B::Exact(yk)) => at(&xk, &yk).map_or_else(gap, |c| V::Ok(GridHit::Exact(c))),
+        (B::Between(x0, x1), B::Exact(yk)) => eval_1d_pair(
             x,
             &x0,
             &x1,
-            (at(&x0, &ym), at(&x1, &ym)),
+            (at(&x0, &yk), at(&x1, &yk)),
             table_id,
             eval_num,
         )
@@ -275,21 +322,6 @@ pub fn eval_2d_slice<T: Copy, F: FnMut(T) -> V<ExactRational>>(
     }
 }
 
-/// Ищет точный узел или ближайшую скобку `lo < target < hi` в `BTreeSet` за $O(\log N)$.
-fn bracket_set(coords: &BTreeSet<ExactRational>, target: &ExactRational) -> AxisBracket {
-    if coords.contains(target) {
-        return AxisBracket::Exact(target.clone());
-    }
-    let lo = coords.range(..target).next_back();
-    let hi = coords
-        .range((Bound::Excluded(target), Bound::Unbounded))
-        .next();
-    match (lo, hi) {
-        (Some(a), Some(b)) => AxisBracket::Between(a.clone(), b.clone()),
-        _ => AxisBracket::Gap,
-    }
-}
-
 /// Вычисляет 1D-интерполяцию по паре соседних узлов в алгебре `K_3 + Err`.
 fn eval_1d_pair<T, F: FnMut(T) -> V<ExactRational>>(
     coord: &ExactRational,
@@ -299,179 +331,14 @@ fn eval_1d_pair<T, F: FnMut(T) -> V<ExactRational>>(
     table_id: &str,
     mut eval_num: F,
 ) -> V<ExactRational> {
-    let (Some(left_v), Some(right_v)) = pair else {
+    let (Some(n0), Some(n1)) = pair else {
         return V::Err(E::TableGap(table_id.to_owned()));
     };
-    match (eval_num(left_v), eval_num(right_v)) {
+    match (eval_num(n0), eval_num(n1)) {
         (V::Err(e), _) | (_, V::Err(e)) => V::Err(e),
         (V::Missing, _) | (_, V::Missing) => V::Missing,
-        (V::Ok(a), V::Ok(b)) => interpolate_1d(coord, c0, c1, &a, &b).map_or_else(V::Err, V::Ok),
-    }
-}
-
-/// Переводит числовой `RuntimeValue` в `ExactRational` в единице оси `axis.unit`.
-pub(crate) fn axis_arg_to_rational(arg: &Rv, axis: &TableAxis) -> Result<ExactRational, E> {
-    if let Some(target) = axis.unit {
-        return arg.convert_to_unit(target);
-    }
-    match arg {
-        Rv::Rational(v) => Ok(v.clone()),
-        Rv::Int(n) => Ok(ExactRational::from_i64(*n)),
-        Rv::Quantity {
-            value,
-            quantity,
-            unit,
-        } if is_dimless_or_count(*quantity) => Ok(unit.to_canonical_affine().to_canonical(value)),
-        other => Err(type_err("table_domain_rational", format!("{other:?}"))),
-    }
-}
-
-/// Извлекает целое `i64` для `IntRange`; `Ok(None)` означает целое вне диапазона `i64`.
-pub(crate) fn axis_arg_to_int(arg: &Rv, axis: &TableAxis) -> Result<Option<i64>, E> {
-    let rat = match arg {
-        Rv::Int(n) => return Ok(Some(*n)),
-        Rv::Rational(r) => r.clone(),
-        Rv::Quantity {
-            value,
-            quantity: PhysicalQuantity::Dimensionless | PhysicalQuantity::Count,
-            unit,
-        } => match axis.unit {
-            Some(target) => arg.convert_to_unit(target)?,
-            None => unit.to_canonical_affine().to_canonical(value),
-        },
-        other => return Err(type_err("table_domain_int", format!("{other:?}"))),
-    };
-    if !rat.is_integer() {
-        return Err(type_err("table_domain_int", format!("нецелое: {rat:?}")));
-    }
-    Ok(to_i64_if_fits(&rat))
-}
-
-/// Извлекает координату узла сетки `ExactRational` из `entry.keys[idx]`.
-pub(crate) fn entry_axis_coord(
-    entry: &TableEntry,
-    idx: usize,
-    axis: &TableAxis,
-) -> Result<ExactRational, E> {
-    let Some(AxisKey::Exact(lit)) = entry.keys.get(idx) else {
-        return Err(type_err(
-            "interp_axis_key",
-            format!("не ключ узла на {}", axis.name),
-        ));
-    };
-    key_lit_to_rational(lit, axis)
-}
-
-/// Извлекает числовое значение литерала ключа в единице `axis.unit`.
-pub(crate) fn key_lit_to_rational(lit: &Lit, axis: &TableAxis) -> Result<ExactRational, E> {
-    match lit {
-        Lit::Rational(v) => Ok(v.clone()),
-        Lit::Int(n) => Ok(ExactRational::from_i64(*n)),
-        Lit::Quantity {
-            value,
-            quantity,
-            unit,
-        } => match axis.unit {
-            Some(target) => Ok(convert_exact(value, *unit, target)?),
-            None if is_dimless_or_count(*quantity) => {
-                Ok(unit.to_canonical_affine().to_canonical(value))
-            }
-            None => Err(type_err(
-                "axis_key_rational",
-                format!("{quantity:?} без единицы оси"),
-            )),
-        },
-        other => Err(type_err("axis_key_rational", format!("{other:?}"))),
-    }
-}
-
-/// Применяет `Scale`/`Add`/`Clamp` к одному `ExactRational`.
-pub(crate) fn apply_rational_modifier(
-    id: &str,
-    v: &ExactRational,
-    op: &Op,
-) -> Result<ExactRational, E> {
-    match op {
-        Op::Scale(k) => Ok(v * k),
-        Op::Add(d) => Ok(v + d),
-        Op::Clamp { min, max } => {
-            if let (Some(lo), Some(hi)) = (min, max)
-                && lo > hi
-            {
-                return Err(E::EmptyClampedRange(id.to_owned()));
-            }
-            let out = min
-                .as_ref()
-                .map_or_else(|| v.clone(), |lo| v.clone().max(lo.clone()));
-            Ok(max
-                .as_ref()
-                .map_or_else(|| out.clone(), |hi| out.clone().min(hi.clone())))
+        (V::Ok(z0), V::Ok(z1)) => {
+            interpolate_1d(coord, c0, c1, &z0, &z1).map_or_else(V::Err, V::Ok)
         }
-        Op::OverrideCell(_) => Ok(v.clone()),
     }
-}
-
-/// Применяет `Scale`/`Add`/`Clamp` к границам диапазона `[min_w, max_w]`.
-pub(crate) fn apply_range_modifier(
-    id: &str,
-    min_w: ExactRational,
-    max_w: ExactRational,
-    op: &Op,
-) -> Result<(ExactRational, ExactRational), E> {
-    match op {
-        Op::Scale(k) => {
-            let (a, b) = (&min_w * k, &max_w * k);
-            Ok(if a <= b { (a, b) } else { (b, a) })
-        }
-        Op::Add(d) => Ok((&min_w + d, &max_w + d)),
-        Op::Clamp { min, max } => {
-            let lo = if let Some(c) = min {
-                min_w.max(c.clone())
-            } else {
-                min_w
-            };
-            let hi = if let Some(c) = max {
-                max_w.min(c.clone())
-            } else {
-                max_w
-            };
-            if lo > hi {
-                return Err(E::EmptyClampedRange(id.to_owned()));
-            }
-            Ok((lo, hi))
-        }
-        Op::OverrideCell(_) => Ok((min_w, max_w)),
-    }
-}
-
-/// Сужает целое `ExactRational` в `i64`, если `den == 1` и значение помещается в `i64`.
-pub(crate) fn to_i64_if_fits(r: &ExactRational) -> Option<i64> {
-    let (num, 1) = r.as_small_parts()? else {
-        return None;
-    };
-    i64::try_from(num).ok()
-}
-
-/// Проверяет попадание `val` в рациональный интервал с учётом строгости границ.
-pub(crate) fn in_rational_range(
-    val: &ExactRational,
-    min: &ExactRational,
-    max: &ExactRational,
-    inc_min: bool,
-    inc_max: bool,
-) -> bool {
-    (if inc_min { val >= min } else { val > min }) && (if inc_max { val <= max } else { val < max })
-}
-
-/// Проверяет, является ли размерность безразмерной, уклоном или счётным количеством.
-pub(crate) const fn is_dimless_or_count(q: PhysicalQuantity) -> bool {
-    matches!(
-        q,
-        PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope | PhysicalQuantity::Count
-    )
-}
-
-/// Формирует `EvalError::TypeMismatch`.
-pub(crate) const fn type_err(op: &'static str, details: String) -> E {
-    E::TypeMismatch { op, details }
 }

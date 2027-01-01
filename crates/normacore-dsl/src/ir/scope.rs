@@ -1,13 +1,19 @@
 //! Регуляторные области, иерархия `Scope Inheritance` и селекторы `RuleSelector`.
 
+use std::collections::HashSet;
+
 use normacore_core::{
-    Jurisdiction, LifecycleScope, NormDate, OntologyGraph, OntologyScope, PropId,
+    Jurisdiction, LifecycleScope, NormDate, OntologyGraph, OntologyScope, PhysicalQuantity, PropId,
+    PropertyType, convert_exact,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::rule::DerivedPropertyDef;
-use crate::ir::types::{LiteralValue, MandatoryLevel};
+use crate::ir::types::{
+    IrValidationError, LiteralValue, MAX_IN_SET_ITEMS, MAX_META_LIST_ITEMS,
+    MAX_SELECTOR_PREDICATES, MandatoryLevel, check_limit, validate_ontology_scope,
+};
 
 /// Полная регуляторная область применимости правила (юрисдикция, статус, жизненный цикл, даты).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -25,6 +31,23 @@ pub struct RegulatoryScope {
 }
 
 impl RegulatoryScope {
+    /// Проверяет структурные инварианты регуляторной области (`effective_from <= effective_until`).
+    pub fn validate(&self) -> Result<(), IrValidationError> {
+        check_limit(
+            "lifecycle_scope",
+            self.lifecycle_scope.len(),
+            MAX_META_LIST_ITEMS,
+        )?;
+        if let (Some(from), Some(until)) = (self.effective_from, self.effective_until)
+            && from > until
+        {
+            return Err(IrValidationError::InvalidScope(
+                "effective_from не может быть позже effective_until",
+            ));
+        }
+        Ok(())
+    }
+
     /// Проверяет применимость регуляторной области к проекту (юрисдикция, цикл и дата среза).
     #[must_use]
     pub fn matches_project(
@@ -214,6 +237,134 @@ impl SelectorPredicate {
             | Self::PropBool { prop, .. } => *prop,
         }
     }
+
+    /// Проверяет лимиты и валидность литералов/границ предиката селектора.
+    pub fn validate(&self) -> Result<(), IrValidationError> {
+        match self {
+            Self::PropEq { value, .. }
+            | Self::PropNeq { value, .. }
+            | Self::PropCmp { value, .. } => value.validate(),
+            Self::PropRange {
+                min,
+                max,
+                inclusive_min,
+                inclusive_max,
+                ..
+            } => {
+                min.validate()?;
+                max.validate()?;
+                validate_literal_range(min, max, *inclusive_min, *inclusive_max)
+            }
+            Self::PropIn { values, .. } => {
+                check_limit("selector_prop_in", values.len(), MAX_IN_SET_ITEMS)?;
+                for lit in values {
+                    lit.validate()?;
+                }
+                Ok(())
+            }
+            Self::PropBool { .. } => Ok(()),
+        }
+    }
+
+    /// Проверяет, безопасно ли индексировать данный предикат по типу свойства `value_type` в CSC.
+    fn is_sound_for_type(&self, value_type: &PropertyType) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        match self {
+            Self::PropBool { .. } => matches!(value_type, PropertyType::ScalarBool),
+            Self::PropEq { value, .. } | Self::PropNeq { value, .. } => {
+                literal_matches_csc_type(value, value_type, false)
+            }
+            Self::PropCmp { value, .. } => literal_matches_csc_type(value, value_type, true),
+            Self::PropRange { min, max, .. } => {
+                literal_matches_csc_type(min, value_type, true)
+                    && literal_matches_csc_type(max, value_type, true)
+            }
+            Self::PropIn { values, .. } => values
+                .iter()
+                .all(|lit| literal_matches_csc_type(lit, value_type, false)),
+        }
+    }
+}
+
+/// Проверяет упорядоченность и совместимость границ `SelectorPredicate::PropRange`.
+fn validate_literal_range(
+    min: &LiteralValue,
+    max: &LiteralValue,
+    inc_min: bool,
+    inc_max: bool,
+) -> Result<(), IrValidationError> {
+    let ord = match (min, max) {
+        (LiteralValue::Int(a), LiteralValue::Int(b)) => Some(a.cmp(b)),
+        (LiteralValue::Rational(a), LiteralValue::Rational(b)) => Some(a.cmp(b)),
+        (LiteralValue::Date(a), LiteralValue::Date(b)) => Some(a.cmp(b)),
+        (
+            LiteralValue::Quantity {
+                value: a,
+                quantity: qa,
+                unit: ua,
+            },
+            LiteralValue::Quantity {
+                value: b,
+                quantity: qb,
+                unit: ub,
+            },
+        ) if qty_compat(*qa, *qb) => {
+            let c = qa.canonical_unit();
+            let ca = convert_exact(a, *ua, c).map_err(|_| IrValidationError::InvalidRangeBounds)?;
+            let cb = convert_exact(b, *ub, c).map_err(|_| IrValidationError::InvalidRangeBounds)?;
+            Some(ca.cmp(&cb))
+        }
+        _ => None,
+    };
+    match ord {
+        Some(std::cmp::Ordering::Greater) => Err(IrValidationError::InvalidRangeBounds),
+        Some(std::cmp::Ordering::Equal) if !inc_min || !inc_max => {
+            Err(IrValidationError::InvalidRangeBounds)
+        }
+        Some(_) => Ok(()),
+        None => Err(IrValidationError::InvalidScope(
+            "границы PropRange должны быть совместимыми упорядоченными литералами",
+        )),
+    }
+}
+
+/// Проверяет совместимость двух физических размерностей (`Dimensionless` <-> `Slope`).
+const fn qty_compat(a: PhysicalQuantity, b: PhysicalQuantity) -> bool {
+    matches!(
+        (a, b),
+        (PhysicalQuantity::Dimensionless, PhysicalQuantity::Slope)
+            | (PhysicalQuantity::Slope, PhysicalQuantity::Dimensionless)
+    ) || (a as u8 == b as u8)
+}
+
+/// Проверяет, принадлежит ли `ty` индексируемому скалярному типу CSC и совместим ли с `lit`.
+fn literal_matches_csc_type(lit: &LiteralValue, ty: &PropertyType, ordered: bool) -> bool {
+    match (ty, lit) {
+        (
+            PropertyType::ScalarQuantity { quantity: tq, .. },
+            LiteralValue::Quantity {
+                quantity: lq, unit, ..
+            },
+        ) => unit.is_compatible_with(*lq) && qty_compat(*tq, *lq),
+        (
+            PropertyType::ScalarQuantity {
+                quantity:
+                    PhysicalQuantity::Dimensionless | PhysicalQuantity::Slope | PhysicalQuantity::Count,
+                ..
+            }
+            | PropertyType::ScalarInt,
+            LiteralValue::Rational(_) | LiteralValue::Int(_),
+        )
+        | (PropertyType::ScalarDate, LiteralValue::Date(_)) => true,
+        (PropertyType::ScalarBool, LiteralValue::Bool(_))
+        | (PropertyType::ScalarString, LiteralValue::String(_))
+        | (PropertyType::ScalarEnum { .. }, LiteralValue::Enum(_) | LiteralValue::String(_)) => {
+            !ordered
+        }
+        _ => false,
+    }
 }
 
 /// Индексированный селектор правила для быстрого отбора кандидатов на мега-BIM.
@@ -230,14 +381,47 @@ pub struct RuleSelector {
 }
 
 impl RuleSelector {
+    /// Проверяет структурные инварианты и `DoS`-лимиты селектора правила.
+    pub fn validate(&self) -> Result<(), IrValidationError> {
+        self.regulatory_scope.validate()?;
+        if let Some(fs) = &self.facility_scope {
+            validate_ontology_scope(fs)?;
+        }
+        validate_ontology_scope(&self.subject_scope)?;
+        check_limit(
+            "selector_context_predicates",
+            self.context_predicates.len(),
+            MAX_SELECTOR_PREDICATES,
+        )?;
+        for pred in &self.context_predicates {
+            pred.validate()?;
+        }
+        Ok(())
+    }
+
     /// Проверяет, безопасны ли все `context_predicates` для раннего bitmap-pushdown в `engine`:
-    /// каждое свойство должно существовать в `graph` и не быть вычисляемым (`DerivedProperty`).
+    /// каждое свойство существует в `graph`, не является `DerivedProperty`, а тип и оператор
+    /// предиката звучно совместимы с CSC-индексом (без проглатывания ошибок типов `Err`).
     #[must_use]
     pub fn is_pushdown_safe(&self, graph: &OntologyGraph, derived: &[DerivedPropertyDef]) -> bool {
+        let derived_set: HashSet<PropId> = derived.iter().map(|d| d.prop_id).collect();
+        self.is_pushdown_safe_with_set(graph, &derived_set)
+    }
+
+    /// Быстрая $O(P)$ версия `is_pushdown_safe` с предвычисленным множеством `derived_ids`.
+    #[must_use]
+    #[allow(clippy::implicit_hasher)]
+    pub fn is_pushdown_safe_with_set(
+        &self,
+        graph: &OntologyGraph,
+        derived_ids: &HashSet<PropId>,
+    ) -> bool {
         self.context_predicates.iter().all(|pred| {
             let pid = pred.prop_id();
-            graph.property(pid).is_some_and(|def| !def.is_derived)
-                && !derived.iter().any(|d| d.prop_id == pid)
+            !derived_ids.contains(&pid)
+                && graph
+                    .property(pid)
+                    .is_some_and(|def| !def.is_derived && pred.is_sound_for_type(&def.value_type))
         })
     }
 }

@@ -339,7 +339,6 @@ version = "0.1.0"
 dependencies = [
  "normacore-core",
  "proptest",
- "roaring",
  "schemars",
  "serde",
  "serde_json",

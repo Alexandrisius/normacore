@@ -284,10 +284,7 @@ fn package_validation_checks_version_duplicates_and_roundtrips() {
     });
     assert!(matches!(
         bad_layer.validate_ir(),
-        Err(IrValidationError::CollectionLimitExceeded {
-            kind: "derived_layer",
-            ..
-        })
+        Err(IrValidationError::InvalidDerivedLayer { .. })
     ));
 }
 
@@ -443,4 +440,193 @@ proptest! {
             prop_assert_eq!(eval_or(a.clone(), b.clone()), eval_or(b.clone(), a.clone()));
         }
     }
+}
+
+#[test]
+fn validation_catches_selector_dos_layer0_orphan_interp_temp_scale_and_roles() {
+    let mut pkg = sample_package();
+
+    // 1. `RuleSelector` с несовместимой единицей СИ в `PropEq` отклоняется при десериализации.
+    pkg.rules[0]
+        .selector
+        .context_predicates
+        .push(SelectorPredicate::PropEq {
+            prop: PropId(1),
+            value: LiteralValue::Quantity {
+                value: ExactRational::from_i64(5),
+                quantity: PhysicalQuantity::Length,
+                unit: UnitOfMeasure::Second,
+            },
+        });
+    assert!(matches!(
+        pkg.validate_ir(),
+        Err(IrValidationError::IncompatibleLiteralUnit { .. })
+    ));
+    let bad_sel_json = serde_json::to_string(&pkg).expect("json");
+    assert!(serde_json::from_str::<RulePackageIr>(&bad_sel_json).is_err());
+
+    // 2. `PropIn` > `MAX_IN_SET_ITEMS` отклоняется.
+    let mut pkg_in = sample_package();
+    pkg_in.rules[0]
+        .selector
+        .context_predicates
+        .push(SelectorPredicate::PropIn {
+            prop: PropId(1),
+            values: vec![LiteralValue::Int(1); MAX_IN_SET_ITEMS + 1],
+        });
+    assert!(matches!(
+        pkg_in.validate_ir(),
+        Err(IrValidationError::CollectionLimitExceeded {
+            kind: "selector_prop_in",
+            ..
+        })
+    ));
+
+    // 3. `DerivedPropertyDef.layer == 0` отклоняется (слои строго `1..=MAX_DERIVED_LAYERS`).
+    let mut pkg_l0 = sample_package();
+    pkg_l0.derived_properties.push(DerivedPropertyDef {
+        prop_id: PropId(10),
+        owner_scope: OntologyScope::for_class(ClassId(1)),
+        layer: 0,
+        depends_on: vec![],
+        expr: Expr::Literal(LiteralValue::Int(1)),
+        source_span: "test".to_owned(),
+    });
+    assert!(matches!(
+        pkg_l0.validate_ir(),
+        Err(IrValidationError::InvalidDerivedLayer { layer: 0, .. })
+    ));
+
+    // 4. `RuleBody::TableCheck.args` > `MAX_TABLE_AXES` отклоняется.
+    let mut pkg_tc = sample_package();
+    pkg_tc.rules[0].body = normacore_dsl::RuleBody::TableCheck {
+        table_id: "t1".to_owned(),
+        args: vec![Expr::Literal(LiteralValue::Int(1)); MAX_TABLE_AXES + 1],
+        target_expr: Expr::Literal(LiteralValue::Int(1)),
+        cmp: normacore_dsl::TableCmpOp::Le,
+        alternatives: AlternativeCompliance::default(),
+    };
+    assert!(matches!(
+        pkg_tc.validate_ir(),
+        Err(IrValidationError::CollectionLimitExceeded {
+            kind: "table_check_args",
+            ..
+        })
+    ));
+
+    // 5. Осиротевшая ось `Interpolate`, `Ontology` с ролями, `Temperature + Scale` и несовместимый `Cell::Range.unit`.
+    let mut orphan = sample_table();
+    orphan.axes[0].match_mode = AxisMatchMode::Interpolate;
+    assert!(matches!(
+        orphan.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut ont_roles = sample_table();
+    let mut bad_scope = OntologyScope::for_class(ClassId(1));
+    bad_scope.required_roles.push(normacore_core::RoleId(1));
+    ont_roles.axes[0].domain = TableDomain::Ontology(bad_scope);
+    assert!(matches!(
+        ont_roles.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut temp_scale = sample_table();
+    temp_scale.output_type = PropertyType::ScalarQuantity {
+        quantity: PhysicalQuantity::Temperature,
+        canonical_unit: UnitOfMeasure::Kelvin,
+    };
+    temp_scale.output_unit = Some(UnitOfMeasure::Celsius);
+    temp_scale.modifiers.push(TableModifier {
+        id: "bad_temp_scale".to_owned(),
+        source_note: "прим.".to_owned(),
+        when: Expr::Literal(LiteralValue::Bool(true)),
+        op: ModifierOp::Scale(ExactRational::from_i64(2)),
+    });
+    assert!(matches!(
+        temp_scale.validate(),
+        Err(IrValidationError::InvalidTable { .. })
+    ));
+
+    let mut bad_range_cell = sample_table();
+    bad_range_cell.output_type = PropertyType::Range {
+        quantity: PhysicalQuantity::Length,
+        canonical_unit: UnitOfMeasure::Meter,
+    };
+    bad_range_cell.entries[0].cell = CellValue::Range {
+        min: ExactRational::from_i64(1),
+        max: ExactRational::from_i64(2),
+        unit: Some(UnitOfMeasure::Second),
+    };
+    assert!(matches!(
+        bad_range_cell.validate(),
+        Err(IrValidationError::IncompatibleLiteralUnit { .. })
+    ));
+
+    // 6. `from_json_slice_bounded` отклоняет буфер > `MAX_SOURCE_BYTES`.
+    let oversized = vec![b' '; normacore_dsl::MAX_SOURCE_BYTES + 1];
+    assert!(matches!(
+        RulePackageIr::from_json_slice_bounded(&oversized),
+        Err(IrValidationError::SourceTooLarge { .. })
+    ));
+
+    // 7. Итеративный `Drop` глубокого `Expr` (10 000 уровней) освобождается без stack overflow!
+    let mut deep_drop = Expr::Literal(LiteralValue::Bool(true));
+    for _ in 0..10_000 {
+        deep_drop = Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(deep_drop),
+        };
+    }
+    drop(deep_drop);
+}
+
+#[test]
+fn pushdown_safety_rejects_mismatched_units_and_non_ordered_types() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall = graph
+        .root_class_id(normacore_core::UpperRootKind::Wall)
+        .expect("Wall");
+    let fire_prop = graph
+        .add_property(
+            "wall_fire_rating",
+            "Огнестойкость стены",
+            PropertyType::FireRating,
+            None,
+            normacore_core::JurisdictionProfile::Global,
+            Some(wall),
+        )
+        .expect("prop");
+    let area_id = graph.standard_props().expect("std").area;
+
+    let reg = sample_package().document_scope.regulatory;
+    // Несовместимая единица `area >= 5 s` -> НЕ безопасно для pushdown (в VM даст Err)!
+    let bad_unit_sel = RuleSelector {
+        facility_scope: None,
+        subject_scope: OntologyScope::for_class(wall),
+        regulatory_scope: reg.clone(),
+        context_predicates: vec![SelectorPredicate::PropCmp {
+            prop: area_id,
+            op: SelectorCmpOp::Ge,
+            value: LiteralValue::Quantity {
+                value: ExactRational::from_i64(5),
+                quantity: PhysicalQuantity::Time,
+                unit: UnitOfMeasure::Second,
+            },
+        }],
+    };
+    assert!(!bad_unit_sel.is_pushdown_safe(&graph, &[]));
+
+    // Порядковое сравнение по `FireRating` -> НЕ безопасно для pushdown!
+    let bad_ord_sel = RuleSelector {
+        facility_scope: None,
+        subject_scope: OntologyScope::for_class(wall),
+        regulatory_scope: reg,
+        context_predicates: vec![SelectorPredicate::PropCmp {
+            prop: fire_prop,
+            op: SelectorCmpOp::Ge,
+            value: LiteralValue::Int(60),
+        }],
+    };
+    assert!(!bad_ord_sel.is_pushdown_safe(&graph, &[]));
 }

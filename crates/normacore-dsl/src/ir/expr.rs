@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::ir::expr_raw::RawExpr;
 use crate::ir::types::{
     AggregationScope, IrValidationError, LiteralValue, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    MAX_IN_SET_ITEMS, MAX_TABLE_AXES, ProjectContextField, SiteContextField, SpatialLocality,
-    SpatialPredicateKind,
+    MAX_IN_SET_ITEMS, MAX_SPATIAL_PARAMS, MAX_TABLE_AXES, ProjectContextField, SiteContextField,
+    SpatialLocality, SpatialPredicateKind, check_limit, validate_ontology_scope,
 };
 
 /// Унарный оператор выражения `Core IR`.
@@ -212,6 +212,32 @@ pub enum Expr {
     },
 }
 
+/// Проверяет общие инварианты заголовка `Aggregate` (используется и в `RawExpr`, и в `Expr`).
+pub(crate) fn validate_aggregate_header(
+    op: AggregateOp,
+    var: &str,
+    target_scope: &OntologyScope,
+    group_by: Option<PropId>,
+    has_body: bool,
+) -> Result<(), IrValidationError> {
+    if var.trim().is_empty() {
+        return Err(IrValidationError::EmptyIdentifier {
+            kind: "aggregate.var",
+        });
+    }
+    if group_by.is_some() && !matches!(op, AggregateOp::All | AggregateOp::Any) {
+        return Err(IrValidationError::InvalidExpr(
+            "group_by поддерживается только для логических агрегатов All/Any",
+        ));
+    }
+    if !has_body && op != AggregateOp::Count {
+        return Err(IrValidationError::InvalidExpr(
+            "агрегат (кроме Count) обязан иметь выражение body",
+        ));
+    }
+    validate_ontology_scope(target_scope)
+}
+
 impl Expr {
     /// Итеративно проверяет программно построенное выражение на все `DoS`-лимиты и инварианты.
     pub fn validate(&self) -> Result<(), IrValidationError> {
@@ -258,31 +284,28 @@ impl Expr {
                     stack.push((expr, next));
                 }
                 Self::InSet { expr, values } => {
-                    if values.len() > MAX_IN_SET_ITEMS {
-                        return Err(IrValidationError::CollectionLimitExceeded {
-                            kind: "in_set",
-                            actual: values.len(),
-                            max: MAX_IN_SET_ITEMS,
-                        });
-                    }
+                    check_limit("in_set", values.len(), MAX_IN_SET_ITEMS)?;
                     for lit in values {
                         lit.validate()?;
                     }
                     stack.push((expr, next));
                 }
                 Self::TableLookup { args, .. } => {
-                    if args.len() > MAX_TABLE_AXES {
-                        return Err(IrValidationError::CollectionLimitExceeded {
-                            kind: "table_lookup_args",
-                            actual: args.len(),
-                            max: MAX_TABLE_AXES,
-                        });
-                    }
+                    check_limit("table_lookup_args", args.len(), MAX_TABLE_AXES)?;
                     for arg in args.iter().rev() {
                         stack.push((arg, next));
                     }
                 }
-                Self::Aggregate { filter, body, .. } => {
+                Self::Aggregate {
+                    op,
+                    var,
+                    target_scope,
+                    group_by,
+                    filter,
+                    body,
+                    ..
+                } => {
+                    validate_aggregate_header(*op, var, target_scope, *group_by, body.is_some())?;
                     if let Some(b) = body {
                         stack.push((b, next));
                     }
@@ -290,7 +313,15 @@ impl Expr {
                         stack.push((f, next));
                     }
                 }
-                Self::SpatialCall { params, .. } => {
+                Self::SpatialCall {
+                    target_scope,
+                    params,
+                    ..
+                } => {
+                    check_limit("spatial_call_params", params.len(), MAX_SPATIAL_PARAMS)?;
+                    if let Some(sc) = target_scope {
+                        validate_ontology_scope(sc)?;
+                    }
                     for (_, p) in params.iter().rev() {
                         stack.push((p, next));
                     }
@@ -306,5 +337,45 @@ impl Expr {
             }
         }
         Ok(())
+    }
+}
+
+/// Итеративный `Drop` для `Expr` (защита от stack overflow при освобождении глубоких деревьев).
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_expr_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_expr_children(&mut node, &mut stack);
+        }
+    }
+}
+
+/// Переносит дочерние узлы `Expr` в стек освобождения, заменяя их лёгким `SelfClass`.
+fn drain_expr_children(node: &mut Expr, stack: &mut Vec<Expr>) {
+    let take_box = |b: &mut Box<Expr>| std::mem::replace(b.as_mut(), Expr::SelfClass);
+    match node {
+        Expr::Unary { expr, .. } | Expr::Round { expr, .. } | Expr::InSet { expr, .. } => {
+            stack.push(take_box(expr));
+        }
+        Expr::Binary { left, right, .. } => stack.extend([take_box(left), take_box(right)]),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            stack.extend([take_box(cond), take_box(then_branch), take_box(else_branch)]);
+        }
+        Expr::InRange { expr, min, max, .. } => {
+            stack.extend([take_box(expr), take_box(min), take_box(max)]);
+        }
+        Expr::TableLookup { args, .. } => stack.extend(std::mem::take(args)),
+        Expr::Aggregate { filter, body, .. } => {
+            stack.extend(filter.take().into_iter().chain(body.take()).map(|b| *b));
+        }
+        Expr::SpatialCall { params, .. } => {
+            stack.extend(std::mem::take(params).into_iter().map(|(_, e)| e));
+        }
+        _ => {}
     }
 }

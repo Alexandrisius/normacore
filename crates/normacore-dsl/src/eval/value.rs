@@ -81,6 +81,23 @@ pub enum EvalError {
         /// Предельно допустимая глубина.
         max: usize,
     },
+    /// Превышен суммарный бюджет шагов вычисления (защита от экспоненциального DAG CPU `DoS`).
+    #[error("превышен бюджет шагов вычисления (лимит {limit})")]
+    EvalBudgetExceeded {
+        /// Максимальное число шагов в бюджете.
+        limit: usize,
+    },
+    /// Коэффициент масштабирования `Scale` в рантайме оказался неположительным (`Fail-Closed`).
+    #[error("коэффициент модификатора Scale обязан быть строго положительным")]
+    NonPositiveScale,
+    /// Некорректные границы интервала (`min > max`) в рантайме (`Fail-Closed`).
+    #[error("некорректные границы диапазона в рантайме (min > max)")]
+    InvalidRangeBounds,
+    /// Онтологическая ось таблицы содержит непустые фильтры ролей (`Fail-Closed`).
+    #[error(
+        "онтологическая ось таблицы `{0}` не поддерживает фильтры ролей (используйте отдельную ось HasRole)"
+    )]
+    OntologyAxisRolesUnsupported(String),
     /// Несвязанная переменная в `Expr::VarProp`.
     #[error("несвязанная переменная `{0}` в выражении VarProp")]
     UnboundVariable(String),
@@ -104,6 +121,48 @@ pub enum EvalError {
     /// Внешний провайдер (3D-геометрия / оракул / cross-ref) вернул Fail-Closed ошибку.
     #[error("внешняя ошибка вычисления (Fail-Closed): {0}")]
     External(String),
+}
+
+/// Глобальный бюджет шагов вычисления выражения или цепочки `SmartTable` (защита от DAG `DoS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalBudget {
+    /// Исходный лимит шагов для диагностики при исчерпании.
+    limit: usize,
+    /// Оставшееся число доступных шагов.
+    remaining: usize,
+}
+
+impl EvalBudget {
+    /// Создаёт бюджет с заданным максимальным числом шагов вычисления.
+    #[must_use]
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+        }
+    }
+
+    /// Возвращает оставшееся число шагов в бюджете.
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Списывает 1 шаг из бюджета или возвращает `EvalError::EvalBudgetExceeded`.
+    pub fn consume(&mut self) -> Result<(), EvalError> {
+        if let Some(next) = self.remaining.checked_sub(1) {
+            self.remaining = next;
+            Ok(())
+        } else {
+            Err(EvalError::EvalBudgetExceeded { limit: self.limit })
+        }
+    }
+}
+
+impl Default for EvalBudget {
+    fn default() -> Self {
+        Self::new(crate::ir::MAX_EVAL_STEPS)
+    }
 }
 
 /// Трёхзначный результат вычисления выражения `Core IR`: `Ok(T) | Missing | Err(EvalError)`.
@@ -213,6 +272,22 @@ impl RuntimeValue {
         }
     }
 
+    /// Возвращает безопасное краткое имя типа значения (без сырого дампа пользовательских данных).
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Rational(_) => "Rational",
+            Self::Quantity { .. } => "Quantity",
+            Self::Int(_) => "Int",
+            Self::Bool(_) => "Bool",
+            Self::String(_) => "String",
+            Self::Enum(_) => "Enum",
+            Self::Date(_) => "Date",
+            Self::FireRating(_) => "FireRating",
+            Self::Class(_) => "Class",
+        }
+    }
+
     /// Переводит `Quantity` в указанную целевую единицу СИ (или возвращает `EvalError::Unit`).
     pub fn convert_to_unit(&self, target: UnitOfMeasure) -> Result<ExactRational, EvalError> {
         match self {
@@ -236,7 +311,10 @@ impl RuntimeValue {
             }
             other => Err(EvalError::TypeMismatch {
                 op: "convert_to_unit",
-                details: format!("ожидалась физическая величина, получено {other:?}"),
+                details: format!(
+                    "ожидалась физическая величина, получено {}",
+                    other.kind_name()
+                ),
             }),
         }
     }
@@ -247,7 +325,7 @@ impl RuntimeValue {
             Self::Bool(b) => Ok(*b),
             other => Err(EvalError::TypeMismatch {
                 op,
-                details: format!("ожидалось Bool, получено {other:?}"),
+                details: format!("ожидалось Bool, получено {}", other.kind_name()),
             }),
         }
     }

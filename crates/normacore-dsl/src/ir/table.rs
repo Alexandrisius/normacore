@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::eval::value::RuntimeValue;
 use crate::ir::expr::Expr;
 use crate::ir::table_validate::RawSmartTable;
-use crate::ir::types::{IrValidationError, LiteralValue};
+use crate::ir::types::{
+    IrValidationError, LiteralValue, MAX_IN_SET_ITEMS, check_limit, validate_ontology_scope,
+};
 
 /// Режим сопоставления аргумента по одной оси таблицы `SmartTable`.
 #[derive(
@@ -122,7 +124,19 @@ impl TableDomain {
                     reason: "домен EnumSet не может быть пустым".to_owned(),
                 });
             }
-            Self::EnumSet { .. } | Self::BoolDomain | Self::Ontology(_) => {}
+            Self::EnumSet { values } => {
+                check_limit("table_enum_set", values.len(), MAX_IN_SET_ITEMS)?;
+            }
+            Self::Ontology(scope) => {
+                if !scope.required_roles.is_empty() || !scope.excluded_roles.is_empty() {
+                    return Err(IrValidationError::InvalidTable {
+                        table_id: table_id.to_owned(),
+                        reason: "Ontology-домен таблицы не поддерживает фильтры ролей (используйте отдельную ось HasRole)".to_owned(),
+                    });
+                }
+                validate_ontology_scope(scope)?;
+            }
+            Self::BoolDomain => {}
         }
         Ok(())
     }
@@ -157,6 +171,17 @@ pub enum AxisKey {
 }
 
 impl AxisKey {
+    /// Возвращает безопасное краткое имя варианта ключа (без дампа пользовательских данных).
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Exact(_) => "Exact",
+            Self::RationalRange { .. } => "RationalRange",
+            Self::IntRange { .. } => "IntRange",
+            Self::OntologyScope(_) => "OntologyScope",
+        }
+    }
+
     /// Проверяет локальную корректность ключа оси.
     pub fn validate(&self) -> Result<(), IrValidationError> {
         match self {
@@ -180,7 +205,14 @@ impl AxisKey {
                     Ok(())
                 }
             }
-            Self::OntologyScope(_) => Ok(()),
+            Self::OntologyScope(scope) => {
+                if !scope.required_roles.is_empty() || !scope.excluded_roles.is_empty() {
+                    return Err(IrValidationError::InvalidScope(
+                        "AxisKey::OntologyScope не поддерживает фильтры ролей (используйте отдельную ось HasRole)",
+                    ));
+                }
+                validate_ontology_scope(scope)
+            }
         }
     }
 }

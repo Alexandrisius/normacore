@@ -11,7 +11,9 @@ use crate::ir::scope::{DocumentMeta, DocumentScope, RuleSelector};
 use crate::ir::table::SmartTable;
 use crate::ir::types::{
     CORE_IR_SCHEMA_VERSION, ClauseVerifiability, DecidabilityProfile, IrValidationError,
-    MAX_DERIVED_LAYERS, MAX_DERIVED_PER_PKG, MAX_RULES_PER_PKG, MAX_TABLES_PER_PKG, RuleHeader,
+    MAX_ALTERNATIVE_BRANCHES, MAX_DERIVED_LAYERS, MAX_DERIVED_PER_PKG, MAX_META_LIST_ITEMS,
+    MAX_RULES_PER_PKG, MAX_SOURCE_BYTES, MAX_TABLE_AXES, MAX_TABLES_PER_PKG, RuleHeader,
+    check_limit, validate_ontology_scope,
 };
 
 /// Альтернативные пути соблюдения требования и допустимые документы-обоснования отступлений.
@@ -24,10 +26,27 @@ pub struct AlternativeCompliance {
 }
 
 impl AlternativeCompliance {
-    /// Проверяет все выражения альтернативных веток на лимиты `DoS` и инварианты.
+    /// Проверяет лимиты и (при `check_exprs`) все выражения альтернативных веток.
     pub fn validate(&self) -> Result<(), IrValidationError> {
-        for expr in &self.branches {
-            expr.validate()?;
+        self.validate_inner(true)
+    }
+
+    /// Внутренняя проверка лимитов с опциональным обходом вложенных `Expr`.
+    fn validate_inner(&self, check_exprs: bool) -> Result<(), IrValidationError> {
+        check_limit(
+            "alternative_branches",
+            self.branches.len(),
+            MAX_ALTERNATIVE_BRANCHES,
+        )?;
+        check_limit(
+            "allowed_substantiations",
+            self.allowed_substantiations.len(),
+            MAX_META_LIST_ITEMS,
+        )?;
+        if check_exprs {
+            for expr in &self.branches {
+                expr.validate()?;
+            }
         }
         Ok(())
     }
@@ -91,15 +110,22 @@ pub enum RuleBody {
 }
 
 impl RuleBody {
-    /// Проверяет все вложенные выражения тела правила на лимиты `DoS` и инварианты.
+    /// Проверяет лимиты и все вложенные выражения тела правила.
     pub fn validate(&self) -> Result<(), IrValidationError> {
+        self.validate_inner(true)
+    }
+
+    /// Внутренняя проверка лимитов тела правила с опциональным обходом `Expr`.
+    fn validate_inner(&self, check_exprs: bool) -> Result<(), IrValidationError> {
         match self {
             Self::Assertion {
                 target,
                 alternatives,
             } => {
-                target.validate()?;
-                alternatives.validate()
+                if check_exprs {
+                    target.validate()?;
+                }
+                alternatives.validate_inner(check_exprs)
             }
             Self::TableCheck {
                 args,
@@ -107,13 +133,22 @@ impl RuleBody {
                 alternatives,
                 ..
             } => {
-                for arg in args {
-                    arg.validate()?;
+                check_limit("table_check_args", args.len(), MAX_TABLE_AXES)?;
+                if check_exprs {
+                    for arg in args {
+                        arg.validate()?;
+                    }
+                    target_expr.validate()?;
                 }
-                target_expr.validate()?;
-                alternatives.validate()
+                alternatives.validate_inner(check_exprs)
             }
-            Self::ManualCheck { .. } => Ok(()),
+            Self::ManualCheck {
+                required_evidence, ..
+            } => check_limit(
+                "required_evidence",
+                required_evidence.len(),
+                MAX_META_LIST_ITEMS,
+            ),
         }
     }
 }
@@ -159,15 +194,32 @@ impl RuleIr {
         }
     }
 
-    /// Проверяет все выражения правила на лимиты `DoS` и структурные инварианты.
+    /// Проверяет идентификаторы, селектор, `DoS`-лимиты и все выражения правила.
     pub fn validate(&self) -> Result<(), IrValidationError> {
-        if let Some(ctx) = &self.context {
-            ctx.validate()?;
+        self.validate_inner(true)
+    }
+
+    /// Внутренняя проверка правила; `check_exprs = false` избегает двойного обхода при `TryFrom`.
+    fn validate_inner(&self, check_exprs: bool) -> Result<(), IrValidationError> {
+        if self.id.trim().is_empty() {
+            return Err(IrValidationError::EmptyIdentifier { kind: "rule.id" });
         }
-        if let Some(exc) = &self.exclude_when {
-            exc.validate()?;
+        if self.clause_id.trim().is_empty() {
+            return Err(IrValidationError::EmptyIdentifier {
+                kind: "rule.clause_id",
+            });
         }
-        self.body.validate()
+        check_limit("rule.overrides", self.overrides.len(), MAX_META_LIST_ITEMS)?;
+        self.selector.validate()?;
+        if check_exprs {
+            if let Some(ctx) = &self.context {
+                ctx.validate()?;
+            }
+            if let Some(exc) = &self.exclude_when {
+                exc.validate()?;
+            }
+        }
+        self.body.validate_inner(check_exprs)
     }
 }
 
@@ -189,16 +241,29 @@ pub struct DerivedPropertyDef {
 }
 
 impl DerivedPropertyDef {
-    /// Проверяет лимиты слоя и выражения производного свойства.
+    /// Проверяет допустимость слоя (`1..=MAX_DERIVED_LAYERS`), лимиты и выражение.
     pub fn validate(&self) -> Result<(), IrValidationError> {
-        if self.layer > MAX_DERIVED_LAYERS {
-            return Err(IrValidationError::CollectionLimitExceeded {
-                kind: "derived_layer",
-                actual: usize::from(self.layer),
-                max: usize::from(MAX_DERIVED_LAYERS),
+        self.validate_inner(true)
+    }
+
+    /// Внутренняя проверка производного свойства с опциональным обходом `Expr`.
+    fn validate_inner(&self, check_exprs: bool) -> Result<(), IrValidationError> {
+        if self.layer == 0 || self.layer > MAX_DERIVED_LAYERS {
+            return Err(IrValidationError::InvalidDerivedLayer {
+                layer: self.layer,
+                max: MAX_DERIVED_LAYERS,
             });
         }
-        self.expr.validate()
+        check_limit(
+            "derived.depends_on",
+            self.depends_on.len(),
+            MAX_META_LIST_ITEMS,
+        )?;
+        validate_ontology_scope(&self.owner_scope)?;
+        if check_exprs {
+            self.expr.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -206,11 +271,17 @@ impl DerivedPropertyDef {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(rename = "RulePackageIr")]
 pub(crate) struct RawRulePackageIr {
+    /// Версия схемы `Core IR` (`CORE_IR_SCHEMA_VERSION == 1`).
     schema_version: u32,
+    /// Метаданные нормативного документа.
     document: DocumentMeta,
+    /// Базовая область применимости уровня документа.
     document_scope: DocumentScope,
+    /// Стратифицированные производные свойства документа.
     derived_properties: Vec<DerivedPropertyDef>,
+    /// Таблицы `SmartTables v3` документа.
     tables: Vec<SmartTable>,
+    /// Список скомпилированных правил документа.
     rules: Vec<RuleIr>,
 }
 
@@ -233,35 +304,54 @@ pub struct RulePackageIr {
 }
 
 impl RulePackageIr {
+    /// Десериализует `RulePackageIr` из среза `JSON`-байтов с Fail-Closed лимитом `MAX_SOURCE_BYTES`.
+    pub fn from_json_slice_bounded(bytes: &[u8]) -> Result<Self, IrValidationError> {
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Err(IrValidationError::SourceTooLarge {
+                actual: bytes.len(),
+                max: MAX_SOURCE_BYTES,
+            });
+        }
+        serde_json::from_slice(bytes).map_err(|e| IrValidationError::JsonParse(e.to_string()))
+    }
+
     /// Проверяет версию схемы, `DoS`-лимиты, уникальность идентификаторов и инварианты всего пакета.
     pub fn validate_ir(&self) -> Result<(), IrValidationError> {
+        self.validate_package_inner(true)
+    }
+
+    /// Общая валидация пакета; при `deep = false` не дублирует проверку уже валидированных `Table`/`Expr`.
+    fn validate_package_inner(&self, deep: bool) -> Result<(), IrValidationError> {
         if self.schema_version != CORE_IR_SCHEMA_VERSION {
             return Err(IrValidationError::UnsupportedSchemaVersion {
                 found: self.schema_version,
                 expected: CORE_IR_SCHEMA_VERSION,
             });
         }
-        if self.derived_properties.len() > MAX_DERIVED_PER_PKG {
-            return Err(IrValidationError::CollectionLimitExceeded {
-                kind: "derived_properties",
-                actual: self.derived_properties.len(),
-                max: MAX_DERIVED_PER_PKG,
+        if self.document.doc_id.trim().is_empty() {
+            return Err(IrValidationError::EmptyIdentifier {
+                kind: "document.doc_id",
             });
         }
-        if self.tables.len() > MAX_TABLES_PER_PKG {
-            return Err(IrValidationError::CollectionLimitExceeded {
-                kind: "tables",
-                actual: self.tables.len(),
-                max: MAX_TABLES_PER_PKG,
-            });
+        check_limit(
+            "document.references",
+            self.document.references.len(),
+            MAX_META_LIST_ITEMS,
+        )?;
+        self.document_scope.regulatory.validate()?;
+        if let Some(fs) = &self.document_scope.facility_scope {
+            validate_ontology_scope(fs)?;
         }
-        if self.rules.len() > MAX_RULES_PER_PKG {
-            return Err(IrValidationError::CollectionLimitExceeded {
-                kind: "rules",
-                actual: self.rules.len(),
-                max: MAX_RULES_PER_PKG,
-            });
+        if let Some(ss) = &self.document_scope.subject_scope {
+            validate_ontology_scope(ss)?;
         }
+        check_limit(
+            "derived_properties",
+            self.derived_properties.len(),
+            MAX_DERIVED_PER_PKG,
+        )?;
+        check_limit("tables", self.tables.len(), MAX_TABLES_PER_PKG)?;
+        check_limit("rules", self.rules.len(), MAX_RULES_PER_PKG)?;
         let mut derived_ids = HashSet::with_capacity(self.derived_properties.len());
         for def in &self.derived_properties {
             if !derived_ids.insert(def.prop_id) {
@@ -270,7 +360,7 @@ impl RulePackageIr {
                     id: def.prop_id.0.to_string(),
                 });
             }
-            def.validate()?;
+            def.validate_inner(deep)?;
         }
         let mut table_ids = HashSet::with_capacity(self.tables.len());
         for table in &self.tables {
@@ -280,7 +370,9 @@ impl RulePackageIr {
                     id: table.id.clone(),
                 });
             }
-            table.validate()?;
+            if deep {
+                table.validate()?;
+            }
         }
         let mut rule_ids = HashSet::with_capacity(self.rules.len());
         for rule in &self.rules {
@@ -290,7 +382,7 @@ impl RulePackageIr {
                     id: rule.id.clone(),
                 });
             }
-            rule.validate()?;
+            rule.validate_inner(deep)?;
         }
         Ok(())
     }
@@ -308,7 +400,8 @@ impl TryFrom<RawRulePackageIr> for RulePackageIr {
             tables: raw.tables,
             rules: raw.rules,
         };
-        pkg.validate_ir()?;
+        // `SmartTable` и `Expr` уже прошли `TryFrom<Raw*>`, избегаем двойного прохода 100K записей.
+        pkg.validate_package_inner(false)?;
         Ok(pkg)
     }
 }
