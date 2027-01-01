@@ -10,9 +10,11 @@ use std::hash::Hash;
 
 use roaring::RoaringBitmap;
 
+use super::diamond_checks::check_diamond_conflicts;
+use super::disjoint_checks::{find_disjoint_roots, is_class_root_in};
 use super::local_checks::run_local_checks;
-use super::property_checks::{check_class_property_values, check_diamond_conflicts};
-use super::tarjan::{check_hierarchy_cycles, find_disjoint_roots, is_class_root_in};
+use super::tarjan::check_hierarchy_cycles;
+use super::value_checks::check_class_property_values;
 use crate::ids::{ClassId, RoleId};
 use crate::ontology::closure::OntologyClosure;
 use crate::ontology::graph::OntologyGraph;
@@ -304,8 +306,8 @@ fn collect_redundant_parents(cls: &ClassDefinition, closure: &OntologyClosure) -
     out
 }
 
-/// Проверяет `DisjointWith` для классов и ролей с zero-alloc отсечением, фильтрацией `join_nodes`,
-/// лимитами `CPU`/`OOM` и направленным `BFS`.
+/// Проверяет `DisjointWith` для классов и ролей с zero-alloc отсечением, ленивой фильтрацией
+/// `join_nodes`, кэшем групп эквивалентности, лимитами `CPU`/`OOM` и направленным `BFS`.
 fn check_disjoint_all(
     graph: &OntologyGraph,
     active_classes: &[&ClassDefinition],
@@ -313,18 +315,21 @@ fn check_disjoint_all(
     closure: &OntologyClosure,
     issues: &mut Vec<TBoxIssue>,
 ) {
-    let mut cls_joins = RoaringBitmap::new();
-    for c in active_classes {
-        if c.parents.len() >= 2 || closure.equiv_group_of(c.id).is_some() {
-            let _ = cls_joins.try_push(c.id.0);
-        }
-    }
     let cls_hits = find_disjoint_roots(
         closure.disjoint_class_pairs(),
-        &cls_joins,
+        || {
+            let mut bm = RoaringBitmap::new();
+            for c in active_classes {
+                if c.parents.len() >= 2 || closure.equiv_group_of(c.id).is_some() {
+                    let _ = bm.try_push(c.id.0);
+                }
+            }
+            bm
+        },
         |id| closure.descendants_of(id),
         |id| id.0,
         ClassId,
+        |cid| closure.equiv_group_of(cid).and_then(RoaringBitmap::min),
         |cid, cf| is_class_root_in(graph, closure, cid, cf),
         |u, tgt, out| {
             if let Some(c) = graph.class(u) {
@@ -350,18 +355,21 @@ fn check_disjoint_all(
             },
         )));
     }
-    let mut role_joins = RoaringBitmap::new();
-    for r in active_roles {
-        if r.parents.len() >= 2 {
-            let _ = role_joins.try_push(r.id.0);
-        }
-    }
     let role_hits = find_disjoint_roots(
         closure.disjoint_role_pairs(),
-        &role_joins,
+        || {
+            let mut bm = RoaringBitmap::new();
+            for r in active_roles {
+                if r.parents.len() >= 2 {
+                    let _ = bm.try_push(r.id.0);
+                }
+            }
+            bm
+        },
         |id| closure.role_descendants_of(id),
         |id| id.0,
         RoleId,
+        |_| None,
         |rid, cf| {
             graph
                 .role(rid)

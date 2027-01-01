@@ -1,28 +1,11 @@
-//! Итеративный `Tarjan SCC` на `CSR`-графе, плоская конденсация `equivalent_to`,
-//! проверка циклов иерархий и поиск корневых точек `DisjointWith` с `BFS` для `TBoxValidator`.
+//! Итеративный `Tarjan SCC` на `CSR`-графе, плоская конденсация `equivalent_to`
+//! и проверка циклов иерархий классов и нормативных ролей для `TBoxValidator`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::Hash;
-
-use roaring::RoaringBitmap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ids::{ClassId, RoleId};
-use crate::ontology::closure::OntologyClosure;
-use crate::ontology::graph::OntologyGraph;
 use crate::ontology::pitfalls::{TBoxIssue, TBoxIssueKind};
 use crate::ontology::types::{ClassDefinition, RoleDefinition};
-
-/// Лимит объяснений `DisjointWith` на один корневой класс/роль (защита от `OOM`).
-const MAX_DISJOINT_ISSUES_PER_ROOT: usize = 8;
-/// Суммарный лимит объяснений `DisjointWith` в одном отчёте (защита от `OOM`).
-const MAX_TOTAL_DISJOINT_ISSUES: usize = 4_096;
-/// Лимит итераций сканирования после нахождения ≥ 1 ошибки `DisjointWith` (защита от `CPU` `DoS`).
-const MAX_DISJOINT_SCANS: usize = 250_000;
-/// Лимит суммарной длины векторов путей `path_to_a`/`path_to_b` после ≥ 1 ошибки (защита от `OOM`).
-const MAX_TOTAL_PATH_NODES: usize = 65_536;
-
-/// Запись найденного корневого конфликта `DisjointWith`: `(root, a, b, path_to_a, path_to_b)`.
-pub(super) type DisjointHit<Id> = (Id, Id, Id, Vec<Id>, Vec<Id>);
 
 /// Сжатое представление ориентированного графа (`CSR`) из двух плоских векторов.
 pub(super) struct CsrGraph {
@@ -354,123 +337,4 @@ fn build_condensed_csr(
         },
         bad_int,
     )
-}
-
-/// Проверяет, является ли класс `cid` корневой точкой множества `set` с учётом `equivalent_to`.
-pub(super) fn is_class_root_in(
-    graph: &OntologyGraph,
-    closure: &OntologyClosure,
-    cid: ClassId,
-    set: &RoaringBitmap,
-) -> bool {
-    if let Some(eq_bm) = closure.equiv_group_of(cid) {
-        eq_bm.iter().all(|raw| {
-            graph.class(ClassId(raw)).is_some_and(|m| {
-                !m.parents
-                    .iter()
-                    .any(|e| !eq_bm.contains(e.parent.0) && set.contains(e.parent.0))
-            })
-        })
-    } else {
-        graph.class(cid).is_some_and(|c| {
-            !c.parents
-                .iter()
-                .any(|e| e.parent != cid && set.contains(e.parent.0))
-        })
-    }
-}
-
-/// Обобщённый поиск корневых точек конфликта `DisjointWith` с фильтрацией `join_nodes`,
-/// Fail-Closed лимитами `CPU`/`OOM` и направленным `BFS`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn find_disjoint_roots<'a, Id: Copy + Ord + Hash>(
-    pairs: &[(Id, Id)],
-    join_nodes: &RoaringBitmap,
-    desc_of: impl Fn(Id) -> Option<&'a RoaringBitmap>,
-    raw_of: fn(Id) -> u32,
-    from_raw: fn(u32) -> Id,
-    is_root: impl Fn(Id, &RoaringBitmap) -> bool,
-    neighbors: impl Fn(Id, Id, &mut Vec<Id>),
-) -> Vec<DisjointHit<Id>> {
-    let (mut per_root, mut hits) = (HashMap::<Id, usize>::new(), Vec::new());
-    let (mut scans, mut total_path_nodes) = (0usize, 0usize);
-    for &(a, b) in pairs {
-        if hits.len() >= MAX_TOTAL_DISJOINT_ISSUES
-            || (!hits.is_empty()
-                && (scans >= MAX_DISJOINT_SCANS || total_path_nodes >= MAX_TOTAL_PATH_NODES))
-        {
-            break;
-        }
-        let (Some(da), Some(db)) = (desc_of(a), desc_of(b)) else {
-            continue;
-        };
-        if da.is_disjoint(db) {
-            continue;
-        }
-        let conflict = da & db;
-        // Потенциальными корнями `da ∩ db` могут быть только точки слияния `join_nodes` и сами `{a, b}`.
-        let mut cands = &conflict & join_nodes;
-        for end in [raw_of(a), raw_of(b)] {
-            if conflict.contains(end) {
-                cands.insert(end);
-            }
-        }
-        for root in cands.iter().map(from_raw) {
-            scans = scans.saturating_add(1);
-            if hits.len() >= MAX_TOTAL_DISJOINT_ISSUES
-                || (!hits.is_empty()
-                    && (scans >= MAX_DISJOINT_SCANS || total_path_nodes >= MAX_TOTAL_PATH_NODES))
-            {
-                break;
-            }
-            let cnt = per_root.get(&root).copied().unwrap_or(0);
-            if cnt >= MAX_DISJOINT_ISSUES_PER_ROOT || !is_root(root, &conflict) {
-                continue;
-            }
-            let pa = bfs_path_up(root, a, |u, out| neighbors(u, a, out));
-            let pb = bfs_path_up(root, b, |u, out| neighbors(u, b, out));
-            total_path_nodes = total_path_nodes.saturating_add(pa.len() + pb.len());
-            hits.push((root, a, b, pa, pb));
-            per_root.insert(root, cnt + 1);
-        }
-    }
-    hits
-}
-
-/// Обобщённый короткий направленный `BFS` вверх по иерархии от `start` к `target` (`SipHash`).
-fn bfs_path_up<Id: Copy + Ord + Hash>(
-    start: Id,
-    target: Id,
-    mut neighbors: impl FnMut(Id, &mut Vec<Id>),
-) -> Vec<Id> {
-    if start == target {
-        return vec![start];
-    }
-    let (mut q, mut prev, mut seen) = (VecDeque::from([start]), HashMap::new(), HashSet::new());
-    seen.insert(start);
-    let mut nexts = Vec::new();
-    while let Some(cur) = q.pop_front() {
-        nexts.clear();
-        neighbors(cur, &mut nexts);
-        nexts.sort_unstable();
-        nexts.dedup();
-        for &next in &nexts {
-            if !seen.insert(next) {
-                continue;
-            }
-            prev.insert(next, cur);
-            if next == target {
-                let (mut path, mut node) = (vec![target], target);
-                while node != start {
-                    let Some(&p) = prev.get(&node) else { break };
-                    path.push(p);
-                    node = p;
-                }
-                path.reverse();
-                return path;
-            }
-            q.push_back(next);
-        }
-    }
-    vec![start, target]
 }

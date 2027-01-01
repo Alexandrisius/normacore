@@ -159,8 +159,10 @@ impl<'a> JsonLdDoc<'a> {
         let s = |v: &str| Value::String(v.to_owned());
         let id_ref = || json!({ "@type": "@id" });
         let map_id = |iri: &str| json!({ "@id": iri, "@type": "@id" });
+        let json_lit = |iri: &str| json!({ "@id": iri, "@type": "@json" });
         Self {
             context: BTreeMap::from([
+                ("@version", json!(1.1)),
                 ("owl", s("http://www.w3.org/2002/07/owl#")),
                 ("rdf", s("http://www.w3.org/1999/02/22-rdf-syntax-ns#")),
                 ("rdfs", s("http://www.w3.org/2000/01/rdf-schema#")),
@@ -175,8 +177,17 @@ impl<'a> JsonLdDoc<'a> {
                 ("nc:primaryParent", id_ref()),
                 ("nc:ownerClass", id_ref()),
                 ("nc:edgeProperties", id_ref()),
+                ("nc:valueType", json_lit("nc:valueType")),
+                ("nc:cardinality", json_lit("nc:cardinality")),
+                ("nc:measurementMethod", json_lit("nc:measurementMethod")),
+                ("nc:jurisdictionProfile", json_lit("nc:jurisdictionProfile")),
                 ("property", map_id("nc:property")),
                 ("required", s("nc:required")),
+                ("defaultValue", json_lit("nc:defaultValue")),
+                (
+                    "overrideTypeConstraint",
+                    json_lit("nc:overrideTypeConstraint"),
+                ),
                 ("includeClasses", map_id("nc:includeClasses")),
                 ("excludeClasses", map_id("nc:excludeClasses")),
                 ("includeSubclasses", s("nc:includeSubclasses")),

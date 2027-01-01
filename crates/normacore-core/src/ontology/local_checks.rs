@@ -1,9 +1,7 @@
 //! Локальные проверки Closed-World `T-Box` валидатора: свойства, модальность, омонимы,
-//! значения по умолчанию и уточнения типов в `own_properties`, связи и нормативные роли.
+//! типизированные связи, области применимости `OntologyScope` и нормативные роли.
 
 use std::collections::{HashMap, HashSet};
-
-use roaring::RoaringBitmap;
 
 use crate::ids::{ClassId, PropId, RoleId};
 use crate::ontology::closure::OntologyClosure;
@@ -37,22 +35,30 @@ const RU_MODALITY_PREFIXES: &[&str] = &[
     "минимально допустим",
     "максимально допустим",
     "предельно допустим",
+    "минимально требуем",
+    "максимально разрешен",
+    "допустимый минимум",
+    "допустимый максимум",
     "требуемый минимум",
     "требуемый максимум",
     "требуемая минимальн",
     "требуемый минимальн",
     "требуемое минимальн",
+    "требуемые минимальн",
     "требуемая максимальн",
     "требуемый максимальн",
     "требуемое максимальн",
+    "требуемые максимальн",
     "нормативный минимум",
     "нормативный максимум",
     "нормативная минимальн",
     "нормативный минимальн",
     "нормативное минимальн",
+    "нормативные минимальн",
     "нормативная максимальн",
     "нормативный максимальн",
     "нормативное максимальн",
+    "нормативные максимальн",
 ];
 
 /// Выполняет локальные проверки свойств, омонимов, модальности, связей и ролей.
@@ -301,14 +307,7 @@ fn is_scope_empty(
     if empty || scope.required_roles.is_empty() {
         return empty;
     }
-    let mut req_anc = RoaringBitmap::new();
-    for &role in &scope.required_roles {
-        let Some(anc) = cl.role_ancestors_of(role) else {
-            return true;
-        };
-        req_anc |= anc;
-    }
-    scope.excluded_roles.iter().any(|r| req_anc.contains(r.0)) || cl.has_disjoint_roles_in(&req_anc)
+    !cl.are_required_roles_feasible(scope.required_roles.iter(), scope.excluded_roles.iter())
 }
 
 /// Итеративно извлекает физическую размерность СИ из типа свойства (включая `Range` и `Array`).

@@ -147,6 +147,7 @@ pub struct OntologyClosure {
     idx_to_role_id: Vec<RoleId>,
     role_ancestors: Vec<RoaringBitmap>,
     role_descendants: Vec<RoaringBitmap>,
+    role_disjoint_forbidden: Vec<RoaringBitmap>,
     disjoint_pairs: Vec<(ClassId, ClassId)>,
     role_disjoint_pairs: Vec<(RoleId, RoleId)>,
     disjoint_class_targets: HashMap<u32, RoaringBitmap>,
@@ -218,6 +219,21 @@ impl OntologyClosure {
             build_plain_ancestors(&role_dag.sorted, |id| id.0, &role_dag.parents_of, &r_topo);
         let role_descendants = role_dag.descendants(&role_ancestors, |id| id.0, RoleId);
         let disjoint_role_targets = build_disjoint_index(&role_dag.disjoint_pairs, |id| id.0);
+        // Предвычисляем запрещённые `DisjointWith`-роли сверху вниз по ролям за $O(R + E_R)$
+        // для zero-unpacking проверок области применимости.
+        let mut role_disjoint_forbidden = vec![RoaringBitmap::new(); role_dag.sorted.len()];
+        if !disjoint_role_targets.is_empty() {
+            for &u in &r_topo {
+                let mut forb = disjoint_role_targets
+                    .get(&role_dag.sorted[u].0)
+                    .cloned()
+                    .unwrap_or_default();
+                for &p in &role_dag.parents_of[u] {
+                    forb |= &role_disjoint_forbidden[p];
+                }
+                role_disjoint_forbidden[u] = forb;
+            }
+        }
 
         Ok(Self {
             class_id_to_idx: cls_dag.id_to_idx,
@@ -229,6 +245,7 @@ impl OntologyClosure {
             idx_to_role_id: role_dag.sorted,
             role_ancestors,
             role_descendants,
+            role_disjoint_forbidden,
             disjoint_pairs: cls_dag.disjoint_pairs,
             role_disjoint_pairs: role_dag.disjoint_pairs,
             disjoint_class_targets,
@@ -364,17 +381,37 @@ impl OntologyClosure {
         ancestors_disjoint(aa, ab, &self.disjoint_role_targets)
     }
 
-    /// Проверяет за $O(|roles|)$, содержит ли битмап ролей хотя бы одну пару `DisjointWith`.
+    /// Проверяет без распаковки `RoaringBitmap`, совместимы ли наборы `required` и `excluded` ролей
+    /// (учитывая иерархию и предвычисленные `role_disjoint_forbidden`).
     #[must_use]
-    pub(crate) fn has_disjoint_roles_in(&self, roles: &RoaringBitmap) -> bool {
-        if self.disjoint_role_targets.is_empty() {
+    pub(crate) fn are_required_roles_feasible<'a>(
+        &self,
+        required: impl Iterator<Item = &'a RoleId>,
+        excluded: impl Iterator<Item = &'a RoleId>,
+    ) -> bool {
+        let mut req_iter = required.copied();
+        let Some(first) = req_iter.next() else {
+            return true;
+        };
+        let Some(&first_idx) = self.role_id_to_idx.get(&first) else {
             return false;
+        };
+        let Some(second) = req_iter.next() else {
+            // Zero-alloc fast-path для 1 обязательной роли.
+            let anc = &self.role_ancestors[first_idx];
+            let forb = &self.role_disjoint_forbidden[first_idx];
+            return !excluded.into_iter().any(|r| anc.contains(r.0)) && anc.is_disjoint(forb);
+        };
+        let mut req_anc = self.role_ancestors[first_idx].clone();
+        let mut req_forb = self.role_disjoint_forbidden[first_idx].clone();
+        for role in std::iter::once(second).chain(req_iter) {
+            let Some(&idx) = self.role_id_to_idx.get(&role) else {
+                return false;
+            };
+            req_anc |= &self.role_ancestors[idx];
+            req_forb |= &self.role_disjoint_forbidden[idx];
         }
-        roles.iter().any(|r| {
-            self.disjoint_role_targets
-                .get(&r)
-                .is_some_and(|targets| !targets.is_disjoint(roles))
-        })
+        !excluded.into_iter().any(|r| req_anc.contains(r.0)) && req_anc.is_disjoint(&req_forb)
     }
 
     /// Проверяет, может ли объект одновременно попасть в обе области `left` и `right`.
@@ -398,21 +435,9 @@ impl OntologyClosure {
         if !classes_hit {
             return false;
         }
-        if left.required_roles.is_empty() && right.required_roles.is_empty() {
-            return true;
-        }
-        let mut req_anc = RoaringBitmap::new();
-        for &role in left.required_roles.iter().chain(&right.required_roles) {
-            let Some(anc) = self.role_ancestors_of(role) else {
-                return false;
-            };
-            req_anc |= anc;
-        }
-        let excl_hit = left
-            .excluded_roles
-            .iter()
-            .chain(&right.excluded_roles)
-            .any(|ex| req_anc.contains(ex.0));
-        !excl_hit && !self.has_disjoint_roles_in(&req_anc)
+        self.are_required_roles_feasible(
+            left.required_roles.iter().chain(&right.required_roles),
+            left.excluded_roles.iter().chain(&right.excluded_roles),
+        )
     }
 }

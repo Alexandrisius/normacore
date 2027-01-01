@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
+use serde::Deserialize as _;
 use serde_json::Value;
 
 /// Максимально допустимое число узлов в массиве `@graph` при импорте `JSON-LD` (защита от `OOM` `DoS`).
@@ -167,11 +168,10 @@ pub fn import_owl_jsonld(value: &Value) -> Result<OntologyGraph, ExportError> {
 
     // Проход 1: десериализация узлов, проверка `@id`/`@type`/`nc:code` и лимита суммарного числа рёбер.
     for (index, item) in arr.iter().enumerate() {
-        let rec: JsonNode =
-            serde_json::from_value(item.clone()).map_err(|e| ExportError::InvalidNode {
-                index,
-                message: truncate_snippet_max(&e.to_string(), 256),
-            })?;
+        let rec: JsonNode = JsonNode::deserialize(item).map_err(|e| ExportError::InvalidNode {
+            index,
+            message: truncate_snippet_max(&e.to_string(), 256),
+        })?;
         require_non_empty(&rec.id, "@id", &rec.id)?;
         require_non_empty(&rec.id, "nc:code", &rec.code)?;
         if !seen_iris.insert(rec.id.clone()) {

@@ -3,6 +3,8 @@
 //! и детерминированный экспорт/импорт `OWL 2` / `SKOS`.
 
 pub mod closure;
+mod diamond_checks;
+mod disjoint_checks;
 mod error;
 pub mod export_jsonld;
 pub mod export_turtle;
@@ -11,12 +13,12 @@ mod inheritance;
 mod jsonld_schema;
 mod local_checks;
 pub mod pitfalls;
-mod property_checks;
 pub mod roots;
 mod seed;
 mod tarjan;
 pub mod types;
 pub mod validator;
+mod value_checks;
 
 pub use closure::OntologyClosure;
 pub use export_jsonld::{ExportError, export_owl_jsonld, import_owl_jsonld};

@@ -5020,6 +5020,7 @@ fn export_nested_jsonld_context_invalid_node_sanitization_and_c1_turtle_escape()
 
     let jld = export_owl_jsonld(&graph, "https://normacore.org/onto#");
     let ctx = jld.get("@context").and_then(Value::as_object).unwrap();
+    assert_eq!(ctx.get("@version"), Some(&json!(1.1)));
     for (k, iri) in [
         ("property", "nc:property"),
         ("includeClasses", "nc:includeClasses"),
@@ -5028,6 +5029,14 @@ fn export_nested_jsonld_context_invalid_node_sanitization_and_c1_turtle_escape()
         ("excludedRoles", "nc:excludedRoles"),
     ] {
         assert_eq!(ctx.get(k), Some(&json!({ "@id": iri, "@type": "@id" })));
+    }
+    for (k, iri) in [
+        ("defaultValue", "nc:defaultValue"),
+        ("overrideTypeConstraint", "nc:overrideTypeConstraint"),
+        ("nc:valueType", "nc:valueType"),
+        ("nc:cardinality", "nc:cardinality"),
+    ] {
+        assert_eq!(ctx.get(k), Some(&json!({ "@id": iri, "@type": "@json" })));
     }
     assert_eq!(ctx.get("required"), Some(&json!("nc:required")));
     assert_eq!(
@@ -5054,4 +5063,177 @@ fn export_nested_jsonld_context_invalid_node_sanitization_and_c1_turtle_escape()
         }
         other => panic!("ожидался InvalidNode, получено: {other:?}"),
     }
+}
+
+/// Стресс-регрессия против 3 алгоритмических `CPU` `DoS` векторов:
+/// 1) `Root(p=2) -> M_0..M_499(p=1) -> Hub -> J_0..J_4999(Hub, M_0)` (валидный граф без ромбов);
+/// 2) `Array<ScalarEnum(20_000)>` с 5 000 элементами в `default_value` (`TypeCache`);
+/// 3) Цепь из 3 000 ролей + 3 000 ролей с `required_roles` (`role_disjoint_forbidden`).
+#[test]
+fn anti_dos_diamond_hub_large_enum_array_and_deep_role_chain_stay_linear() {
+    let mut graph = OntologyGraph::with_upper_ontology();
+    let wall_id = graph.root_class_id(UpperRootKind::Wall).unwrap();
+    let thickness = graph.standard_props().unwrap().thickness;
+    let base_cls = graph.classes().iter().map(|c| c.id.0).max().unwrap_or(0) + 1;
+
+    // 1. Валидный хаб-граф без конфликтов: `Root(2) -> M_0..M_499(1) -> Hub -> J_0..J_4999(Hub, M_0)`.
+    let root_id = ClassId(base_cls);
+    let mut root_def = support::raw_class(
+        root_id,
+        "DosRoot",
+        "Корень",
+        UpperRootKind::Wall,
+        vec![ParentEdge {
+            parent: wall_id,
+            is_primary: true,
+        }],
+        true,
+    );
+    root_def.own_properties.push(ClassPropertyBinding {
+        prop_id: thickness,
+        required: false,
+        default_value: Some(PropertyValue::Rational(support::rat(200, 1000))),
+        override_type_constraint: None,
+    });
+    graph.add_class_unchecked(root_def);
+
+    let mut mids = Vec::with_capacity(500);
+    for i in 0..500u32 {
+        let cid = ClassId(base_cls + 1 + i);
+        let mut def = support::raw_class(
+            cid,
+            &format!("DosMid_{i}"),
+            "Средний",
+            UpperRootKind::Wall,
+            vec![ParentEdge {
+                parent: root_id,
+                is_primary: true,
+            }],
+            true,
+        );
+        def.own_properties.push(ClassPropertyBinding {
+            prop_id: thickness,
+            required: false,
+            default_value: Some(PropertyValue::Rational(support::rat(100, 1000))),
+            override_type_constraint: None,
+        });
+        graph.add_class_unchecked(def);
+        mids.push(cid);
+    }
+    let hub_id = ClassId(base_cls + 501);
+    let hub_parents: Vec<ParentEdge> = mids[1..]
+        .iter()
+        .enumerate()
+        .map(|(idx, &p)| ParentEdge {
+            parent: p,
+            is_primary: idx == 0,
+        })
+        .collect();
+    graph.add_class_unchecked(support::raw_class(
+        hub_id,
+        "DosHub",
+        "Хаб",
+        UpperRootKind::Wall,
+        hub_parents,
+        true,
+    ));
+    for i in 0..5_000u32 {
+        let cid = ClassId(base_cls + 502 + i);
+        graph.add_class_unchecked(support::raw_class(
+            cid,
+            &format!("DosJoin_{i}"),
+            "Точка слияния",
+            UpperRootKind::Wall,
+            vec![
+                ParentEdge {
+                    parent: hub_id,
+                    is_primary: true,
+                },
+                ParentEdge {
+                    parent: mids[0],
+                    is_primary: false,
+                },
+            ],
+            true,
+        ));
+    }
+
+    // 2. Большой `Array<ScalarEnum(20_000)>` с 5 000 значениями `Enum("v_19999")`.
+    let allowed: Vec<String> = (0..20_000usize).map(|i| format!("v_{i}")).collect();
+    let big_enum_prop = graph
+        .add_property(
+            "big_enum_list",
+            "Большой список перечислений",
+            PropertyType::Array {
+                item_type: Box::new(PropertyType::ScalarEnum {
+                    allowed_values: allowed,
+                }),
+            },
+            None,
+            JurisdictionProfile::Global,
+            Some(wall_id),
+        )
+        .unwrap();
+    let enum_vals: Vec<PropertyValue> = (0..5_000usize)
+        .map(|_| PropertyValue::Enum("v_19999".to_owned()))
+        .collect();
+    graph
+        .bind_class_property(
+            hub_id,
+            ClassPropertyBinding {
+                prop_id: big_enum_prop,
+                required: false,
+                default_value: Some(PropertyValue::Array(enum_vals)),
+                override_type_constraint: None,
+            },
+        )
+        .unwrap();
+
+    // 3. Цепь из 3 000 ролей + 3 000 ролей с `required_roles = [last_role]`.
+    let base_role = graph.roles().iter().map(|r| r.id.0).max().unwrap_or(0) + 1;
+    let wall_scope = OntologyScope::for_class(wall_id);
+    for i in 0..3_000u32 {
+        let rid = RoleId(base_role + i);
+        let parents = if i == 0 {
+            Vec::new()
+        } else {
+            vec![RoleId(base_role + i - 1)]
+        };
+        graph.add_role_unchecked(support::raw_role(
+            rid,
+            &format!("ChainRole_{i}"),
+            "Цепочка ролей",
+            parents,
+            wall_scope.clone(),
+        ));
+    }
+    let deep_role = RoleId(base_role + 2_999);
+    let deep_scope = OntologyScope {
+        include_classes: vec![wall_id],
+        exclude_classes: Vec::new(),
+        include_subclasses: true,
+        required_roles: vec![deep_role],
+        excluded_roles: Vec::new(),
+    };
+    for i in 0..3_000u32 {
+        let rid = RoleId(base_role + 3_000 + i);
+        graph.add_role_unchecked(support::raw_role(
+            rid,
+            &format!("CheckRole_{i}"),
+            "Проверяемая роль",
+            Vec::new(),
+            deep_scope.clone(),
+        ));
+    }
+
+    let started = Instant::now();
+    let report = TBoxValidator::validate(&graph);
+    let elapsed = started.elapsed();
+
+    assert!(report.is_valid);
+    assert_eq!(report.stats.error_count, 0);
+    assert!(
+        elapsed.as_secs() < 5,
+        "анти-DoS сценарий должен выполняться линейно, а занял {elapsed:?}"
+    );
 }

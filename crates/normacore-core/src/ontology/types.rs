@@ -99,7 +99,7 @@ impl FireResistanceRating {
 }
 
 /// Описание одного слоя многослойной строительной конструкции (`MaterialLayerSet`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct MaterialLayer {
     /// Машиночитаемый код строительного материала.
     pub material_code: String,
@@ -112,7 +112,7 @@ pub struct MaterialLayer {
 }
 
 /// Описание поля составного структурированного свойства (`PropertyType::Struct`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct StructFieldDef {
     /// Имя поля структуры.
     pub name: String,
@@ -123,7 +123,7 @@ pub struct StructFieldDef {
 }
 
 /// Типизация значения свойства в T-Box и тайпчекере Core IR.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyType {
     /// Физическая скалярная величина с проверкой размерности СИ и канонической единицы.
@@ -202,7 +202,7 @@ impl PropertyType {
 }
 
 /// Типизированное значение свойства (для значений по умолчанию и сериализуемых данных).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyValue {
     /// Точное рациональное число (`ExactRational`).
