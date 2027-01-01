@@ -45,7 +45,7 @@ jobs:
           else
             FILES=$(git diff --name-only "${BEFORE_SHA}..HEAD")
           fi
-          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|deny\.toml|golden-datasets/|\.github/workflows/ci\.yml)'; then
+          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|deny\.toml|clippy\.toml|golden-datasets/|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"

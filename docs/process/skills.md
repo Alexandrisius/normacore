@@ -26,8 +26,8 @@
 |---|---|---|
 | `normacore-architect` | Активен | Компактный техплан сложных кросс-крейтовых задач + вызов критиков `nc-plan-critic-across`/`along` |
 | `mirror-skill-evolution` | Активен | Рекурсивное самосовершенствование навыков, `gotchas`, CI и инвариантов без раздувания контекста |
-| `rust-hpc-bigdata` | Активен | Мега-BIM (1–3M эл., 50M парам.): Sparse CSC, `RoaringBitmap`, `rkyv` чанки + `pread` LRU, `rayon`, детерминизм |
-| `geo-3d-robustness` | Активен | `f64` + `federation_origin`, TLAS/BLAS, Fail-Closed, GWN, потайловый `rerecast`, `rstar` нарезка, SO(3) `proptest` |
-| `formal-smt-dsl` | Активен | Dual-Target Core IR, `QF_UFLIRA`, партиционирование 100K правил, ReMUS/MARCO, `Rust VM == Z3` DRT |
-| `ai-ontology-evals` | Создаётся на `#8` | MCP-First, Staging Gate (0.85/0.60), `ort`/`bosk`, Golden Evals |
+| `rust-hpc-bigdata` | Активен | Мега-BIM (1–3M эл., 50M парам.): Sparse CSC, sound `RoaringBitmap` pushdown, 100% safe `BlasStore` (`le_bytes`+`zstd`+`pread` LRU), `rayon` |
+| `geo-3d-robustness` | Активен | `f64` + `federation_origin`, `Cylinder`/`Cuboid`, `glamx::DPose3`, GWN полого `TriMesh`, `IfcRelAggregates`, 2.5D CDT + `polyanya` + адаптер `rerecast 1.0`, SO(3) `proptest` |
+| `formal-smt-dsl` | Активен | `ExactRational` (`Rust VM == Z3 Real`), 6 вердиктов, `SmartTables v3`, `ascent` ДО Z3, 2-этапный AE-SMT + MARCO, монотонность таблиц, ТНПА, 2 контура DRT |
+| `ai-ontology-evals` | Создаётся на `#8` | `normacore-mcp` (`rmcp 3.x`) + State-Machine `WorkUnit`, Staging Hard-Conflict Guard, 4-уровневый маппинг + `ort` (`local-onnx`), Golden Evals |
 | `normacore-web-3d` | Создаётся на `#9` | Тонкий React 19 + `@hey-api/openapi-ts` + серверный chunked LOD в `@ifc-lite/wasm` |

@@ -1,57 +1,51 @@
 # ADR-0002: Архитектура мега-BIM (федерация 5–10 ГБ, 1–3M элементов, 50–100M параметров)
 
 - **Статус:** `ACCEPTED`
-- **Затрагивает:** `normacore-core`, `normacore-dsl`, `normacore-geo`, `normacore-engine`, `normacore-formal`, `normacore-api`, `apps/web`
+- **Затрагивает:** `normacore-core`, `normacore-dsl`, `normacore-geo`, `normacore-engine`, `normacore-formal`, `normacore-ai`, `normacore-mcp`, `normacore-api`, `apps/web`
 
 ## Контекст
 
-Типовой реальный объект (30–40-этажный ЖК на 6–10 секций с подземным паркингом или крупный завод) состоит из федерации **15–30 IFC-файлов** (АР, КР, ОВ, ВК, ЭОМ, СС) суммарно **5–10 ГБ**, содержащей **1–3 млн элементов**, **50–100 млн параметров** (разреженность ~99% по тысячам свойств онтологии) и проверяемой против **100 000+ правил**.
+Типовой реальный объект (30–40-этажный ЖК на 6–10 секций с подземным паркингом или крупный завод) состоит из федерации **15–30 IFC-файлов** (АР, КР, ОВ, ВК, ЭОМ, СС) суммарно **5–10 ГБ**, содержащей **1–3 млн элементов**, **50–100 млн параметров** (разреженность ~99% по тысячам свойств онтологии) и проверяемой против **100 000+ правил** СН/СП РБ и РФ.
 
-Стресс-расчёт выявил 8 гарантированных точек отказа при «наивной» реализации (расчёт под 200K элементов):
-1. Плоский `TriMesh` + `parry3d-f64::Bvh` на 1M элементов (300M треугольников) съедает **50–90 ГБ RAM**.
-2. Плотный SoA (1M × 5K свойств) съедает **80 ГБ RAM**; слив 50M параметров в PostgreSQL 18 (EAV/JSONB) раздувает БД на **12–15 ГБ на ревизию** и убивает `COPY`/`VACUUM`.
-3. `rkyv` по умолчанию использует 32-битные указатели и паникует на архивах > 1,2–2 ГБ, а `memmap2` конфликтует с workspace-политикой `unsafe_code = "forbid"`.
-4. `ifc-lite` хранит `Mesh.positions` в `f32` с локальным RTC-origin файла и упирается в 4 ГБ `u32`-лимит при попытке загрузить федерацию единым файлом.
-5. Глобальный `rerecast::Heightfield` по 40 этажам требует **20–25 ГБ RAM** и тихо переполняет `width: u16` на протяжённых заводах.
-6. Длинные вертикальные стояки (120 м) деградируют `rstar` R-tree с $O(\log N)$ до $O(N)$.
-7. Материализация 20M `COMPLIANT`-вердиктов в RAM/БД и отсутствие `RoaringBitmap` pushdown убивают память и CPU.
-8. Загрузка 100K правил в один Z3-контекст приводит к зависанию/OOM, а загрузка 5–10 ГБ IFC в `@ifc-lite/wasm` — к крашу 4 ГБ WASM heap.
+Аудит и проверка реальных крейтов (`ifc-lite-*`, `parry3d-f64 0.31`, `rerecast 1.0`, `polyanya 0.18`, `rkyv 0.8`, `Z3`, `IfcConvert`) выявили критические точки отказа наивной реализации:
+1. Плоский `TriMesh` + `parry3d-f64::Bvh` без инстансинга на 1M элементов съедает **50–90 ГБ RAM**; при этом `parry3d::TriMesh` — полая оболочка (объект целиком внутри стены даёт `distance > 0` и `intersection = false` без GWN).
+2. `#[derive(rkyv::Archive)]` генерирует `unsafe impl Portable` и физически несовместим с workspace-линтом `unsafe_code = "forbid"`, а `ArchivedTriMesh` в `parry3d-f64` не реализует `Shape` (всё равно требуется десериализация в heap `Arc<TriMesh>`).
+3. Плотный SoA (1M × 5K свойств) съедает **80 ГБ RAM**; слив 50M параметров в PostgreSQL 18 раздувает БД на **12–15 ГБ/ревизию**.
+4. `IfcConvert` — исключительно конвертер файлов (`LGPL-3.0` + `OCCT LGPL-2.1`), не умеющий считать `BRepExtrema_DistShapeShape`; а `ifc-lite` v41 ограничивает круговые профили 36 сегментами (1,9 мм сагитты на Ø 1000 мм), имеет per-element `Mesh::origin (f64)` и бюджет CSG (`budget::tripped()`).
+5. Глобальный `rerecast::Heightfield` по 40 этажам требует 20+ ГБ RAM, тихо усекает `width as u16`, работает в Y-up `f32`, закрывает вокселями узкие двери 800 мм и не имеет Detour-сшивки тайлов.
+6. Длинные вертикальные стояки (120 м) деградируют `rstar` с $O(\log N)$ до $O(N)$; в реальных Revit/Renga IFC сломаны `IfcRelConnectsPorts` и `IfcDoor.OperationType`, а `IfcStair`/`IfcCurtainWall` — контейнеры `IfcRelAggregates` без собственной геометрии.
+7. Наивная загрузка 100K правил в Z3 (и неверная формула $\bigwedge(ctx \to target)$ или `Z3 qe` с `UF`) ломает аудитор противоречий; дрейф округления `ScaledI64`/`Decimal` против `Z3 Real` ломает DRT.
 
 ## Принятые решения
 
-1. **Федерация и пошардовый потоковый ingest (`ModelFederation` + `ModelShard`):**
-   - Каждый IFC-файл дисциплины индексируется отдельно в `ModelShard(ShardId(u16))` с пиком RAM **1–1,5 ГБ** и единым на всю федерацию `federation_origin: DVec3`.
-   - Внутренние горячие ключи — строго плотные `u32` (`ClassId`, `RoleId`, `PropId`, `EntityId`) для нативной совместимости с `RoaringBitmap`.
-   - При инжесте `ifc-lite` координаты промоутятся в `f64` относительно `federation_origin`, а экструзии и трубы извлекаются напрямую в аналитику `f64`.
-2. **Трёхуровневая геометрия без потери точности (0% «фасетизации как в Navisworks») + адаптивный Safe Out-of-Core:**
-   - **Никакого грубого упрощения геометрии ради памяти:** инстансинг TLAS/BLAS сохраняет 100% исходных треугольников (0% потерь), просто не дублируя одинаковые шаблоны в RAM.
-   - **Tier A — Точная аналитика `f64` (0,000 мм ошибки хорды):** трубы (`IfcSweptDiskSolid` → `Capsule`/`Cylinder`), короба, простые стены и колонны (`IfcExtrudedAreaSolid` → `OBB`/`ExtrudedPoly2D`) извлекаются напрямую из STEP-параметров IFC как точные математические тела, а не многогранники (точнее фасетированного меша Navisworks и стандартного `segments=24` в `ifc-lite`).
-   - **Tier B — Субмиллиметровый `TriMesh` `f64` + TLAS/BLAS:** сложные/вырезанные/NURBS тела тесселируются с контролем хорды (`chord_deflection ≤ 0.5 мм` через `ifc-lite` High/Highest или изолированный `IfcConvert --kernel opencascade --mesher-linear-deflection 5e-4`), дедуплицируются в **BLAS** (чанки ≤ 256 МБ, `rkyv` `pointer_width_64`) и хранятся в **TLAS** (1M × 128B ≈ 128 МБ); `parry3d-f64` считает дистанции напрямую поверх `&*blas` без копирования.
-   - **Tier C — Защита «серой зоны» допуска хорды:** если на криволинейном `TriMesh` вычисленное расстояние попадает в полосу `|d - threshold| ≤ 2 * chord_deflection`, ядро не выдаёт ложный `PASS`/`FAIL`, а пересчитывает пару с повышенной точностью / точным OCCT B-Rep (CLI) или честно маркирует неопределённость допуска.
-   - **Адаптивный `MemoryBudget` без `unsafe`:** `BLAS`-чанки подгружаются 100% безопасным `pread` в LRU-кэш с настраиваемым бюджетом под железо хоста (на станции 64 ГБ — до 24–32 ГБ горячего кэша в RAM для максимальной скорости; на скромном сервере 16 ГБ — 2–4 ГБ с прозрачной подкачкой с NVMe и ровно той же точностью), без `memmap2` и без ослабления `unsafe_code = "forbid"`.
-   - **Матрица проверок (`ClashMatrix` / `SelectionSet A × SelectionSet B`):** как в Solibri/Navisworks, кросс-дисциплинарные проверки и коллизии строятся поверх `RoaringBitmap`-наборов (`ОВ Воздуховоды × КР Балки`, `ВК Трубы × ЭОМ Лотки`, по разделам/этажам) с индивидуальными допусками, а не перебором «все 3M × все 3M».
-3. **Sparse Typed Column Store (CSC) + жёсткая граница хранения A-Box:**
-   - Для каждого `PropId` хранятся `present: RoaringBitmap` + плотный типизированный вектор только существующих значений (`ScaledI64` 8B с fallback на `Decimal`, interned `u32`, `RoaringBitmap` для `bool`) + Zstd Parquet на диске (~350 МБ RAM / ~100 МБ диск на 50M параметров).
-   - **Жёсткий запрет:** сырые элементы BIM (1–3M), 50–100M параметров, 3D-меши и массовые `COMPLIANT`-вердикты **никогда не хранятся в PostgreSQL 18** — только в иммутабельных бинарных снапшотах в S3/NVMe. В PG18 живут T-Box, ChangeSets, нормы, метаданные федераций/шардов, очереди `jobs` и активные нарушения/BCF.
-4. **Тайлирование `(storey, tile_xy) + Halo` + нарезка длинных элементов + `MacroTopologyGraph`:**
-   - Каждый `SPATIAL_ORACLE` в Core IR декларирует `SpatialLocality` (`LocalTile { halo_m } | SameStorey | AdjacentStorey | GlobalGraph`).
-   - Длинные (>10 м) 1D-элементы нарезаются на сегменты AABB в broad-phase `rstar::RTree::bulk_load` (ссылаясь на один `EntityId`).
-   - Поэтажный/потайловый `rerecast` строится **только по АР-геометрии** (0 инженерки) с защитой от `u16`-переполнения, а лестницы/двери/стояки сшиваются в компактный резидентный `MacroTopologyGraph` (`petgraph`, ~20–50 МБ).
-5. **RoaringBitmap Pushdown + Streaming Result Sink:**
-   - В Core IR выделяется `RuleSelector` (дедупликация селекторов среди 100K правил + вычисление по `RoaringBitmap` за миллисекунды).
-   - Результаты прогона идут в `StreamingResultSink`: `COMPLIANT` агрегируется в битовые маски/счётчики, полные записи и 3D Evidence материализуются только для `NON_COMPLIANT` и `INDETERMINATE`.
-6. **Партиционирование 100K правил для Z3 + Chunked LOD для Web:**
-   - `normacore-formal` строит граф интерференции правил (`OntologyScope ∩` + `TargetVar ∩` + интервальный предфильтр `context`) и разбивает корпус на независимые бакеты по 5–200 правил с контент-хеш кэшем.
-   - В браузер (`@ifc-lite/wasm`) отдаётся только серверный chunked LOD + instanced поток вокруг этажа/3D Evidence (без загрузки гигабайтных IFC).
+1. **Федерация, пошардовый ingest и `IDS 1.0` Pre-Check:**
+   - Каждый IFC-файл индексируется отдельно в `ModelShard(ShardId(u16))` (`ifc-lite-core`/`ifc-lite-geometry` 41.0, `decode_at_uncached` для атрибутов, `process_element_parts`, сложение `Mesh::origin (f64) + positions (f32)` к единому `federation_origin: DVec3`, контроль `kernel::budget::tripped()` → `GeometryQuality::Failed` → `Indeterminate`).
+   - Внутренние горячие ключи — плотные `u32` (`ClassId`, `RoleId`, `PropId`, `EntityId`).
+   - Поддержка реальных грязных IFC: разбор `IfcRelAggregates` (наследование геометрии частей и свойств родителя), гибридный фильтр стыков (`IfcRelConnectsPorts`/`IfcRelNests` + геометрический контакт осей/торцов системы), верификация `IfcDoor.OperationType` по 3D-полотну, допуск на несмоделированную отделку (`finish_allowance_mm`) и **buildingSMART IDS 1.0 Data Readiness Gate** до запуска норм.
+2. **Трёхуровневая точная геометрия (0% грубой фасетизации) + 100% Safe `BlasStore`:**
+   - **Tier A (`AnalyticPrimitive`, 0,000 мм ошибки хорды):** строго **`Cylinder`** (плоские торцы, НЕ `Capsule`!) и **`Cuboid`/OBB** напрямую из `ifc-lite-geometry::extract_swept_disk` / `extract_analytic_extrusion` — **строго при `has_voids == false && !source_modified && no_boolean_ops`**. Плоскогранные тела с вырезами без дуг в `TriMesh` и так имеют 0,000 мм ошибки хорды.
+   - **Tier B (поэлементный `BlasStore` + адаптивный LRU без `rkyv` и `unsafe`):** дедуплицированные шаблоны (`IfcRepresentationMap` + контент-хеш) хранятся в pack-файлах ≤ 256 МБ в **100% safe бинарном формате (`to_le_bytes` + `zstd`)** с таблицей смещений `BlasId → (pack_id, offset_u64, len_u32, xxh3_u64)` и вычисленной верхней границей `chord_error_m`. Позиционный `pread` читает **конкретный `BlasEntry` (1–100 КБ)**, проверяет `xxh3`, собирает `Arc<TriMesh>` (`parry3d-f64 0.31`) и кладёт в адаптивный LRU (`MemoryBudget`: до 24–32 ГБ на 64 ГБ хосте или 2–4 ГБ на скромном сервере). `TlasTable` хранит `glamx::DPose3` (`parry3d_f64::math::Pose`) и AABB; `parry3d-f64` считает дистанции напрямую поверх `&*arc_trimesh` + обязательная проверка полого `TriMesh` через `GWN (f64)` при пересечении AABB.
+   - **Tier C (честная защита «серой зоны» `|d - threshold| ≤ chord_error_a + chord_error_b`):** (а) для аналитических профилей/дуг — локальная перетесселяция в Rust до `0.05 мм`; (б) для NURBS/`IfcAdvancedBrep` — опциональный трейт `ExternalBrepFallback` (вырезание минимального STEP-подграфа двух элементов в крошечный `.ifc` → батчевая перетесселяция через `IfcConvert --kernel opencascade --mesher-linear-deflection 5e-5` с жёстким таймаутом и OS-kill); (в) если граница не разрешена или CLI отсутствует — честный Fail-Closed `Indeterminate(ToleranceBoundary)`.
+3. **Sparse Typed CSC (хранение) vs `ExactRational` (вычисления) + граница A-Box вне PG18:**
+   - В A-Box CSC хранятся `present: RoaringBitmap` + плотные колонки (`ScaledI64` 8B с колоночным `scale: i8` и overflow-колонкой, `u32` интернированные строки, `RoaringBitmap` для `bool`) + Zstd Parquet на диске (**0 строк A-Box в PostgreSQL 18**).
+   - Вычисления в Core IR / Rust VM / SMT идут в **точной рациональной арифметике `ExactRational` (`i128/i128` + fallback `BigRational` == нативный `Z3 Real`)** + явный оператор `Round(mode, step)` и защита `den == 0 → Err(DivByZero)` (0 дрейфа в DRT, 0 переполнений `i64`).
+4. **Матрица проверок, тайлирование, эвакуация СН/СП и `StreamingResultSink`:**
+   - Первоклассная **`ClashMatrix` (`SelectionSet A × SelectionSet B` на `RoaringBitmap`)** + sound **`RuleSelector` Pushdown** (`matches(P) | !present(p)`, без молчаливого отсева отсутствующих атрибутов!).
+   - **`StreamingResultSink`:** `COMPLIANT` и `NOT_APPLICABLE` → битовые маски/счётчики; `INSUFFICIENT_INFORMATION` → компактная агрегация `(rule_id, missing_prop_id) → RoaringBitmap` + репрезентативные примеры; полные записи и 3D Evidence → `NON_COMPLIANT`, `INDETERMINATE`, `HUMAN_REQUIRED`.
+   - Нарезка длинных (>10 м) 1D-элементов в `rstar::RTree::bulk_load`; поэтажная эвакуация по СН/СП на **точном 2D/2.5D векторном графе проходимости (`i_overlay` + CDT → `polyanya` `default-features = false`)** для дверей 800 мм и вычета дверных полотен + тонкий адаптер для потайлового `rerecast 1.0` (Z-up→Y-up) + **истинная 3D-длина лестничных маршей**, рассредоточенность выходов ($1.5\sqrt{P}$, $0.33D$) и потоки людей в `MacroTopologyGraph`.
+5. **2-этапный AE-SMT в Z3 + `ascent` ДО Z3 + `normacore-mcp` State-Machine:**
+   - `ascent` Datalog применяет `overrides[]`/`except`/`lex superior/posterior/specialis` и `RegulatoryScope` **ДО** Z3, замыкает бакеты по `DerivedProperties` и режет по атомарным контекстным ячейкам.
+   - Z3 проверяет истинную формулу противоречия $\exists x_{\text{ctx}}\forall y_{\text{var}}$ (Fast-path `SAT(ctx)` + `UNSAT(target)` + MARCO с бюджетом `max_muses_per_bucket`; Parametric-path без `UF` через `LRA`/`LIA` проекцию / CEGAR; **запрет `Z3 qe` на `UF`**) и выдаёт честные 5 статусов находок (`PROVEN_CONFLICT` vs `CONDITIONAL_SPATIAL_CONFLICT` и др.).
+   - MCP вынесен в верхнеуровневый крейт `normacore-mcp` (`rmcp 3.x`) поверх серверной машины состояний `DigitizationJob → WorkUnit`; в браузер (`@ifc-lite/wasm`) отдаётся только серверный chunked LOD.
 
 ## Отклонённые альтернативы
 
-- **Грубая фасетизация всех тел как в Navisworks:** даёт высокую скорость отображения, но превращает трубы и криволинейные поверхности в многогранники с ошибками в миллиметры/сантиметры, неприемлемыми для проверки строительных норм.
-- **Плоские `TriMesh` и плотный SoA в RAM без инстансинга и CSC:** приводят к 50–90 ГБ RAM на геометрию и 80 ГБ RAM на разреженные параметры на 1M элементов.
-- **Хранение A-Box (элементов, параметров, `COMPLIANT`-вердиктов) в PostgreSQL 18 (EAV/JSONB):** раздувает БД на 12–15 ГБ на ревизию, убивает `COPY`/`VACUUM` и мешает инкрементальным снапшотам.
-- **`memmap2` + `rkyv::access_unchecked`:** требует ослабления `unsafe_code = "forbid"` и не даёт предсказуемого лимита RSS в Docker при вытеснении страниц ОС; безопасный `pread` + адаптивный LRU-кэш решает задачу без `unsafe`.
+- **`rkyv` + `memmap2` в `BlasStore`:** `#[derive(rkyv::Archive)]` несовместим с `unsafe_code = "forbid"`, а `ArchivedTriMesh` не реализует `parry3d::Shape`; 100% safe бинарный pack-формат + `zstd` + поэлементный `pread` проще, быстрее на точечных чтениях и полностью безопасен.
+- **Грубая фасетизация как в Navisworks:** искажает зазоры и коллизии на миллиметры/сантиметры.
+- **Выдуманный «`IfcConvert` B-Rep distance CLI»:** `IfcConvert` — только конвертер файлов; используется строго как опциональный перетесселятор минимальных NURBS-подграфов.
+- **Плоские `TriMesh` / плотный SoA / A-Box в PG18 / `bosk` (не умеет multiclass):** не выдерживают реальный масштаб или производственные требования.
 
 ## Последствия
 
-- **Плюсы:** пиковая RAM воркера падает с 80–150 ГБ до **4–8 ГБ на 1M элементов (8–16 ГБ на 3M)**; сохраняется `unsafe_code = "forbid"`; инкрементальная перепроверка 1 изменённого раздела занимает 3–10 сек.
-- **Цена:** чуть более строгие контракты типов в `normacore-core` (`u32`-ID, `ScaledI64`, `ModelShard`) и `normacore-dsl` (`RuleSelector`, `SpatialLocality`) на старте — окупается полным отсутствием переписывания ядра под реальные объекты.
+- **Плюсы:** 100% сохранение `unsafe_code = "forbid"`; 0% грубой фасетизации; честная математическая эквивалентность `Rust VM == Z3`; пик RAM 4–8 ГБ на 1M элементов (адаптивно до 32 ГБ кэша на 64 ГБ хосте); покрытие реальных СН/СП РБ и РФ.
+- **Цена:** строгие контракты типов на старте (`u32`-ID, `ExactRational`, `SmartTables v3`, `DerivedProperties`, `RegulatoryScope`) и разбивка `normacore-geo` на две чистые волны (`#5A` и `#5B`).

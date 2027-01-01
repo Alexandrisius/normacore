@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Alexandrisius/normacore"
-rust-version = "1.88"
+rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
@@ -40,3 +40,15 @@ panic = "deny"
 todo = "warn"
 unimplemented = "deny"
 module_name_repetitions = "allow"
+# Шумные для 3D-геометрии и HPC числовые касты и длины функций не должны тормозить разработку.
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+# Оптимизация зависимостей в dev/test профиле ускоряет parry3d-f64/rerecast/roaring в 10–30×.
+[profile.test.package."*"]
+opt-level = 2

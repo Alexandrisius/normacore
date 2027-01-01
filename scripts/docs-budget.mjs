@@ -41,7 +41,7 @@ function walkFiles(dirPath) {
   return result;
 }
 
-/** Удаляет fenced code blocks (``` или ~~~), чтобы примеры кода не давали ложных срабатываний. */
+/** Удаляет fenced code blocks (``` или ~~~), не срабатывая на однострочные inline-бэктики. */
 export function stripFencedCodeBlocks(content) {
   const lines = content.split(/\r?\n/);
   const kept = [];
@@ -49,26 +49,51 @@ export function stripFencedCodeBlocks(content) {
   let fenceLen = 0;
 
   for (const line of lines) {
-    const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})/);
-    if (!fenceChar && openMatch) {
-      fenceChar = openMatch[1][0];
-      fenceLen = openMatch[1].length;
-      continue;
-    }
-    if (fenceChar) {
-      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
-      if (closeRe.test(line)) {
-        fenceChar = null;
-        fenceLen = 0;
+    if (!fenceChar) {
+      // По CommonMark info-строка бэктикового fence не может содержать символ '`'.
+      const btOpen = line.match(/^[ \t]*(`{3,})[^`]*$/);
+      const tildeOpen = line.match(/^[ \t]*(~{3,})[^~]*$/);
+      const openMatch = btOpen ?? tildeOpen;
+      if (openMatch) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        continue;
       }
+      kept.push(line);
       continue;
     }
-    kept.push(line);
+    const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
+    if (closeRe.test(line)) {
+      fenceChar = null;
+      fenceLen = 0;
+    }
   }
   return kept.join('\n');
 }
 
-/** Разбирает однострочное значение в кавычках или plain-строку YAML с корректным экранированием. */
+/** Проверяет, закрыта ли кавычка в строке YAML (учитывая экранирование). */
+function hasClosingQuote(str, quote) {
+  if (quote === '"') {
+    for (let i = 1; i < str.length; i += 1) {
+      if (str[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (str[i] === '"') return true;
+    }
+    return false;
+  }
+  for (let i = 1; i < str.length; i += 1) {
+    if (str[i] === "'" && str[i + 1] === "'") {
+      i += 1;
+      continue;
+    }
+    if (str[i] === "'") return true;
+  }
+  return false;
+}
+
+/** Разбирает строковое значение в кавычках или plain-строку YAML с корректным экранированием. */
 function parseYamlInlineValue(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -107,7 +132,7 @@ function parseYamlInlineValue(raw) {
   return trimmed;
 }
 
-/** Построчно разбирает YAML frontmatter (с поддержкой BOM, block scalars >/| и многострочных отступов). */
+/** Построчно разбирает YAML frontmatter (BOM, block scalars >/|, многострочные кавычки и отступы). */
 export function parseFrontmatter(content) {
   const clean = content.replace(/^\uFEFF/, '');
   const lines = clean.split(/\r?\n/);
@@ -177,19 +202,34 @@ export function parseFrontmatter(content) {
       continue;
     }
 
-    // Значение на той же строке (возможно с продолжением на следующих строках с отступом для plain scalar).
-    if (!rest.startsWith('"') && !rest.startsWith("'")) {
-      const parts = [rest];
-      while (i + 1 < fmLines.length) {
+    // Многострочные значения в кавычках ("..." или '...').
+    if (rest.startsWith('"') || rest.startsWith("'")) {
+      const quote = rest[0];
+      let combined = rest;
+      while (!hasClosingQuote(combined, quote) && i + 1 < fmLines.length) {
         const nextLine = fmLines[i + 1];
-        if (!/^[ \t]+\S/.test(nextLine)) break;
-        parts.push(nextLine.trim());
+        if (!nextLine.trim()) {
+          combined += '\n';
+          i += 1;
+          continue;
+        }
+        if (!/^[ \t]+/.test(nextLine)) break;
+        combined += ` ${nextLine.trim()}`;
         i += 1;
       }
-      result[key] = parts.join(' ').trim();
-    } else {
-      result[key] = parseYamlInlineValue(rest);
+      result[key] = parseYamlInlineValue(combined);
+      continue;
     }
+
+    // Plain scalar (с опциональным переносом на строки с отступом).
+    const parts = [rest];
+    while (i + 1 < fmLines.length) {
+      const nextLine = fmLines[i + 1];
+      if (!/^[ \t]+\S/.test(nextLine)) break;
+      parts.push(nextLine.trim());
+      i += 1;
+    }
+    result[key] = parts.join(' ').trim();
   }
 
   return result;
@@ -224,10 +264,8 @@ export function checkLiveRepoPaths(root, absFile, failures) {
   for (const match of content.matchAll(/`([^`\r\n]+)`/g)) {
     const raw = match[1].trim();
     if (!/^(?:crates|docs|scripts|contracts|\.agents)\//.test(raw)) continue;
-    // Пропускаем шаблонные пути с масками, угловыми скобками, многоточиями или пробелами (команды).
     if (/[*<>]|\.\.\.|\s/.test(raw)) continue;
 
-    // Срезаем опциональный суффикс :строка или :начало-конец и хвостовой слэш.
     const candidate = raw.replace(/:[0-9]+(?:-[0-9]+)?$/, '').replace(/\/$/, '');
     if (checked.has(candidate)) continue;
     checked.add(candidate);
@@ -236,6 +274,19 @@ export function checkLiveRepoPaths(root, absFile, failures) {
       failures.push(`${relFile}: мёртвая или неверная по регистру ссылка \`${candidate}\` — актуализируй по правилу зеркала`);
     }
   }
+}
+
+/** Проверяет, указывает ли путь внутри references/ на другой файл в том же каталоге references/. */
+function isCrossRefInsideReferences(root, refsDir, selfPath, rawTarget) {
+  if (/^https?:\/\//i.test(rawTarget) || !/\.md$/i.test(rawTarget)) return false;
+  const resolved = /^(?:\.agents|docs|crates|scripts|contracts)\//.test(rawTarget)
+    ? path.resolve(root, rawTarget)
+    : rawTarget.startsWith('references/')
+      ? path.resolve(path.dirname(refsDir), rawTarget)
+      : path.resolve(refsDir, rawTarget);
+  const relToRefs = path.relative(refsDir, resolved);
+  const insideRefs = relToRefs !== '' && !relToRefs.startsWith('..') && !path.isAbsolute(relToRefs);
+  return insideRefs && path.resolve(resolved) !== path.resolve(selfPath);
 }
 
 /** Проверяет инварианты системы навыков (.agents/skills/) и целостность ссылок. */
@@ -254,11 +305,11 @@ function checkSkillsIntegrity(root, failures, report) {
 
     for (const dirName of skillDirs) {
       const skillDir = path.join(skillsRoot, dirName);
-      const skillFile = path.join(skillDir, 'SKILL.md');
-      if (!fs.existsSync(skillFile)) {
-        failures.push(`.agents/skills/${dirName}: отсутствует SKILL.md`);
+      if (!existsExactCase(skillDir, 'SKILL.md')) {
+        failures.push(`.agents/skills/${dirName}: отсутствует файл SKILL.md (регистр важен)`);
         continue;
       }
+      const skillFile = path.join(skillDir, 'SKILL.md');
 
       const rawContent = fs.readFileSync(skillFile, 'utf8');
       const fm = parseFrontmatter(rawContent);
@@ -268,11 +319,12 @@ function checkSkillsIntegrity(root, failures, report) {
         if (fm.name !== dirName) {
           failures.push(`.agents/skills/${dirName}/SKILL.md: frontmatter name (${fm.name ?? 'отсутствует'}) != имени папки (${dirName})`);
         }
-        if (!fm.description) {
-          failures.push(`.agents/skills/${dirName}/SKILL.md: отсутствует description в YAML frontmatter`);
-        } else if (fm.description.length > MAX_SKILL_DESCRIPTION_CHARS) {
+        const desc = typeof fm.description === 'string' ? fm.description.trim() : '';
+        if (!desc) {
+          failures.push(`.agents/skills/${dirName}/SKILL.md: отсутствует непустой description в YAML frontmatter`);
+        } else if (desc.length > MAX_SKILL_DESCRIPTION_CHARS) {
           failures.push(
-            `.agents/skills/${dirName}/SKILL.md: description ${fm.description.length} > ${MAX_SKILL_DESCRIPTION_CHARS} символов — сократи триггер`,
+            `.agents/skills/${dirName}/SKILL.md: description ${desc.length} > ${MAX_SKILL_DESCRIPTION_CHARS} символов — сократи триггер`,
           );
         }
       }
@@ -293,8 +345,8 @@ function checkSkillsIntegrity(root, failures, report) {
       }
 
       // Проверяем каталог references/: ровно 1 уровень (без подпапок), лимит ≤ 15 КБ, без перекрёстных ссылок.
-      const refsDir = path.join(skillDir, 'references');
-      if (fs.existsSync(refsDir)) {
+      if (existsExactCase(skillDir, 'references')) {
+        const refsDir = path.join(skillDir, 'references');
         for (const entry of fs.readdirSync(refsDir, { withFileTypes: true })) {
           const entryPath = path.join(refsDir, entry.name);
           const entryRel = path.relative(root, entryPath).replaceAll('\\', '/');
@@ -313,20 +365,16 @@ function checkSkillsIntegrity(root, failures, report) {
           }
 
           const refStripped = stripFencedCodeBlocks(fs.readFileSync(entryPath, 'utf8'));
-          // Запрещаем любые markdown-ссылки или backtick-пути на другие .md файлы внутри references/.
           for (const linkMatch of refStripped.matchAll(/\[[^\]]*\]\(([^)\s#]+)(?:#[^)]*)?\)/g)) {
             const target = linkMatch[1];
-            if (/^https?:\/\//i.test(target)) continue;
-            if (/\.md$/i.test(target) && (!target.includes('/') || target.startsWith('./') || target.startsWith('references/'))) {
-              const targetName = path.basename(target);
-              if (targetName !== entry.name) {
-                failures.push(`${entryRel}: запрещена ссылка на другой файл references/ (${target}, макс. глубина = 1)`);
-              }
+            if (isCrossRefInsideReferences(root, refsDir, entryPath, target)) {
+              failures.push(`${entryRel}: запрещена ссылка на другой файл references/ (${target}, макс. глубина = 1)`);
             }
           }
-          for (const btMatch of refStripped.matchAll(/`(?:\.\/)?(references\/[A-Za-z0-9_.-]+\.md)`/g)) {
-            if (path.basename(btMatch[1]) !== entry.name) {
-              failures.push(`${entryRel}: запрещена ссылка на другой файл references/ (${btMatch[1]}, макс. глубина = 1)`);
+          for (const btMatch of refStripped.matchAll(/`([^`\r\n]+\.md)`/g)) {
+            const target = btMatch[1].trim();
+            if (isCrossRefInsideReferences(root, refsDir, entryPath, target)) {
+              failures.push(`${entryRel}: запрещена ссылка на другой файл references/ (${target}, макс. глубина = 1)`);
             }
           }
 
@@ -349,11 +397,11 @@ export function validateDocsBudget(root) {
   const report = [];
 
   for (const rule of FILE_LIMITS) {
-    const abs = path.join(root, rule.relPath);
-    if (!fs.existsSync(abs)) {
-      failures.push(`Отсутствует обязательный системный файл: ${rule.relPath}`);
+    if (!existsExactCase(root, rule.relPath)) {
+      failures.push(`Отсутствует обязательный системный файл (или неверен регистр): ${rule.relPath}`);
       continue;
     }
+    const abs = path.join(root, rule.relPath);
     const size = fs.statSync(abs).size;
     const kb = (size / 1024).toFixed(1);
     const maxKb = (rule.maxBytes / 1024).toFixed(0);

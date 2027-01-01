@@ -1,42 +1,42 @@
 ---
 name: geo-3d-robustness
-description: "Робастная 3D-геометрия Solibri-класса в normacore-geo (f64, federation_origin, Fail-Closed): TLAS/BLAS + AnalyticPrimitives, пошардовый ifc-lite ingest, GWN на дырявых мешах, нарезка длинных AABB в rstar, поэтажный rerecast + MacroTopologyGraph и SO(3) proptest."
+description: "Робастная 3D-геометрия Solibri-класса в normacore-geo (f64, federation_origin, Fail-Closed): Cylinder/Cuboid Tier A, safe BlasStore+TLAS (glamx::DPose3), пошардовый ifc-lite-core/geometry, GWN на полых/дырявых мешах, ClashMatrix, 2.5D CDT+polyanya и SO(3) proptest."
 ---
 
 # Робастная 3D-геометрия Solibri-класса (`normacore-geo`)
 
-Вся математика опирается на `docs/specs/geo-algebra-solibri.md` и `docs/architecture/adr/0002-mega-bim-federation-and-out-of-core.md`. Главные враги — потеря точности на госкоординатах, OOM на 1M элементов, дырявые IFC-меши и тихий ложный `PASS`.
+Опора: `docs/specs/geo-algebra-solibri.md` и `docs/architecture/adr/0002-mega-bim-federation-and-out-of-core.md`. Главные враги — потеря точности на госкоординатах, ложный `PASS` на полых/дырявых IFC-мешах, OOM на 1M элементов и грязные выгрузки Revit/Renga.
 
-## 1. Точность `f64`, федерация и Fail-Closed (I8)
+## 1. Точность `f64`, реальный `ifc-lite` v41 и Fail-Closed (I8)
 
-- **Единый `federation_origin: DVec3`:** все 15–30 IFC-шардов сдвигаются к одному origin федерации ДО построения геометрии. Запрещено хранить разные `model_origin` у шардов одной федерации без приведения.
-- **Скрытый `f32` в `ifc-lite`:** `ifc-lite` выдаёт `Mesh.positions` в `f32` с локальным RTC-origin. Обязательно переводи вершины в `f64` со сдвигом к `federation_origin`, а для `IfcExtrudedAreaSolid` / `IfcSweptDiskSolid` извлекай аналитику напрямую в `f64`.
-- **Fail-Closed:** `NaN`, `Inf`, вырожденный треугольник (`area < ε`), сингулярная матрица (`|det| < ε`), невалидный NURBS без успешного `IfcConvert` → `GeometryQuality::Failed` → вердикт **`Indeterminate`** (никогда `PASS` и никогда `unwrap()`).
-- **Предикаты без хрупких `eps`-хаков:** используй адаптивные предикаты (`robust` / Shewchuk) для 2D/3D ориентации и явный `enum` состояний (`Inside | PartialOverlap | Boundary | Outside`), а не разбросанные `d < 1e-6`.
+- **Реальные крейты и типы:** `ifc-lite-core`, `ifc-lite-geometry`, `ifc-lite-processing` (`41.0`, `MPL-2.0`, используют `nalgebra 0.35`); `parry3d-f64 0.31` использует **`glamx 0.3::DPose3` (`parry3d_f64::math::Pose`)** и `glam 0.33::DVec3` (устаревший `Isometry3<f64>` удалён с 0.26!). Держи явный адаптер `nalgebra → glamx` на границе ingest.
+- **Единый `federation_origin: DVec3` и скрытые ловушки `ifc-lite`:**
+  - Инжести строго по 1 `ModelShard` за раз (`decode_at_uncached` для атрибутов, `process_element_parts` вместо `process_element`).
+  - Складывай per-element `Mesh::origin (f64) + positions (f32)` в `f64` и переводи к единому `federation_origin: DVec3`.
+  - Обязательно проверяй **`kernel::budget::tripped()`** (CSG-бюджет `ifc-lite`) → `GeometryQuality::Failed` → `Indeterminate` (никогда `PASS`!).
+- **Грязные IFC (Revit/Renga/Archicad):**
+  - Разбирай **`IfcRelAggregates`** (наследование геометрии дочерних `IfcStairFlight`/`IfcMember` к контейнеру и свойств родителя к частям).
+  - Топологический фильтр стыков: гибрид `IfcRelConnectsPorts` (IFC2x3 `IfcRelConnectsPortToElement`, IFC4 `IfcRelNests`) + **геометрический fallback** по совпадению торцов/осей одной системы.
+  - Проверяй сторону открывания двери по фактической 3D-геометрии полотна (в Revit `IfcDoor.OperationType` часто инвертирован); учитывай параметр `finish_allowance_mm`.
 
-## 2. Масштаб 1–3M элементов: TLAS/BLAS, R-tree, `rerecast`
+## 2. Tier A/B/C без потери точности и защита полого `TriMesh`
 
-- **Трёхуровневое представление геометрии без потери точности (0% «фасетизации как в Navisworks»):**
-  1. `AnalyticPrimitive` (`Capsule`/`Cylinder`, `OBB`, `ExtrudedPoly2D` в `f64`) напрямую из STEP-параметров IFC — 0,000 мм ошибки хорды (в отличие от дефолтных 24 сегментов в `ifc-lite`, дающих до 4 мм ошибки на трубе Ø 1000 мм).
-  2. `BlasStore` — субмиллиметровые (`chord_deflection ≤ 0.5 мм` через `ifc-lite` High/Highest или `IfcConvert --kernel opencascade --mesher-linear-deflection 5e-4`) дедуплицированные шаблоны без потери треугольников, чанки ≤ 256 МБ, **адаптивный `MemoryBudget` LRU-кэш** `parry3d-f64::TriMesh` (на 64 ГБ хосте держит модель горячей в RAM; на 16 ГБ — свопит с NVMe).
-  3. `TlasTable` — плотный массив инстансов (~128B/шт.); дистанции считаются `parry3d_f64::query::distance(&iso1, &*blas1, &iso2, &*blas2)`. При попадании криволинейного `TriMesh` в «серую зону» `|d - threshold| ≤ 2 * chord_deflection` — уточнение (высокая тесселяция / OCCT B-Rep) без ложного вердикта.
-- **Матрица проверок (`ClashMatrix` / `SelectionSet A × SelectionSet B`):** коллизии и расстояния всегда фильтруются по `RoaringBitmap`-наборам дисциплин/разделов/этажей (как в Solibri/Navisworks), а не перебором «все × все».
-- **Длинные 1D-элементы в `rstar`:** стояки/магистрали длиной > 10 м **нарезай на сегменты AABB** при загрузке через `RTree::bulk_load` (все сегменты ссылаются на один `EntityId`), иначе гигантский AABB разрушит дерево с $O(\log N)$ до $O(N)$.
-- **Топологический фильтр стыков:** в проверках расстояний и коллизий автоматически исключай штатные соединения одной ветки (`IfcRelConnectsPorts` / общие узлы в `MacroTopologyGraph`).
-- **Поэтажный и потайловый `rerecast`:**
-  - Никогда не строй единый `Heightfield` на 40 этажей целиком (OOM 20+ ГБ) и всегда проверяй, что размер сетки тайла `< u16::MAX` (в `rerecast` есть молчаливое усечение `width as u16`!).
-  - Подавай в `rerecast` **только архитектурные проходимые/преграждающие классы** (полы, стены, двери, лестницы, колонны — 0 труб/кабелей).
-  - Сшивай этажи через порталы лестниц/лифтов/дверей в резидентный **`MacroTopologyGraph` (`petgraph`)**.
+- **Tier A (`AnalyticPrimitive`, 0,000 мм ошибки хорды):** строго **`Cylinder`** (плоские торцы — **НИКОГДА `Capsule`** с полусферами!) и **`Cuboid`/OBB** из `extract_swept_disk` / `extract_analytic_extrusion` — **строго при `has_voids == false && !source_modified && no_boolean_ops`**. Плоскогранные тела с вырезами без дуг в `TriMesh` и так имеют 0,000 мм ошибки.
+- **Tier B (поэлементный safe `BlasStore` + адаптивный LRU):** pack-файлы ≤ 256 МБ (`le_bytes` + `zstd` + индекс `BlasId → (pack_id, offset, len, xxh3)`, 0 `rkyv`/`unsafe`). Для каждого криволинейного меша храни вычисленную границу `chord_error_m` (`ifc-lite` ограничивает круговые профили 36 сегментами → 1,9 мм на Ø 1000 мм!). `TlasTable` хранит `DPose3` + AABB; `parry3d-f64` считает дистанции поверх `&*arc_trimesh`.
+- **КРИТИЧНО — полый `TriMesh` в `parry3d-f64`:** `distance()` и `intersection_test()` рассматривают `TriMesh` как полую оболочку! Если объект B целиком внутри замкнутой стены A, `parry3d` вернёт `distance > 0` и `intersection = false`. При пересечении AABB **обязательно проверяй вложенность опорной вершины через `GWN (f64)`** → если `Inside`, `distance = 0.0` и `intersection = true`.
+- **Честный Tier C («серая зона» `|d - threshold| ≤ chord_error_a + chord_error_b`):** (1) локальная перетесселяция в Rust до `0.05 мм` из `extract_analytic_*`; (2) для NURBS/`IfcAdvancedBrep` — опциональный трейт `ExternalBrepFallback` (минимальный STEP-подграф → `IfcConvert --kernel opencascade --mesher-linear-deflection 5e-5` строго через `Command::new` без shell, с таймаутом/лимитом памяти и OS-kill, валидированными путями кэша; `IfcConvert` НЕ считает `BRepExtrema`!); (3) иначе честный Fail-Closed `Indeterminate(ToleranceBoundary)`.
 
-## 3. Грязные меши (GWN) и обязательные `proptest`-инварианты
+## 3. Пространственные индексы, `ClashMatrix` и эвакуация СН/СП
 
-- **Containment без `contains_point` на дырявых мешах:** применяй 2.5D-призму (где применимо) + **Generalized Winding Number (`f64`, формула Van Oosterom–Strackee)** с защитой от вырожденных треугольников и точкой на грани (`Boundary`).
-- **Обязательные свойства в тестах (`proptest`):**
-  1. **SO(3)-инвариантность:** случайный поворот всей сцены даёт те же расстояния и вердикты (`|Δ| < 1e-6` м).
-  2. **Госкоординаты:** перенос на `(500_000.0, 6_000_000.0, 150.0)` сохраняет точность.
-  3. **Грязная геометрия:** вывернутые нормали и микрощели не ломают GWN; сломанный меш даёт `Indeterminate`.
-  4. **Масштаб:** тест 40-этажной синтетической башни в `rerecast` (пик < 512 МБ RAM) + бенчмарк на 1 000 000 инстансов.
+- **`ClashMatrix` (`SelectionSet A × SelectionSet B`)** на `RoaringBitmap` + **нарезка длинных (>10 м) 1D-элементов** на сегменты AABB для `rstar 0.13::RTree::bulk_load`.
+- **Эвакуация по СН/СП (Ядро 5):**
+  - Базовый поэтажный слой — **точный 2D/2.5D векторный граф проходимости (`i_overlay` + CDT → `polyanya 0.18` с `default-features = false`)**: не закрывает вокселями двери 800 мм и поддерживает вычет открытого дверного полотна (СП 1.13130 п. 4.3.3).
+  - При использовании `rerecast 1.0` для сложной 3D-топографии: пиши тонкий адаптер к `polyanya` (избегая конфликта с `rerecast 0.5`), делай преобразование **`Z-up (f64) → локальный origin тайла → Y-up (f32)`** с сохранением CCW, проверяй `tile_cells < u16::MAX`, фильтруй строго АР-слои и сшивай границы тайлов вручную.
+  - Лестничные марши в `MacroTopologyGraph` считай по **истинной 3D-длине уклона** (2D `polyanya` занижает на 15–25%), добавляй рассредоточенность выходов ($1.5\sqrt{P}$, $0.33D$) и потоки людей.
+
+## 4. Обязательные `proptest`-инварианты
+- SO(3)-вращение (`|Δ| < 1e-6` м), сдвиг `(500_000, 6_000_000, 150)`, GWN на дырявых мешах + полый `TriMesh`, `IfcRelAggregates`, серая зона цилиндра, 40-этажная башня и бенчмарк 1M инстансов.
 
 ## Gotchas
-- **[rerecast]** `Heightfield` использует `width: u16` / `height: u16` с молчаливым кастом при переполнении → обязательный тайлинг и assert `tile_cells < u16::MAX` до сборки.
-- **[ifc-lite]** `DenseEntityIndex` ограничен `u32` (файлы > 4 ГБ) → инжестить федерацию строго по 1 `ModelShard` за раз.
+- **[parry3d-f64]** `TriMesh` полый при `distance()`/`intersection_test()` → всегда проверять вложенность опорной точки через `GWN (f64)` при пересечении AABB.
+- **[rerecast 1.0]** Жёстко работает в **Y-up `f32`** с тихим кастом `width as u16` и не сшивает тайлы сам → преобразовывать `Z-up → Y-up`, проверять `< u16::MAX` и сшивать порталы явно.

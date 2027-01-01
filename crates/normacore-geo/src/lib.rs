@@ -1,16 +1,16 @@
-//! Геометрическое и пространственное ядро `NormaCore` (`f64` + сдвиг `model_origin`).
-//! Отвечает за IFC-ingest в канонический снапшот, R-tree, 3D-предикаты и пути эвакуации.
+//! Геометрическое и пространственное ядро `NormaCore` (`f64` + единый `federation_origin`).
+//! Отвечает за пошардовый IFC-ingest, safe `BlasStore`/`TLAS`, `rstar`, 6 Solibri-ядер и эвакуацию СН/СП.
 
 use normacore_core::GeometryQuality;
 
 /// Трёхмерная точка в двойной точности (`f64`) в локальной системе модели (метры).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LocalPoint3 {
-    /// Координата X после вычитания `model_origin`.
+    /// Координата X после вычитания `federation_origin`.
     pub x: f64,
-    /// Координата Y после вычитания `model_origin`.
+    /// Координата Y после вычитания `federation_origin`.
     pub y: f64,
-    /// Координата Z после вычитания `model_origin`.
+    /// Координата Z после вычитания `federation_origin`.
     pub z: f64,
 }
 

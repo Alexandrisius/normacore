@@ -1,7 +1,7 @@
 /**
  * Автоматические тесты стража документации и памяти NormaCore (scripts/docs-budget.mjs).
- * Покрывают YAML frontmatter (block scalars, BOM, кавычки, пустые поля), fenced-блоки,
- * регистрочувствительность путей на Windows и 1-уровневую глубину references/.
+ * Покрывают YAML frontmatter (block scalars, BOM, многострочные кавычки, пустые поля),
+ * fenced и inline код-блоки, регистрочувствительность путей и глубину references/.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -32,33 +32,40 @@ function makeTempRepo() {
   return dir;
 }
 
-test('parseFrontmatter: обрабатывает BOM, экранированные кавычки и block scalars (> / |-)', () => {
+test('parseFrontmatter: BOM, экранированные и многострочные кавычки, block scalars (> / |-)', () => {
   const withBomAndEscapes = `\uFEFF---\nname: sample\ndescription: "Текст с \\"кавычками\\" внутри"\n---\n# Body`;
   const fm1 = parseFrontmatter(withBomAndEscapes);
   assert.equal(fm1.name, 'sample');
   assert.equal(fm1.description, 'Текст с "кавычками" внутри');
 
+  const multilineQuoted = `---\nname: sample\ndescription: "строка 1\n  ${'y'.repeat(420)}"\n---\n`;
+  const fmQuoted = parseFrontmatter(multilineQuoted);
+  assert.ok(fmQuoted.description.length > 420, 'многострочная строка в кавычках не должна обрезаться на 1-й строке');
+
   const folded = `---\nname: sample\ndescription: >-\n  Первая строка\n  ${'x'.repeat(410)}\n---\n`;
   const fm2 = parseFrontmatter(folded);
-  assert.ok(fm2.description.length > 400, 'folded scalar должен возвращать полную длину, а не ">"');
+  assert.ok(fm2.description.length > 400);
 
   const literal = `---\nname: sample\ndescription: |-\n  Строка A\n  Строка B\n---\n`;
   const fm3 = parseFrontmatter(literal);
   assert.equal(fm3.description, 'Строка A\nСтрока B');
 
-  const multilineIndented = `---\nname: sample\ndescription:\n  часть 1\n  часть 2\n---\n`;
-  const fm4 = parseFrontmatter(multilineIndented);
-  assert.equal(fm4.description, 'часть 1 часть 2');
-
   const emptyField = `---\nname: sample\ndescription:\nmodel: inherit\n---\n`;
   const fm5 = parseFrontmatter(emptyField);
-  assert.equal(fm5.description, null, 'пустой description не должен съедать следующий ключ');
+  assert.equal(fm5.description, null);
 });
 
-test('stripFencedCodeBlocks: вырезает примеры кода и сохраняет основной текст', () => {
-  const md = 'Живая ссылка `docs/ok.md`.\n```md\nФейк `crates/nonexistent/lib.rs`\n```\nПосле блока.';
+test('stripFencedCodeBlocks: вырезает fenced-блоки, но сохраняет однострочные inline triple backticks', () => {
+  const md = [
+    '```cmd``` — однострочный inline пример с `docs/architecture/invariants.md`.',
+    '```md',
+    'Фейк `crates/nonexistent/lib.rs`',
+    '```',
+    'После блока.',
+  ].join('\n');
   const stripped = stripFencedCodeBlocks(md);
-  assert.ok(stripped.includes('docs/ok.md'));
+  assert.ok(stripped.includes('docs/architecture/invariants.md'));
+  assert.ok(stripped.includes('После блока.'));
   assert.ok(!stripped.includes('crates/nonexistent/lib.rs'));
 });
 
@@ -72,7 +79,28 @@ test('existsExactCase: ловит несовпадение регистра да
   }
 });
 
-test('validateDocsBudget: ловит ошибки навыков, references/ глубину, размер и мёртвые пути', () => {
+test('validateDocsBudget: позитивный сценарий на валидном репозитории с навыком и references/', () => {
+  const repo = makeTempRepo();
+  try {
+    const skillDir = path.join(repo, '.agents/skills/good-skill');
+    fs.mkdirSync(path.join(skillDir, 'references'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs/gotchas'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: good-skill\ndescription: "Короткое точное описание навыка."\n---\nСм. `references/guide.md` и `docs/architecture/invariants.md`.\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(skillDir, 'references/guide.md'), '# Справочник\nСм. `docs/process/workflow.md`.\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs/gotchas/host.md'), '# Ловушки\nСм. `AGENTS.md`.\n', 'utf8');
+
+    const res = validateDocsBudget(repo);
+    assert.equal(res.ok, true, res.failures.join('\n'));
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('validateDocsBudget: ловит ошибки навыков, регистр skill.md, пробелы в description и ../references/', () => {
   const repo = makeTempRepo();
   try {
     const skillDir = path.join(repo, '.agents/skills/my-skill');
@@ -82,8 +110,7 @@ test('validateDocsBudget: ловит ошибки навыков, references/ г
       [
         '---',
         'name: wrong-name',
-        `description: >`,
-        `  ${'а'.repeat(420)}`,
+        'description: "   "',
         '---',
         'См. `references/missing.md`, `docs/architecture/INVARIANTS.md` и `docs/gotchas/<area>.md`.',
         '```rust',
@@ -94,20 +121,26 @@ test('validateDocsBudget: ловит ошибки навыков, references/ г
     );
     fs.writeFileSync(
       path.join(skillDir, 'references/a.md'),
-      `Ссылка на [другой файл](b.md) и нормальная ссылка на [док](../../../docs/architecture/invariants.md).\n${'z'.repeat(16_000)}`,
+      `Ссылка на [другой](../references/b.md) и \`${'.agents/skills/my-skill/references/c.md'}\`.\n${'z'.repeat(16_000)}`,
       'utf8',
     );
+    // Файл с неверным регистром имени skill.md должен быть отклонён.
+    const badCaseDir = path.join(repo, '.agents/skills/bad-case');
+    fs.mkdirSync(badCaseDir, { recursive: true });
+    fs.writeFileSync(path.join(badCaseDir, 'skill.md'), '---\nname: bad-case\ndescription: "ok"\n---\n', 'utf8');
 
     const res = validateDocsBudget(repo);
     assert.equal(res.ok, false);
     const joined = res.failures.join('\n');
     assert.match(joined, /frontmatter name \(wrong-name\) != имени папки \(my-skill\)/);
-    assert.match(joined, /description .* > 400 символов/);
+    assert.match(joined, /отсутствует непустой description/);
     assert.match(joined, /references\/missing\.md/);
     assert.match(joined, /docs\/architecture\/INVARIANTS\.md/);
     assert.match(joined, /запрещены подкаталоги внутри references/);
     assert.match(joined, /references\/\*\.md ≤ 15 КБ/);
-    assert.match(joined, /запрещена ссылка на другой файл references\/ \(b\.md/);
+    assert.match(joined, /запрещена ссылка на другой файл references\/ \(\.\.\/references\/b\.md/);
+    assert.match(joined, /запрещена ссылка на другой файл references\/ \(\.agents\/skills\/my-skill\/references\/c\.md/);
+    assert.match(joined, /bad-case: отсутствует файл SKILL\.md/);
     assert.doesNotMatch(joined, /crates\/does-not-exist/);
     assert.doesNotMatch(joined, /<area>/);
   } finally {
