@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Проверка секретов, приватной базы local-data/ и бюджетов системных доков (всегда, ~30 сек).
+  guards:
+    name: Стражи секретов, local-data и документации
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Секреты (gitleaks)
+        run: |
+          docker run --rm --network none \
+            -v "$PWD:/repo:ro" -w /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            dir . --config .gitleaks.toml --redact --verbose
+      - name: Запрет публикации local-data/ и приватных IFC
+        run: node scripts/guard-local-only.mjs --tracked
+      - name: Бюджет размеров AGENTS.md и процессных доков
+        run: node scripts/docs-budget.mjs
+
+  # Основная проверка Rust-ядра: форматирование, clippy -D warnings, тесты и Z3-профили.
+  rust:
+    name: Rust (fmt, clippy, test, cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Установка Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Кэш Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Установка Z3 для formal-тестов
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+      - name: Проверка форматирования (rustfmt)
+        run: cargo fmt --all -- --check
+      - name: Линтер (clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Тесты workspace (включая Differential и Golden тесты)
+        run: cargo test --workspace
+      - name: Аудит лицензий и уязвимостей (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+
+  # Проверка синтаксиса Docker Compose конфигов.
+  compose:
+    name: Валидация Docker Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка docker-compose.yml и compose.prod.yaml
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          POSTGRES_USER=ci POSTGRES_PASSWORD=ci S3_ACCESS_KEY=ci S3_SECRET_KEY=ci JWT_SECRET=ci \
+            docker compose -f compose.prod.yaml config --quiet
+
+  # Единый гейт-агрегатор для branch protection ветки main.
+  quality:
+    name: quality-gate
+    needs: [guards, rust, compose]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Сводка обязательных джоб
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            let failed = false;
+            for (const [name, info] of Object.entries(needs)) {
+              const ok = info.result === "success" || info.result === "skipped";
+              console.log(`${ok ? "✓" : "✗"} ${name}: ${info.result}`);
+              if (!ok) failed = true;
+            }
+            if (failed) process.exit(1);
+          '

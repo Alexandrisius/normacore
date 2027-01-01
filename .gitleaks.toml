@@ -1,0 +1,11 @@
+title = "NormaCore gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Разрешённые синтетические тестовые значения и примеры окружения"
+paths = [
+  '''^\.env\.example$''',
+  '''^golden-datasets/''',
+]

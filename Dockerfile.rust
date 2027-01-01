@@ -1,0 +1,30 @@
+# Multi-stage сборка Rust-бинарников NormaCore (api и compute/formal worker с Z3).
+
+FROM rust:1.88-bookworm AS builder
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock* ./
+COPY crates ./crates
+
+RUN cargo build --release --bin normacore-api --bin normacore-worker
+
+# --- Лёгкий образ HTTP API ---
+FROM debian:bookworm-slim AS api
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd -m -u 10001 normacore
+USER normacore
+WORKDIR /app
+COPY --from=builder /app/target/release/normacore-api /usr/local/bin/normacore-api
+EXPOSE 8410
+ENTRYPOINT ["/usr/local/bin/normacore-api"]
+
+# --- Выделенный compute/geo/formal worker (включает Z3 CLI для пула SMT-солверов) ---
+FROM debian:bookworm-slim AS worker
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates z3 \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd -m -u 10001 normacore
+USER normacore
+WORKDIR /app
+COPY --from=builder /app/target/release/normacore-worker /usr/local/bin/normacore-worker
+ENTRYPOINT ["/usr/local/bin/normacore-worker"]

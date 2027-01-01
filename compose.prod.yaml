@@ -1,0 +1,80 @@
+# Полный self-hosted стек NormaCore (api + compute/geo/z3 worker + postgres + silo).
+# Запускается одной командой: docker compose -f compose.prod.yaml up -d --build
+
+name: normacore-prod
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+    container_name: normacore_prod_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-normacore}
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --locale=C.UTF-8
+    volumes:
+      - normacore_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-normacore}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  silo:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    container_name: normacore_prod_silo
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
+    volumes:
+      - normacore_prod_silo_data:/data
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+      target: api
+    container_name: normacore_prod_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-normacore}
+      S3_ENDPOINT: http://silo:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      NORMACORE_BIND: 0.0.0.0:8410
+    ports:
+      - "127.0.0.1:${NORMACORE_API_PORT:-8410}:8410"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+      target: worker
+    container_name: normacore_prod_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-normacore}
+      S3_ENDPOINT: http://silo:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      Z3_BIN: /usr/bin/z3
+
+volumes:
+  normacore_prod_pgdata:
+    name: normacore_prod_pgdata
+  normacore_prod_silo_data:
+    name: normacore_prod_silo_data
+
+networks:
+  default:
+    name: normacore_prod_net

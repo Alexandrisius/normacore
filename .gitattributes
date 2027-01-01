@@ -1,0 +1,13 @@
+# Нормализация окончаний строк на Windows (предотвращает поломку sh/lefthook в Linux-контейнерах)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Бинарные артефакты
+*.png binary
+*.jpg binary
+*.webp binary
+*.pdf binary
+*.wasm binary
+*.ifc binary

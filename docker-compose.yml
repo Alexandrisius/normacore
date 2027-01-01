@@ -1,0 +1,53 @@
+# Локальная dev-инфраструктура NormaCore (инвариант I11).
+# Префикс normacore_ и порты 15432 / 19000-19001 исключают конфликты с Nodus на хосте.
+
+name: normacore
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+    container_name: normacore_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-normacore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_password}
+      POSTGRES_DB: ${POSTGRES_DB:-normacore}
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --locale=C.UTF-8
+    ports:
+      - "127.0.0.1:${NORMACORE_POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - normacore_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-normacore} -d ${POSTGRES_DB:-normacore}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  silo:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    container_name: normacore_silo
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-normacore_local}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-change_me_s3_secret_min8}
+    ports:
+      - "127.0.0.1:${NORMACORE_S3_API_PORT:-19000}:9000"
+      - "127.0.0.1:${NORMACORE_S3_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - normacore_silo_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  normacore_pgdata:
+    name: normacore_pgdata
+  normacore_silo_data:
+    name: normacore_silo_data
+
+networks:
+  default:
+    name: normacore_net

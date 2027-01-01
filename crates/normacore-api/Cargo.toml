@@ -1,0 +1,17 @@
+[package]
+name = "normacore-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "normacore-api"
+path = "src/main.rs"
+
+[dependencies]
+normacore-core.workspace = true
+normacore-dsl.workspace = true
+
+[lints]
+workspace = true

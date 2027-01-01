@@ -1,0 +1,21 @@
+[package]
+name = "normacore-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "normacore-worker"
+path = "src/main.rs"
+
+[dependencies]
+normacore-ai.workspace = true
+normacore-core.workspace = true
+normacore-dsl.workspace = true
+normacore-engine.workspace = true
+normacore-formal.workspace = true
+normacore-geo.workspace = true
+
+[lints]
+workspace = true

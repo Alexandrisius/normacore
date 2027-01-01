@@ -1,0 +1,14 @@
+[package]
+name = "normacore-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+normacore-core.workspace = true
+normacore-dsl.workspace = true
+normacore-formal.workspace = true
+
+[lints]
+workspace = true

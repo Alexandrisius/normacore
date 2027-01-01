@@ -1,0 +1,14 @@
+# Pre-commit хуки NormaCore (lefthook — нативный бинарь, стабильно работает на Windows).
+pre-commit:
+  parallel: true
+  commands:
+    local-only:
+      run: node scripts/guard-local-only.mjs --staged
+    secrets:
+      run: node scripts/secret-scan.mjs --staged
+    docs-budget:
+      glob: "{AGENTS.md,docs/**/*.md,.agents/**/*.md}"
+      run: node scripts/docs-budget.mjs
+    rust-fmt:
+      glob: "**/*.rs"
+      run: cargo fmt --all -- --check

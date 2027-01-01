@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/normacore-core",
+  "crates/normacore-dsl",
+  "crates/normacore-geo",
+  "crates/normacore-engine",
+  "crates/normacore-formal",
+  "crates/normacore-ai",
+  "crates/normacore-api",
+  "crates/normacore-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Alexandrisius/normacore"
+rust-version = "1.88"
+
+[workspace.dependencies]
+normacore-core = { path = "crates/normacore-core" }
+normacore-dsl = { path = "crates/normacore-dsl" }
+normacore-geo = { path = "crates/normacore-geo" }
+normacore-engine = { path = "crates/normacore-engine" }
+normacore-formal = { path = "crates/normacore-formal" }
+normacore-ai = { path = "crates/normacore-ai" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "deny"
+module_name_repetitions = "allow"

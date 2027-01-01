@@ -1,0 +1,32 @@
+# Сборка Rust и JS
+/target/
+**/node_modules/
+**/dist/
+**/coverage/
+.turbo/
+
+# Секреты и локальное окружение
+.env
+.env.*
+!.env.example
+
+# Локальные коммерческие активы (защищено также scripts/guard-local-only.mjs)
+local-data/*
+!local-data/README.md
+*.ifc
+!golden-datasets/fixtures/**/*.ifc
+*.onnx
+*.cbm
+*.parquet
+*.rkyv
+*.dump
+*.sql.gz
+
+# Временные файлы и IDE
+.DS_Store
+Thumbs.db
+*.log
+.tmp*/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
