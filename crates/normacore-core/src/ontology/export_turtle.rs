@@ -398,6 +398,7 @@ const fn xsd_datatype(value_type: &PropertyType) -> &'static str {
         PropertyType::ScalarDate => "xsd:date",
         PropertyType::ScalarString
         | PropertyType::ScalarEnum { .. }
+        | PropertyType::FireRating
         | PropertyType::Array { .. }
         | PropertyType::Struct { .. } => "xsd:string",
     }

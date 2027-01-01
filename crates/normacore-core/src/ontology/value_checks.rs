@@ -245,6 +245,7 @@ fn value_matches_type<'a>(
             | (T::ScalarBool, V::Bool(_))
             | (T::ScalarString, V::String(_))
             | (T::ScalarDate, V::Date(_))
+            | (T::FireRating, V::FireRating(_))
             | (T::Range { .. }, V::Range { .. })
             | (T::Array { .. }, V::MaterialLayers(_))
             | (T::Struct { .. }, V::FireRating(_) | V::MaterialLayers(_)) => {}
