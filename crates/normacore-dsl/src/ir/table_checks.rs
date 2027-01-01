@@ -28,31 +28,23 @@ pub(crate) fn validate_axis_mode_and_unit(
     table_id: &str,
     axis: &TableAxis,
 ) -> Result<(), IrValidationError> {
-    if axis.match_mode == AxisMatchMode::Range
-        && !matches!(
-            axis.domain,
-            TableDomain::RationalRange { .. } | TableDomain::IntRange { .. }
-        )
-    {
+    let is_num = matches!(
+        axis.domain,
+        TableDomain::RationalRange { .. } | TableDomain::IntRange { .. }
+    );
+    if axis.match_mode == AxisMatchMode::Range && !is_num {
         return Err(bad_tbl(
             table_id,
-            format!("ось `{}`: режим Range требует числового домена", axis.name),
+            format!("ось `{}`: Range требует числа", axis.name),
         ));
     }
     match (&axis.domain, axis.unit) {
         (TableDomain::RationalRange { .. }, _)
         | (_, None)
         | (TableDomain::IntRange { .. }, Some(UnitOfMeasure::Piece)) => Ok(()),
-        (TableDomain::IntRange { .. }, Some(u)) => Err(bad_tbl(
-            table_id,
-            format!("ось IntRange `{}` несовместима с единицей {u:?}", axis.name),
-        )),
         (_, Some(u)) => Err(bad_tbl(
             table_id,
-            format!(
-                "нечисловая ось `{}` не может иметь единицу {u:?}",
-                axis.name
-            ),
+            format!("ось `{}` несовместима с единицей {u:?}", axis.name),
         )),
     }
 }
@@ -256,22 +248,17 @@ pub(crate) fn validate_modifier_op(
         ModifierOp::Scale(_) | ModifierOp::Add(_) | ModifierOp::Clamp { .. } if !is_numeric_out => {
             Err(bad_tbl(
                 table_id,
-                "числовой модификатор недопустим для нечислового output_type",
+                "числовой модификатор для нечислового output_type",
             ))
         }
-        ModifierOp::Scale(k) => {
-            if !k.is_positive() {
-                return Err(IrValidationError::NonPositiveModifierScale);
-            }
-            if is_temp {
-                return Err(bad_tbl(
-                    table_id,
-                    "модификатор Scale запрещён для аффинной температуры",
-                ));
-            }
-            Ok(())
+        ModifierOp::Scale(k) if !k.is_positive() => {
+            Err(IrValidationError::NonPositiveModifierScale)
         }
-        ModifierOp::Add(_) => Ok(()),
+        ModifierOp::Scale(_) if is_temp => Err(bad_tbl(
+            table_id,
+            "модификатор Scale запрещён для температуры",
+        )),
+        ModifierOp::Scale(_) | ModifierOp::Add(_) => Ok(()),
         ModifierOp::OverrideCell(cell) => {
             validate_cell_for_output(table_id, cell, output_type, allowed_enum, validate_exprs)
         }

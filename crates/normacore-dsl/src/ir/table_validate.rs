@@ -71,8 +71,6 @@ impl SmartTable {
         validate_output_type_and_unit(&self.id, &self.output_type, self.output_unit)?;
         if matches!(self.modifier_policy, ModifierPolicy::BestOf(_))
             && !is_numeric_scalar(&self.output_type)
-            && (!self.modifiers.is_empty()
-                || matches!(self.output_type, PropertyType::Range { .. }))
         {
             return Err(bad_tbl(
                 &self.id,

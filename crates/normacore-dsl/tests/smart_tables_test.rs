@@ -2255,4 +2255,114 @@ fn scalar_int_piece_rational_chain_best_of_transitivity_and_formula_sort_checks(
         ),
         EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(5)))
     );
+
+    // 7. Повреждённый `Quantity { Dimensionless, Celsius }` на безразмерной оси (`unit = None`)
+    //    обязан отклоняться Fail-Closed (`IncompatibleQuantities`), а не сдвигаться на +273.15!
+    assert_eq!(
+        evaluate_table(
+            &pct_tbl,
+            &[RuntimeValue::Quantity {
+                value: rat(5),
+                quantity: PhysicalQuantity::Dimensionless,
+                unit: UnitOfMeasure::Celsius,
+            }],
+            None,
+            &mut eval_lit,
+        ),
+        EvalVal::Err(EvalError::Unit(UnitError::IncompatibleQuantities {
+            from: PhysicalQuantity::Dimensionless,
+            to: PhysicalQuantity::Temperature,
+        }))
+    );
+
+    // 8. `OntologyScope` с 500 несортированными классами пропорционально списывает `EvalBudget`
+    //    и сравнивается без heap-аллокаций (стековая маска `[u64; 8]` с дублями).
+    let graph = OntologyGraph::with_upper_ontology();
+    let root = graph
+        .root_class_id(UpperRootKind::EnvelopeElement)
+        .expect("root");
+    let closure = OntologyClosure::build_from_graph(&graph).expect("closure");
+    let classes: Vec<normacore_core::ClassId> = (0u32..500)
+        .map(|i| normacore_core::ClassId(10_000 + i))
+        .collect();
+    let mut scope_fwd = OntologyScope::for_class(root);
+    scope_fwd.include_classes.extend_from_slice(&classes);
+    let mut scope_rev = OntologyScope::for_class(root);
+    scope_rev
+        .include_classes
+        .extend(classes.iter().rev().copied());
+    scope_rev.include_classes.push(root);
+    let ont_entries: Vec<TableEntry> = (0i64..20)
+        .map(|i| TableEntry {
+            keys: vec![
+                AxisKey::OntologyScope(if i % 2 == 0 {
+                    scope_fwd.clone()
+                } else {
+                    scope_rev.clone()
+                }),
+                AxisKey::Exact(LiteralValue::Rational(rat(i))),
+            ],
+            cell: CellValue::Value(LiteralValue::Int(i * 10)),
+        })
+        .collect();
+    let ont_tbl = SmartTable {
+        id: "ont_budget".to_owned(),
+        source_span: "Онтологический бюджет".to_owned(),
+        axes: vec![
+            TableAxis {
+                name: "elem".to_owned(),
+                domain: TableDomain::Ontology(OntologyScope::for_class(root)),
+                match_mode: AxisMatchMode::Exact,
+                unit: None,
+            },
+            TableAxis {
+                name: "x".to_owned(),
+                domain: TableDomain::RationalRange {
+                    min: rat(0),
+                    max: rat(20),
+                    inclusive_min: true,
+                    inclusive_max: true,
+                },
+                match_mode: AxisMatchMode::Interpolate,
+                unit: None,
+            },
+        ],
+        interpolation: InterpolationMode::Interpolate1D { axis: 1 },
+        output_type: PropertyType::ScalarInt,
+        output_unit: None,
+        entries: ont_entries,
+        modifier_policy: ModifierPolicy::Cumulative,
+        modifiers: vec![],
+    };
+    let mut no_b = |_: &Expr, _: usize, _: &mut EvalBudget| EvalVal::Missing;
+    let mut tiny = EvalBudget::new(20);
+    assert_eq!(
+        evaluate_table_with_budget(
+            &ont_tbl,
+            &[
+                RuntimeValue::Class(root),
+                RuntimeValue::Rational(frac(1, 2))
+            ],
+            Some(&closure),
+            &mut no_b,
+            0,
+            &mut tiny,
+        ),
+        EvalVal::Err(EvalError::EvalBudgetExceeded { limit: 20 })
+    );
+    let mut ample = EvalBudget::new(1_000);
+    assert_eq!(
+        evaluate_table_with_budget(
+            &ont_tbl,
+            &[
+                RuntimeValue::Class(root),
+                RuntimeValue::Rational(frac(1, 2))
+            ],
+            Some(&closure),
+            &mut no_b,
+            0,
+            &mut ample,
+        ),
+        EvalVal::Ok(TableEvalOutcome::Value(RuntimeValue::Int(5)))
+    );
 }

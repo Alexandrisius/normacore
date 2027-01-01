@@ -100,6 +100,20 @@ pub enum TableDomain {
     Ontology(OntologyScope),
 }
 
+/// Проверяет непустоту и порядок границ рационального интервала.
+fn check_rat_bounds(
+    min: &ExactRational,
+    max: &ExactRational,
+    inc_min: bool,
+    inc_max: bool,
+) -> Result<(), IrValidationError> {
+    if min > max || (min == max && (!inc_min || !inc_max)) {
+        Err(IrValidationError::InvalidRangeBounds)
+    } else {
+        Ok(())
+    }
+}
+
 impl TableDomain {
     /// Проверяет внутренние инварианты области определения оси.
     pub fn validate(&self, table_id: &str) -> Result<(), IrValidationError> {
@@ -109,40 +123,31 @@ impl TableDomain {
                 max,
                 inclusive_min,
                 inclusive_max,
-            } => {
-                if min > max || (min == max && (!*inclusive_min || !*inclusive_max)) {
-                    return Err(IrValidationError::InvalidRangeBounds);
-                }
-            }
-            Self::IntRange { min, max } => {
-                if min > max {
-                    return Err(IrValidationError::InvalidRangeBounds);
-                }
-            }
-            Self::EnumSet { values } if values.is_empty() => {
-                return Err(IrValidationError::InvalidTable {
-                    table_id: table_id.to_owned(),
-                    reason: "домен EnumSet не может быть пустым".to_owned(),
-                });
-            }
+            } => check_rat_bounds(min, max, *inclusive_min, *inclusive_max),
+            Self::IntRange { min, max } => (min <= max)
+                .then_some(())
+                .ok_or(IrValidationError::InvalidRangeBounds),
+            Self::EnumSet { values } if values.is_empty() => Err(IrValidationError::InvalidTable {
+                table_id: table_id.to_owned(),
+                reason: "домен EnumSet не может быть пустым".to_owned(),
+            }),
             Self::EnumSet { values } => {
                 check_limit("table_enum_set", values.len(), MAX_IN_SET_ITEMS)?;
-                for v in values {
-                    validate_ident("enum_set.value", v)?;
-                }
+                values
+                    .iter()
+                    .try_for_each(|v| validate_ident("enum_set.value", v))
             }
             Self::Ontology(scope) => {
                 if !scope.required_roles.is_empty() || !scope.excluded_roles.is_empty() {
                     return Err(IrValidationError::InvalidTable {
                         table_id: table_id.to_owned(),
-                        reason: "Ontology-домен таблицы не поддерживает фильтры ролей (используйте отдельную ось HasRole)".to_owned(),
+                        reason: "Ontology-домен таблицы не поддерживает фильтры ролей".to_owned(),
                     });
                 }
-                validate_ontology_scope(scope)?;
+                validate_ontology_scope(scope)
             }
-            Self::BoolDomain => {}
+            Self::BoolDomain => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -195,24 +200,14 @@ impl AxisKey {
                 max,
                 inclusive_min,
                 inclusive_max,
-            } => {
-                if min > max || (min == max && (!*inclusive_min || !*inclusive_max)) {
-                    Err(IrValidationError::InvalidRangeBounds)
-                } else {
-                    Ok(())
-                }
-            }
-            Self::IntRange { min, max } => {
-                if min > max {
-                    Err(IrValidationError::InvalidRangeBounds)
-                } else {
-                    Ok(())
-                }
-            }
+            } => check_rat_bounds(min, max, *inclusive_min, *inclusive_max),
+            Self::IntRange { min, max } => (min <= max)
+                .then_some(())
+                .ok_or(IrValidationError::InvalidRangeBounds),
             Self::OntologyScope(scope) => {
                 if !scope.required_roles.is_empty() || !scope.excluded_roles.is_empty() {
                     return Err(IrValidationError::InvalidScope(
-                        "AxisKey::OntologyScope не поддерживает фильтры ролей (используйте отдельную ось HasRole)",
+                        "AxisKey::OntologyScope не поддерживает фильтры ролей",
                     ));
                 }
                 validate_ontology_scope(scope)
@@ -334,25 +329,18 @@ impl ModifierOp {
     /// Проверяет инварианты операции модификатора.
     pub fn validate(&self) -> Result<(), IrValidationError> {
         match self {
-            Self::Scale(k) => {
-                if !k.is_positive() {
-                    return Err(IrValidationError::NonPositiveModifierScale);
-                }
-            }
-            Self::Add(_) => {}
-            Self::OverrideCell(cell) => cell.validate()?,
-            Self::Clamp { min, max } => {
-                if min.is_none() && max.is_none() {
-                    return Err(IrValidationError::EmptyClampBounds);
-                }
-                if let (Some(lo), Some(hi)) = (min, max)
-                    && lo > hi
-                {
-                    return Err(IrValidationError::InvalidRangeBounds);
-                }
-            }
+            Self::Scale(k) if !k.is_positive() => Err(IrValidationError::NonPositiveModifierScale),
+            Self::OverrideCell(cell) => cell.validate(),
+            Self::Clamp {
+                min: None,
+                max: None,
+            } => Err(IrValidationError::EmptyClampBounds),
+            Self::Clamp {
+                min: Some(lo),
+                max: Some(hi),
+            } if lo > hi => Err(IrValidationError::InvalidRangeBounds),
+            Self::Scale(_) | Self::Add(_) | Self::Clamp { .. } => Ok(()),
         }
-        Ok(())
     }
 }
 

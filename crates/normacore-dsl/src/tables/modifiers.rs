@@ -266,25 +266,16 @@ impl TableCtx<'_> {
                     unit: work,
                 }))
             }
-            Out::Value(Rv::Int(n)) => {
-                let base_num = match work_opt {
-                    Some(u) => Rv::Int(n).convert_to_unit(u)?,
-                    None => ExactRational::from_i64(n),
+            Out::Value(rv @ (Rv::Int(_) | Rv::Rational(_))) => {
+                let preserve_int = matches!(rv, Rv::Int(_));
+                let base_num = match (work_opt, rv) {
+                    (Some(u), v) => v.convert_to_unit(u)?,
+                    (None, Rv::Int(n)) => ExactRational::from_i64(n),
+                    (None, Rv::Rational(r)) => r,
+                    _ => ExactRational::zero(),
                 };
-                Ok(Out::Value(self.wrap_num(
-                    apply_rational_modifier(&self.t.id, &base_num, &m.op)?,
-                    true,
-                )))
-            }
-            Out::Value(Rv::Rational(r)) => {
-                let base_num = match work_opt {
-                    Some(u) => Rv::Rational(r).convert_to_unit(u)?,
-                    None => r,
-                };
-                Ok(Out::Value(self.wrap_num(
-                    apply_rational_modifier(&self.t.id, &base_num, &m.op)?,
-                    false,
-                )))
+                let v = apply_rational_modifier(&self.t.id, &base_num, &m.op)?;
+                Ok(Out::Value(self.wrap_num(v, preserve_int)))
             }
             Out::Range {
                 min,

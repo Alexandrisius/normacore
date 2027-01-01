@@ -282,8 +282,7 @@ impl Expr {
                 Self::Literal(lit) => lit.validate()?,
                 Self::Unary { expr, .. } => stack.push((expr, next)),
                 Self::Binary { left, right, .. } => {
-                    stack.push((right, next));
-                    stack.push((left, next));
+                    stack.extend([(&**right, next), (&**left, next)]);
                 }
                 Self::Round { expr, step, .. } => {
                     if !step.is_positive() {
@@ -296,28 +295,24 @@ impl Expr {
                     then_branch,
                     else_branch,
                 } => {
-                    stack.push((else_branch, next));
-                    stack.push((then_branch, next));
-                    stack.push((cond, next));
+                    stack.extend([
+                        (&**else_branch, next),
+                        (&**then_branch, next),
+                        (&**cond, next),
+                    ]);
                 }
                 Self::InRange { expr, min, max, .. } => {
-                    stack.push((max, next));
-                    stack.push((min, next));
-                    stack.push((expr, next));
+                    stack.extend([(&**max, next), (&**min, next), (&**expr, next)]);
                 }
                 Self::InSet { expr, values } => {
                     check_limit("in_set", values.len(), MAX_IN_SET_ITEMS)?;
-                    for lit in values {
-                        lit.validate()?;
-                    }
+                    values.iter().try_for_each(LiteralValue::validate)?;
                     stack.push((expr, next));
                 }
                 Self::TableLookup { table_id, args } => {
                     validate_ident("table_lookup.table_id", table_id)?;
                     check_limit("table_lookup_args", args.len(), MAX_TABLE_AXES)?;
-                    for arg in args.iter().rev() {
-                        stack.push((arg, next));
-                    }
+                    stack.extend(args.iter().rev().map(|a| (a, next)));
                 }
                 Self::Aggregate {
                     op,
@@ -329,12 +324,12 @@ impl Expr {
                     ..
                 } => {
                     validate_aggregate_header(*op, var, target_scope, *group_by, body.is_some())?;
-                    if let Some(b) = body {
-                        stack.push((b, next));
-                    }
-                    if let Some(f) = filter {
-                        stack.push((f, next));
-                    }
+                    stack.extend(
+                        body.as_deref()
+                            .into_iter()
+                            .chain(filter.as_deref())
+                            .map(|e| (e, next)),
+                    );
                 }
                 Self::SpatialCall {
                     target_scope,
@@ -342,12 +337,10 @@ impl Expr {
                     ..
                 } => {
                     validate_spatial_param_names(params.iter().map(|(n, _)| n.as_str()))?;
-                    if let Some(sc) = target_scope {
-                        validate_ontology_scope(sc)?;
-                    }
-                    for (_, p) in params.iter().rev() {
-                        stack.push((p, next));
-                    }
+                    target_scope
+                        .as_ref()
+                        .map_or(Ok(()), validate_ontology_scope)?;
+                    stack.extend(params.iter().rev().map(|(_, p)| (p, next)));
                 }
                 Self::VarProp { var, .. } => validate_ident("var_prop.var", var)?,
                 Self::SelfProp(_)

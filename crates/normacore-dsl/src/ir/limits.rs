@@ -165,8 +165,9 @@ pub(crate) const fn check_limit(
 
 /// Проверяет идентификатор: непустой, `<= MAX_IDENTIFIER_LEN` байт и без управляющих символов.
 pub(crate) fn validate_ident(kind: &'static str, value: &str) -> Result<(), IrValidationError> {
-    if value.trim().is_empty()
+    if value.is_empty()
         || value.len() > MAX_IDENTIFIER_LEN
+        || value.trim().is_empty()
         || value.chars().any(char::is_control)
     {
         Err(IrValidationError::InvalidIdentifier { kind })

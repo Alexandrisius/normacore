@@ -218,18 +218,18 @@ where
             V::Err(e) => return V::Err(e),
             V::Missing => has_missing = true,
             V::Ok(z) => {
-                if let Err(e) = check_rational_bits(&z) {
+                let step = (|| -> Result<(), E> {
+                    check_rational_bits(&z)?;
+                    if !has_missing {
+                        let term = weight * &z;
+                        check_rational_bits(&term)?;
+                        acc = &acc + &term;
+                        check_rational_bits(&acc)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = step {
                     return V::Err(e);
-                }
-                if !has_missing {
-                    let term = weight * &z;
-                    if let Err(e) = check_rational_bits(&term) {
-                        return V::Err(e);
-                    }
-                    acc = &acc + &term;
-                    if let Err(e) = check_rational_bits(&acc) {
-                        return V::Err(e);
-                    }
                 }
             }
         }

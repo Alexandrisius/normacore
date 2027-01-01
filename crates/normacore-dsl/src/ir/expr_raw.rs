@@ -304,9 +304,7 @@ fn validate_and_convert_raw(
         }),
         RawExpr::InSet { expr, values } => {
             check_limit("in_set", values.len(), MAX_IN_SET_ITEMS)?;
-            for lit in values.iter() {
-                lit.validate()?;
-            }
+            values.iter().try_for_each(LiteralValue::validate)?;
             Ok(Expr::InSet {
                 expr: conv_box(expr, nodes)?,
                 values: std::mem::take(values),
@@ -315,10 +313,10 @@ fn validate_and_convert_raw(
         RawExpr::TableLookup { table_id, args } => {
             validate_ident("table_lookup.table_id", table_id)?;
             check_limit("table_lookup_args", args.len(), MAX_TABLE_AXES)?;
-            let mut conv_args = Vec::with_capacity(args.len());
-            for mut a in std::mem::take(args) {
-                conv_args.push(validate_and_convert_raw(&mut a, next, nodes)?);
-            }
+            let conv_args = std::mem::take(args)
+                .into_iter()
+                .map(|mut a| validate_and_convert_raw(&mut a, next, nodes))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Expr::TableLookup {
                 table_id: std::mem::take(table_id),
                 args: conv_args,
@@ -363,13 +361,13 @@ fn validate_and_convert_raw(
             params,
         } => {
             validate_spatial_param_names(params.iter().map(|(n, _)| n.as_str()))?;
-            if let Some(sc) = target_scope {
-                validate_ontology_scope(sc)?;
-            }
-            let mut conv_params = Vec::with_capacity(params.len());
-            for (k, mut v) in std::mem::take(params) {
-                conv_params.push((k, validate_and_convert_raw(&mut v, next, nodes)?));
-            }
+            target_scope
+                .as_ref()
+                .map_or(Ok(()), validate_ontology_scope)?;
+            let conv_params = std::mem::take(params)
+                .into_iter()
+                .map(|(k, mut v)| Ok((k, validate_and_convert_raw(&mut v, next, nodes)?)))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Expr::SpatialCall {
                 predicate: *predicate,
                 locality: *locality,

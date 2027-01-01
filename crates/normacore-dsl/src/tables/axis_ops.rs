@@ -70,10 +70,10 @@ pub(crate) fn axis_arg_to_rational(arg: &Rv, axis: &TableAxis) -> Result<ExactRa
             Rv::Int(n) => ExactRational::from_i64(*n),
             Rv::Quantity {
                 value,
-                quantity: Pq::Dimensionless | Pq::Slope,
+                quantity: quantity @ (Pq::Dimensionless | Pq::Slope),
                 unit,
             } => {
-                check_qty_unit(unit.quantity(), *unit)?;
+                check_qty_unit(*quantity, *unit)?;
                 unit.to_canonical_affine().to_canonical(value)
             }
             other => {
@@ -203,6 +203,25 @@ pub(crate) fn in_rational_range(
     lo && hi
 }
 
+/// Проверяет числовой `ModifierOp` (`Scale > 0`, порядок границ `Clamp` и лимиты битности).
+fn validate_num_op(table_id: &str, op: &Op) -> Result<(), E> {
+    match op {
+        Op::Scale(k) if !k.is_positive() => Err(E::NonPositiveScale),
+        Op::Scale(k) | Op::Add(k) => check_rational_bits(k),
+        Op::Clamp { min, max } => {
+            min.as_ref().map_or(Ok(()), check_rational_bits)?;
+            max.as_ref().map_or(Ok(()), check_rational_bits)?;
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo > hi
+            {
+                return Err(E::EmptyClampedRange(table_id.to_owned()));
+            }
+            Ok(())
+        }
+        Op::OverrideCell(_) => Ok(()),
+    }
+}
+
 /// Применяет числовой `ModifierOp` к `ExactRational` с Fail-Closed проверками и лимитом битности.
 pub(crate) fn apply_rational_modifier(
     table_id: &str,
@@ -210,24 +229,11 @@ pub(crate) fn apply_rational_modifier(
     op: &Op,
 ) -> Result<ExactRational, E> {
     check_rational_bits(v)?;
+    validate_num_op(table_id, op)?;
     let out = match op {
-        Op::Scale(k) => {
-            if !k.is_positive() {
-                return Err(E::NonPositiveScale);
-            }
-            check_rational_bits(k)?;
-            v * k
-        }
-        Op::Add(d) => {
-            check_rational_bits(d)?;
-            v + d
-        }
+        Op::Scale(k) => v * k,
+        Op::Add(d) => v + d,
         Op::Clamp { min, max } => {
-            if let (Some(lo), Some(hi)) = (min, max)
-                && lo > hi
-            {
-                return Err(E::EmptyClampedRange(table_id.to_owned()));
-            }
             let v1 = min.as_ref().filter(|lo| v < *lo).unwrap_or(v);
             max.as_ref().filter(|hi| v1 > *hi).unwrap_or(v1).clone()
         }
@@ -249,18 +255,10 @@ pub(crate) fn apply_range_modifier(
     }
     check_rational_bits(&min)?;
     check_rational_bits(&max)?;
+    validate_num_op(table_id, op)?;
     let (lo, hi) = match op {
-        Op::Scale(k) => {
-            if !k.is_positive() {
-                return Err(E::NonPositiveScale);
-            }
-            check_rational_bits(k)?;
-            (&min * k, &max * k)
-        }
-        Op::Add(d) => {
-            check_rational_bits(d)?;
-            (&min + d, &max + d)
-        }
+        Op::Scale(k) => (&min * k, &max * k),
+        Op::Add(d) => (&min + d, &max + d),
         Op::Clamp { min: lo, max: hi } => (
             lo.as_ref().filter(|c| min < **c).cloned().unwrap_or(min),
             hi.as_ref().filter(|c| max > **c).cloned().unwrap_or(max),
@@ -353,13 +351,25 @@ fn norm_classes(xs: &[ClassId]) -> Vec<ClassId> {
     v
 }
 
-/// Сравнивает отсортированный уникальный срез `norm` со срезом `raw` с zero-alloc fast-path.
+/// Сравнивает отсортированный уникальный срез `norm` со срезом `raw` без heap-аллокаций (`<= 512`).
 fn classes_eq_norm(norm: &[ClassId], raw: &[ClassId]) -> bool {
     if raw == norm {
         return true;
     }
-    if raw.len() <= 1 && norm.len() <= 1 {
-        return false;
+    if norm.len() <= 512 {
+        let mut seen = [0u64; 8];
+        let mut matched = 0usize;
+        for c in raw {
+            let Ok(pos) = norm.binary_search(c) else {
+                return false;
+            };
+            let bit = 1u64 << (pos & 63);
+            if seen[pos >> 6] & bit == 0 {
+                seen[pos >> 6] |= bit;
+                matched += 1;
+            }
+        }
+        return matched == norm.len();
     }
     norm_classes(raw) == norm
 }

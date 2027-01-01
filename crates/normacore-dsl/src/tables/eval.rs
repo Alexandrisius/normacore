@@ -147,6 +147,9 @@ impl TableCtx<'_> {
                     if !sc.required_roles.is_empty() || !sc.excluded_roles.is_empty() {
                         return Err(E::OntologyAxisRolesUnsupported(self.id()));
                     }
+                    budget.consume_units(
+                        (sc.include_classes.len() + sc.exclude_classes.len()) / 64,
+                    )?;
                     self.require_closure()?
                         .scope_matches_class(sc, *c)
                         .then_some(NormArg::Class(*c))
@@ -198,6 +201,27 @@ impl TableCtx<'_> {
         }
     }
 
+    /// Списывает `EvalBudget` пропорционально записям и объёму `OntologyScope` с ранним стопом.
+    fn charge_scan_budget(&self, budget: &mut EvalBudget) -> Result<(), E> {
+        if !self
+            .t
+            .axes
+            .iter()
+            .any(|a| matches!(a.domain, Dom::Ontology(_)))
+        {
+            return budget.consume_units(1 + self.t.entries.len() / 64);
+        }
+        let mut work = 0usize;
+        for entry in &self.t.entries {
+            work += entry_scope_weight(entry);
+            if work >= 64 {
+                budget.consume_units(work / 64)?;
+                work &= 63;
+            }
+        }
+        budget.consume()
+    }
+
     /// Точный поиск (`ExactMatch`) с ранним выходом на 2-м совпадении и списанием `EvalBudget`.
     fn eval_exact(
         &self,
@@ -205,12 +229,14 @@ impl TableCtx<'_> {
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        let mut found: Option<&TableEntry> = None;
-        for (scanned, entry) in self.t.entries.iter().enumerate() {
-            if scanned & 63 == 63
-                && let Err(e) = budget.consume()
-            {
-                return V::Err(e);
+        let (mut found, mut work): (Option<&TableEntry>, usize) = (None, 0);
+        for entry in &self.t.entries {
+            work += entry_scope_weight(entry);
+            if work >= 64 {
+                if let Err(e) = budget.consume_units(work / 64) {
+                    return V::Err(e);
+                }
+                work &= 63;
             }
             match self.entry_matches_slice(entry, norm, &[]) {
                 Ok(true) => {
@@ -244,6 +270,26 @@ impl TableCtx<'_> {
         }
     }
 
+    /// Возвращает все записи, попадающие в срез `norm` (кроме `skip`), проверяя якорь среза.
+    fn slice_entries<'e, 'a: 'e, T>(
+        &'e self,
+        norm: &'e [Option<NormArg<'a>>],
+        skip: &'e [usize],
+        mut extract: impl FnMut(&'e TableEntry) -> Result<T, E> + 'e,
+    ) -> impl Iterator<Item = Result<T, E>> + 'e {
+        let mut anchor: Option<SliceAnchor<'e>> = None;
+        self.t.entries.iter().filter_map(move |entry| {
+            match self.entry_matches_slice(entry, norm, skip) {
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
+                Ok(true) => Some(
+                    self.check_slice_consistency(&mut anchor, entry, skip)
+                        .and_then(|()| extract(entry)),
+                ),
+            }
+        })
+    }
+
     /// 1D-интерполяция по срезу с пропорциональным `EvalBudget` и детектом перекрытия срезов.
     fn eval_1d(
         &self,
@@ -252,7 +298,7 @@ impl TableCtx<'_> {
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        if let Err(e) = budget.consume_units(1 + self.t.entries.len() / 64) {
+        if let Err(e) = self.charge_scan_budget(budget) {
             return V::Err(e);
         }
         let Some(axis) = self.t.axes.get(ax) else {
@@ -262,16 +308,8 @@ impl TableCtx<'_> {
             return V::Err(type_err("interp_1d", "нечисловой аргумент оси"));
         };
         let skip = [ax];
-        let mut anchor: Option<SliceAnchor<'_>> = None;
-        let iter = self.t.entries.iter().filter_map(|entry| {
-            match self.entry_matches_slice(entry, norm, &skip) {
-                Ok(false) => None,
-                Err(e) => Some(Err(e)),
-                Ok(true) => Some(
-                    self.check_slice_consistency(&mut anchor, entry, &skip)
-                        .and_then(|()| entry_axis_coord(entry, ax, axis).map(|c| (c, entry))),
-                ),
-            }
+        let iter = self.slice_entries(norm, &skip, |e| {
+            entry_axis_coord(e, ax, axis).map(|c| (c, e))
         });
         let hit = eval_1d_slice(&self.t.id, target, iter, |entry| {
             self.eval_cell_num(&entry.cell, eval_expr, budget)
@@ -288,7 +326,7 @@ impl TableCtx<'_> {
         eval_expr: ExprEval<'_>,
         budget: &mut EvalBudget,
     ) -> V<Out> {
-        if let Err(e) = budget.consume_units(1 + self.t.entries.len() / 64) {
+        if let Err(e) = self.charge_scan_budget(budget) {
             return V::Err(e);
         }
         let (Some(axis_x), Some(axis_y)) = (self.t.axes.get(ax), self.t.axes.get(ay)) else {
@@ -303,19 +341,10 @@ impl TableCtx<'_> {
             return V::Err(type_err("interp_2d", "нечисловые аргументы 2D"));
         };
         let skip = [ax, ay];
-        let mut anchor: Option<SliceAnchor<'_>> = None;
-        let iter = self.t.entries.iter().filter_map(|entry| {
-            match self.entry_matches_slice(entry, norm, &skip) {
-                Ok(false) => None,
-                Err(e) => Some(Err(e)),
-                Ok(true) => Some(
-                    self.check_slice_consistency(&mut anchor, entry, &skip)
-                        .and_then(|()| entry_axis_coord(entry, ax, axis_x))
-                        .and_then(|cx| {
-                            entry_axis_coord(entry, ay, axis_y).map(|cy| ((cx, cy), entry))
-                        }),
-                ),
-            }
+        let iter = self.slice_entries(norm, &skip, |e| {
+            let cx = entry_axis_coord(e, ax, axis_x)?;
+            let cy = entry_axis_coord(e, ay, axis_y)?;
+            Ok(((cx, cy), e))
         });
         let hit = eval_2d_slice(&self.t.id, (tx, ty), mode, iter, |entry| {
             self.eval_cell_num(&entry.cell, eval_expr, budget)
@@ -419,4 +448,12 @@ impl TableCtx<'_> {
         self.closure
             .ok_or_else(|| E::MissingOntologyClosure(self.id()))
     }
+}
+
+/// Вычисляет стоимость сканирования записи `entry` с учётом всех ключей `OntologyScope`.
+fn entry_scope_weight(entry: &TableEntry) -> usize {
+    entry.keys.iter().fold(1usize, |acc, k| match k {
+        Key::OntologyScope(sc) => acc + sc.include_classes.len() + sc.exclude_classes.len(),
+        _ => acc,
+    })
 }
