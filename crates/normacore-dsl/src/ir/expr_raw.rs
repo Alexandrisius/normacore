@@ -3,7 +3,6 @@
 use normacore_core::{
     ClassId, ExactRational, OntologyScope, PropId, RelationId, RoleId, RoundMode, UnitOfMeasure,
 };
-use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::ir::expr::{
@@ -16,8 +15,7 @@ use crate::ir::types::{
 };
 
 /// Непроверенный DTO для линейной $O(N)$ валидирующей десериализации `Expr` без $O(N^2)$.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(rename = "Expr")]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RawExpr {
     /// Константный литерал.
