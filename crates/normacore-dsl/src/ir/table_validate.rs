@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use normacore_core::{PropertyType, UnitOfMeasure};
-use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::ir::table::{
@@ -20,8 +19,7 @@ use crate::ir::types::{
 };
 
 /// Непроверенный DTO для валидирующей десериализации `SmartTable`.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(rename = "SmartTable")]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawSmartTable {
     /// Уникальный идентификатор таблицы в пакете.
     id: String,

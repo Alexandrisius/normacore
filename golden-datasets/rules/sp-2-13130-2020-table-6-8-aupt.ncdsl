@@ -1,0 +1,76 @@
+// Пилотный кейс 3: площадь пожарного отсека с модификатором АУПТ x2 и обоснованием риска
+// Открытые нормы: СП 2.13130.2020 Табл. 6.8 и п. 6.7.2 (РФ), ФЗ-123 ст. 6.
+// Демонстрирует `SmartTables v3` с `scale(2)` + `clamp(max: ...)`, `alternatives`
+// и допустимые обоснования отступления `substantiations: [fire_risk_calculation]`.
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `FireCompartment`
+// - Свойства: `area` (Area, m2), `fire_height_ru` (Length, m)
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Свойство `fire_degree`: `ScalarEnum { ["I", "II", "III", "IV"] }`
+// - Свойство `hazard_class`: `ScalarEnum { ["C0", "C1", "C2"] }`
+// - Свойство `has_aupt`: `ScalarBool` (наличие автоматической установки пожаротушения)
+// - Свойство `has_fire_wall_separation`: `ScalarBool` (выделение противопожарной стеной 1-го типа)
+
+document "sp-2-13130-2020-table-6-8-aupt" {
+  code: "СП 2.13130.2020",
+  title: "Обеспечение огнестойкости объектов защиты (Табл. 6.8 и п. 6.7.2)",
+  references: ["ФЗ-123", "СП 4.13130.2013"],
+}
+
+scope {
+  jurisdiction: RU,
+  mandatory: voluntary,
+  lifecycle: [new_build, reconstruction],
+  effective_from: 2020-09-12,
+  facility: Building,
+  subject: FireCompartment,
+}
+
+table "sp_2_13130_table_6_8" {
+  span: "СП 2.13130.2020 Табл. 6.8 (жилые здания Ф1.3)",
+  axes: [
+    fire_degree: exact enum { @I, @II, @III, @IV },
+    hazard_class: exact enum { @C0, @C1, @C2 },
+    building_height: range rational [0..75] unit m,
+  ],
+  interpolation: exact,
+  output: quantity(area, m2),
+  policy: cumulative,
+  entries: [
+    (@I, @C0, range [0..5]) => 5000 m2,
+    (@I, @C0, range (5..50]) => 2500 m2,
+    (@I, @C0, range (50..75]) => 2200 m2,
+    (@II, @C0, range [0..50]) => 2500 m2,
+    (@II, @C1, range [0..28]) => 2200 m2,
+    (@III, @C0, range [0..15]) => 1800 m2,
+    (@III, @C1, range [0..15]) => 1400 m2,
+    (@IV, @C0, range [0..5]) => 1400 m2,
+    (@IV, @C1, range [0..5]) => 800 m2,
+    (@IV, @C2, range (5..75]) => PROHIBITED,
+  ],
+  modifiers: [
+    "aupt_double" {
+      note: "СП 2.13130.2020 п. 6.7.2: увеличение допустимой площади пожарного отсека в 2 раза при оборудовании АУПТ",
+      when: self.has_aupt,
+      op: scale(2),
+    },
+    "aupt_max_cap" {
+      note: "Верхнее ограничение площади пожарного отсека после применения модификатора АУПТ",
+      when: self.has_aupt,
+      op: clamp(max: 8000),
+    },
+  ],
+}
+
+rule "sp_2_13130_6_8_compartment_area" {
+  clause: "6.8",
+  span: "СП 2.13130.2020 Табл. 6.8, п. 6.7.2",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  check_table: self.area <= "sp_2_13130_table_6_8"(self.fire_degree, self.hazard_class, self.fire_height_ru),
+  alternatives: [self.has_fire_wall_separation && self.area <= 5000 m2],
+  substantiations: [fire_risk_calculation],
+}

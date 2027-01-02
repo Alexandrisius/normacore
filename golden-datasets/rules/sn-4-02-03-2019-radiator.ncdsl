@@ -1,0 +1,96 @@
+// Пилотный кейс 1: длина отопительного прибора под световым проёмом
+// Открытые нормы: СН 4.02.03-2019 п. 6.4.5 (РБ) и СП 60.13330.2020 п. 6.4.4 (РФ).
+// Демонстрирует 4-уровневое наследование области применения (Document -> Chapter -> Clause -> Rule),
+// обращение по функциональной связи `RelatedProp` (`self.under_window->...`) и точную арифметику `% * Length`.
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `Terminal`, `Window`
+// - Свойства: `length` (Length, m), `opening_width` (Length, m)
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Связь `under_window`: domain `Terminal`, range `Window`, cardinality `0..=1` (функциональная)
+// - Свойство `opening_height`: `ScalarQuantity { Length, Meter }` (на `Window`)
+// - Свойство `building_function`: `ScalarEnum { ["HOSPITAL", "KINDERGARTEN", "SCHOOL", "RESIDENTIAL", "PUBLIC"] }` (на `Terminal`)
+// - Свойство `under_window_installed`: `ScalarBool` (на `Terminal`)
+
+document "sn-4-02-03-2019-radiator" {
+  code: "СН 4.02.03-2019 / СП 60.13330.2020",
+  title: "Отопление, вентиляция и кондиционирование воздуха (длина радиаторов под окнами)",
+  references: ["СН 4.02.03-2019", "СП 60.13330.2020"],
+}
+
+scope {
+  jurisdiction: EAEU,
+  mandatory: mandatory,
+  lifecycle: [new_build, reconstruction, overhaul],
+  facility: Building,
+  subject: Terminal,
+}
+
+chapter "sn_4_02_03_heating" {
+  scope {
+    jurisdiction: BY,
+    lifecycle: [new_build, reconstruction],
+    effective_from: 2020-05-01,
+  }
+  clause "6.4.5" {
+    scope {
+      mandatory: mandatory,
+    }
+    rule "sn_4_02_03_6_4_5_social" {
+      clause: "6.4.5",
+      span: "СН 4.02.03-2019 п. 6.4.5 (больницы, ДДУ, школы)",
+      verifiability: executable_native,
+      modality: must,
+      authority_rank: 100,
+      scope {
+        subject: Terminal,
+      },
+      when: self.under_window_installed && self.building_function in {@HOSPITAL, @KINDERGARTEN, @SCHOOL},
+      assert: self.length >= 75% * self.under_window->opening_width,
+    }
+    rule "sn_4_02_03_6_4_5_general" {
+      clause: "6.4.5",
+      span: "СН 4.02.03-2019 п. 6.4.5 (жилые и общественные здания)",
+      verifiability: executable_native,
+      modality: must,
+      authority_rank: 100,
+      when: self.under_window_installed && self.building_function in {@RESIDENTIAL, @PUBLIC},
+      assert: self.length >= 50% * self.under_window->opening_width,
+    }
+  }
+}
+
+chapter "sp_60_13330_heating" {
+  scope {
+    jurisdiction: RU,
+    lifecycle: [new_build, reconstruction],
+    effective_from: 2021-07-01,
+  }
+  clause "6.4.4" {
+    scope {
+      mandatory: voluntary,
+    }
+    rule "sp_60_13330_6_4_4_social" {
+      clause: "6.4.4",
+      span: "СП 60.13330.2020 п. 6.4.4 (больницы, ДДУ, школы)",
+      verifiability: executable_native,
+      modality: must,
+      authority_rank: 100,
+      scope {
+        mandatory: mandatory,
+      },
+      when: self.under_window_installed && self.building_function in {@HOSPITAL, @KINDERGARTEN, @SCHOOL},
+      assert: self.length >= 75% * self.under_window->opening_width,
+    }
+    rule "sp_60_13330_6_4_4_general" {
+      clause: "6.4.4",
+      span: "СП 60.13330.2020 п. 6.4.4 (жилые и общественные при высоте окна > 1,5 м)",
+      verifiability: executable_native,
+      modality: must,
+      authority_rank: 100,
+      when: self.under_window_installed && self.building_function in {@RESIDENTIAL, @PUBLIC} && self.under_window->opening_height > 1.5 m,
+      assert: self.length >= 50% * self.under_window->opening_width,
+    }
+  }
+}

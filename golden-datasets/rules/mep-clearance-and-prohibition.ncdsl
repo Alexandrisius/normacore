@@ -1,0 +1,78 @@
+// Пилотный кейс 6: пространственные запреты и зазоры инженерных сетей (MEP)
+// Открытые нормы: ПУЭ (7-е изд.) п. 7.1.29, п. 2.1.56, СН 4.04.01-2019, СП 60.13330.2020.
+// Демонстрирует:
+// - запрет размещения арматуры внутри электрощитовой (`modality: must_not` + `spatial.contained_in`);
+// - минимальный зазор трубопровода до кабеля (`spatial.clear_distance(local_tile(500 mm)) >= 100 mm`);
+// - запрет транзита инженерных трасс через электрощитовую (`spatial.transit_through` + `exclude_when`);
+// - документарную ручную проверку (`manual` + `verifiability: document_only` -> `HUMAN_REQUIRED`).
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `Valve`, `Pipe`, `Duct`, `Cable`, `Space`
+// - Роли: `ElectricalRoom`
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Свойство `serves_electrical_room`: `ScalarBool` (признак трассы, обслуживающей саму электрощитовую)
+
+document "mep-clearance-and-prohibition" {
+  code: "ПУЭ / СН 4.04.01-2019 / СП 60.13330.2020",
+  title: "Инженерные сети: запреты размещения и транзита в электрощитовых, минимальные зазоры",
+  references: ["ПУЭ 7-е изд.", "СН 4.04.01-2019", "СП 60.13330.2020"],
+}
+
+scope {
+  jurisdiction: EAEU,
+  mandatory: mandatory,
+  lifecycle: [new_build, reconstruction, overhaul],
+  effective_from: 2020-01-01,
+  facility: Building,
+}
+
+rule "mep_no_valve_in_electrical_room" {
+  clause: "7.1.29",
+  span: "ПУЭ п. 7.1.29 / СН 4.04.01-2019 (запрет запорно-регулирующей арматуры в электрощитовой)",
+  verifiability: executable_native,
+  modality: must_not,
+  authority_rank: 100,
+  scope {
+    subject: Valve,
+  },
+  assert: spatial.contained_in(same_storey, target: Space with ElectricalRoom),
+}
+
+rule "mep_pipe_cable_clear_distance" {
+  clause: "2.1.56",
+  span: "ПУЭ п. 2.1.56 (минимальный зазор в свету между трубопроводом и кабельной трассой >= 100 мм)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 90,
+  scope {
+    subject: Pipe,
+  },
+  assert: spatial.clear_distance(local_tile(500 mm), target: Cable) >= 100 mm,
+}
+
+rule "mep_no_transit_through_electrical_room" {
+  clause: "7.1.29",
+  span: "ПУЭ п. 7.1.29 / СП 60.13330.2020 (запрет транзита трубопроводов и воздуховодов через электрощитовую)",
+  verifiability: executable_native,
+  modality: must_not,
+  authority_rank: 100,
+  scope {
+    subject: [Pipe, Duct],
+  },
+  exclude_when: self.serves_electrical_room,
+  assert: spatial.transit_through(same_storey, target: Space with ElectricalRoom),
+}
+
+rule "mep_electrical_room_sealing_manual" {
+  clause: "7.1.30",
+  span: "ПУЭ п. 7.1.30 / СН 4.04.01-2019 (документарная проверка герметизации кабельных вводов)",
+  verifiability: document_only,
+  modality: must,
+  authority_rank: 80,
+  scope {
+    subject: Space with ElectricalRoom,
+  },
+  manual: "Проверить по проектной документации узлы огнестойкой герметизации кабельных вводов и наличие актов скрытых работ для электрощитовой.",
+  evidence: ["cable_sealing_spec", "hidden_works_act"],
+}
