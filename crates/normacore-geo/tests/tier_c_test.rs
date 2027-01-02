@@ -8,7 +8,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use glam::{DQuat, DVec3, EulerRot};
@@ -28,6 +28,23 @@ const STATE_ORIGIN: DVec3 = DVec3::new(500_000.0, 6_000_000.0, 150.0);
 
 /// Лимит ячеек сетки `n_arc * n_tube` в `SweptArc` (защита от `OOM`).
 const MAX_SWEPT_GRID_CELLS: usize = 131_072;
+
+/// Координатор создания и запуска stub-скриптов: исключает Linux `ETXTBSY` (`os error 26`)
+/// при параллельном `fs::write` + `fork`/`exec` между потоками `cargo test` (`write` на запись,
+/// `read` на параллельное выполнение `IfcConvertFallback`).
+static STUB_EXEC_GATE: RwLock<()> = RwLock::new(());
+
+/// Тестовая обёртка над `IfcConvertFallback`, берущая `STUB_EXEC_GATE.read()` на время запуска.
+struct GatedFallback(IfcConvertFallback);
+
+impl ExternalBrepFallback for GatedFallback {
+    fn refine_to_mesh(&self, req: &BrepRefineRequest) -> Result<RefinedPart, GeoError> {
+        let _guard = STUB_EXEC_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.refine_to_mesh(req)
+    }
+}
 
 /// Эталонный текстовый `.obj` единичного замкнутого куба `[0, 1]^3` из 6 квадов (`CCW` наружу).
 const SAMPLE_CUBE_OBJ: &str = "\
@@ -687,6 +704,9 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
         }
     };
     let body = format!("{}\r\n", lines.join("\r\n"));
+    let _write_guard = STUB_EXEC_GATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     fs::write(&script_path, body)?;
     Ok(script_path)
 }
@@ -745,15 +765,18 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
         StubMode::DirectoryAsOut => "#!/bin/sh\nmkdir -p \"$2\"\nexit 0\n".to_string(),
         StubMode::OversizedAndHang { big_file_path } => {
             let big = format_sh_single_quoted(big_file_path)?;
-            format!("#!/bin/sh\ncp '{big}' \"$2\"\nexec sleep 10\n")
+            format!("#!/bin/sh\ncp '{big}' \"$2\"\nexec sleep 30\n")
         }
         StubMode::OversizedSubdirAndHang { big_file_path } => {
             let big = format_sh_single_quoted(big_file_path)?;
             format!(
-                "#!/bin/sh\nmkdir -p sub\ncp '{big}' sub/a.tmp\ncp '{big}' sub/b.tmp\nexec sleep 10\n"
+                "#!/bin/sh\nmkdir -p sub\ncp '{big}' sub/a.tmp\ncp '{big}' sub/b.tmp\nexec sleep 30\n"
             )
         }
     };
+    let _write_guard = STUB_EXEC_GATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     fs::write(&script_path, body)?;
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
     Ok(script_path)
@@ -2112,7 +2135,11 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
             fixture_obj_path,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(10),
+    )?);
     let source = AnalyticRefineSource::RawBrepStep {
         step_id: 9_001,
         model_offset_rtc: STATE_ORIGIN,
@@ -2240,7 +2267,11 @@ fn ifcconvert_fallback_handles_dash_prefixed_cache_dir_and_clears_env() -> TestR
         ),
     )?;
 
-    let fallback = IfcConvertFallback::try_new(&rel_stub, &cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &rel_stub,
+        &cache_dir,
+        Duration::from_secs(10),
+    )?);
     let source = AnalyticRefineSource::RawBrepStep {
         step_id: 9_002,
         model_offset_rtc: DVec3::new(10.0, -20.0, 30.0),
@@ -2325,7 +2356,11 @@ fn ifcconvert_fallback_redirects_temp_env_to_work_dir() -> TestResult {
             fixture_obj_path,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(10),
+    )?);
     let req = BrepRefineRequest {
         step_id: 9_003,
         model_offset_rtc: DVec3::ZERO,
@@ -2510,7 +2545,11 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
             fixture_obj_path,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(10),
+    )?);
     let payload: Arc<[u8]> = Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice());
 
     // Нижний кламп `1e-8 -> 0.000010` и нормализация `-0.0 -> 0.000000`.
@@ -2689,7 +2728,11 @@ fn ifcconvert_fallback_timeout_kills_process_and_cleans_temp_dir() -> TestResult
     let temp = TempTestDir::new("timeout")?;
     let cache_dir = temp.path().join("cache");
     let stub = create_stub_script(temp.path(), "ifcconvert_hang", &StubMode::Timeout)?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_millis(200))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_millis(200),
+    )?);
 
     let req = BrepRefineRequest {
         step_id: 303,
@@ -2717,7 +2760,11 @@ fn ifcconvert_fallback_nonzero_exit_returns_error_and_cleans_temp_dir() -> TestR
     let temp = TempTestDir::new("fail_exit")?;
     let cache_dir = temp.path().join("cache");
     let stub = create_stub_script(temp.path(), "ifcconvert_fail", &StubMode::FailExit(7))?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(5),
+    )?);
 
     let req = BrepRefineRequest {
         step_id: 404,
@@ -2740,7 +2787,11 @@ fn ifcconvert_fallback_rejects_non_regular_output_and_oversized_step_subgraph() 
     let temp = TempTestDir::new("non_regular_and_budget")?;
     let cache_dir = temp.path().join("cache");
     let stub = create_stub_script(temp.path(), "ifcconvert_dir", &StubMode::DirectoryAsOut)?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(5),
+    )?);
 
     // Выходной путь `output.obj` создан как каталог вместо обычного файла.
     let dir_req = BrepRefineRequest {
@@ -2814,7 +2865,11 @@ fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> Test
             big_file_path: big_src,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(20))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(20),
+    )?);
     let req = BrepRefineRequest {
         step_id: 509,
         model_offset_rtc: DVec3::ZERO,
@@ -2871,7 +2926,11 @@ fn ifcconvert_fallback_relative_cache_dir_resolves_absolute_temp_env() -> TestRe
             fixture_obj_path,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &rel_cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &rel_cache_dir,
+        Duration::from_secs(10),
+    )?);
     let req = BrepRefineRequest {
         step_id: 510,
         model_offset_rtc: DVec3::ZERO,
@@ -2992,7 +3051,11 @@ fn ifcconvert_fallback_kills_process_writing_oversized_subdir_in_work_dir() -> T
             big_file_path: big_src,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(20))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(20),
+    )?);
     let req = BrepRefineRequest {
         step_id: 511,
         model_offset_rtc: DVec3::ZERO,
@@ -3050,7 +3113,11 @@ fn ifcconvert_fallback_quantized_deflection_matches_chord_error_bound() -> TestR
             fixture_obj_path,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let fallback = GatedFallback(IfcConvertFallback::try_new(
+        &stub,
+        &cache_dir,
+        Duration::from_secs(10),
+    )?);
     let payload: Arc<[u8]> = Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice());
 
     // Округление вверх `0.000_012_6 -> 0.000013`: итоговая `chord_error_m()` обязана
