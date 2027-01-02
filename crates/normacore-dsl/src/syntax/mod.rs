@@ -76,9 +76,6 @@ pub enum SyntaxError {
     /// Неизвестный код связи в `OntologyGraph`.
     #[error("неизвестный код связи онтологии `{0}`")]
     UnknownRelation(String),
-    /// Некорректная семантика конструкции DSL (например, дублирующееся поле или неверный тип).
-    #[error("семантическая ошибка DSL: {0}")]
-    InvalidConstruct(String),
     /// Ошибка слияния `Scope Inheritance` или стратификации `DerivedProperties`.
     #[error("ошибка области применения / стратификации: {0}")]
     Scope(#[from] ScopeError),

@@ -70,7 +70,7 @@ rule "sp_2_13130_6_8_compartment_area" {
   verifiability: executable_native,
   modality: must,
   authority_rank: 100,
-  check_table: "sp_2_13130_table_6_8"(self.fire_degree, self.hazard_class, self.fire_height_ru) <= self.area,
+  check_table: self.area <= "sp_2_13130_table_6_8"(self.fire_degree, self.hazard_class, self.fire_height_ru),
   alternatives: [self.has_fire_wall_separation && self.area <= 5000 m2],
   substantiations: [fire_risk_calculation],
 }

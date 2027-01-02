@@ -168,10 +168,14 @@ fn fmt_reg(r: &RegulatoryScope) -> String {
         let s = join(&r.lifecycle_scope, ", ", |l| lc_ru(*l).into());
         format!(", виды работ: {s}")
     };
-    let from = opt_s(r.effective_from, |d| format!(", действует с {d}"));
-    let until = opt_s(r.effective_until, |d| format!(" по {d}"));
+    let window = match (r.effective_from, r.effective_until) {
+        (Some(a), Some(b)) => format!(", действует с {a} по {b}"),
+        (Some(a), None) => format!(", действует с {a}"),
+        (None, Some(b)) => format!(", действует по {b}"),
+        (None, None) => String::new(),
+    };
     let (j, md) = (jur_ru(r.jurisdiction), mand_ru(r.mandatory_level));
-    format!("юрисдикция {j}, {md}{lc}{from}{until}")
+    format!("юрисдикция {j}, {md}{lc}{window}")
 }
 /// Форматирует область онтологии `OntologyScope` с русскими именами классов и ролей.
 fn fmt_scope(sc: &OntologyScope, g: &OntologyGraph) -> String {

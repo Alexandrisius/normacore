@@ -66,7 +66,7 @@ rule "sp_1_13130_table_16_path_length" {
   verifiability: executable_native,
   modality: must,
   authority_rank: 100,
-  check_table: "sp_1_13130_table_16"(self.fire_degree, self.occupant_density) <= spatial.egress_path_length(global_graph),
+  check_table: spatial.egress_path_length(global_graph) <= "sp_1_13130_table_16"(self.fire_degree, self.occupant_density),
   substantiations: [fire_risk_calculation],
 }
 

@@ -296,7 +296,7 @@ fn fmt_rule(rule: &a::DslRule, indent: usize) -> String {
     let alts = m! { &rule.body;
         B::Assertion { target, alternatives } => { ls.push(format!("{inner}assert: {},", e0(target))); Some(alternatives) },
         B::TableCheck { table_id: tid, args, cmp, target_expr: te, alternatives } => {
-            ls.push(format!("{inner}check_table: {}({}) {} {},", qstr(tid), join(args, ", ", e0), tcmp_code(*cmp), e0(te)));
+            ls.push(format!("{inner}check_table: {} {} {}({}),", fmt_expr(te, 6), tcmp_code(*cmp), qstr(tid), join(args, ", ", e0)));
             Some(alternatives)
         },
         B::ManualCheck { instruction_ru: ins, required_evidence: ev } => {
@@ -381,12 +381,20 @@ fn fmt_expr(expr: &a::DslExpr, min_prec: u8) -> String {
         E::SiteField(f) => format!("site.{}", site_field_meta(*f).0),
         E::HasRole(r) => format!("self.has_role({r})"), E::IsClass(c) => format!("self.is_class({c})"),
         E::Unary { op: UnaryOp::Abs, expr: e } => format!("abs({})", fe(e, 0)),
-        E::Unary { op: UnaryOp::Not, expr: e } => format!("!{}", fe(e, 5)),
+        E::Unary { op: UnaryOp::Not, expr: e } => format!("!{}", fe(e, 4)),
         E::Unary { op: UnaryOp::Neg, expr: e } => {
             let nl = matches!(e.as_ref(), E::Literal(L::Int(_) | L::Rational(_) | L::Quantity { .. }) | E::Unary { op: UnaryOp::Neg | UnaryOp::Not, .. });
             if nl || expr_prec(e) < 9 { format!("-({})", fe(e, 0)) } else { format!("-{}", fe(e, 9)) }
         },
-        E::Binary { op, left: l, right: r } => { let c = binary_prec(*op) + 1; format!("{} {} {}", fe(l, c), bin_code(*op), fe(r, c)) },
+        E::Binary { op, left: l, right: r } => {
+            let p = binary_prec(*op);
+            let (lp, rp) = m! { op;
+                BinaryOp::Implies => (p + 1, p),
+                BinaryOp::Or | BinaryOp::And | BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => (p, p + 1),
+                _ => (p + 1, p + 1),
+            };
+            format!("{} {} {}", fe(l, lp), bin_code(*op), fe(r, rp))
+        },
         E::Round { expr: e, step, unit, mode } => format!("round({}, {step}{}, {})", fe(e, 0), opt_s(*unit, |u| format!(", {}", unit_dsl_code(u))), round_code(*mode)),
         E::If { cond: c, then_branch: t, else_branch: e } => format!("if {} then {} else {}", fe(c, 1), fe(t, 1), fe(e, 0)),
         E::InRange { expr: e, min: a, max: b, inclusive_min: ia, inclusive_max: ib } => format!("{} in {}{}..{}{}", fe(e, 6), pick(*ia, '[', '('), fe(a, 6), fe(b, 6), pick(*ib, ']', ')')),
@@ -453,7 +461,7 @@ dsl_maps! {
     fn verif_code(ClauseVerifiability) { ClauseVerifiability::ExecutableNative => "executable_native", ClauseVerifiability::RequiresCalcArtifact => "requires_calc_artifact", ClauseVerifiability::DocumentOnly => "document_only", ClauseVerifiability::DefinitionOrScope => "definition_or_scope" };
     fn mod_code(DeonticModality) { DeonticModality::Must => "must", DeonticModality::MustNot => "must_not", DeonticModality::May => "may", DeonticModality::Recommended => "recommended" };
     fn tcmp_code(TableCmpOp) { TableCmpOp::Eq => "==", TableCmpOp::Neq => "!=", TableCmpOp::Lt => "<", TableCmpOp::Le => "<=", TableCmpOp::Gt => ">", TableCmpOp::Ge => ">=", TableCmpOp::MeetsFireRating => "meets_fire_rating", TableCmpOp::InRange => "in_range" };
-    fn subst_code(SubstantiationKind) { SubstantiationKind::FireRiskCalculation => "fire_risk_calculation", SubstantiationKind::SpecialTechnicalConditions => "special_technical_conditions", SubstantiationKind::TestProtocol => "test_protocol", SubstantiationKind::ExpertOpinion => "expert_conclusion", SubstantiationKind::ModelingReport => "simulation_study" };
+    fn subst_code(SubstantiationKind) { SubstantiationKind::FireRiskCalculation => "fire_risk_calculation", SubstantiationKind::SpecialTechnicalConditions => "special_technical_conditions", SubstantiationKind::TestProtocol => "test_protocol", SubstantiationKind::ExpertOpinion => "expert_opinion", SubstantiationKind::ModelingReport => "modeling_report" };
     fn bin_code(BinaryOp) { BinaryOp::Add => "+", BinaryOp::Sub => "-", BinaryOp::Mul => "*", BinaryOp::Div => "/", BinaryOp::Eq => "==", BinaryOp::Neq => "!=", BinaryOp::Lt => "<", BinaryOp::Le => "<=", BinaryOp::Gt => ">", BinaryOp::Ge => ">=", BinaryOp::MeetsFireRating => "meets_fire_rating", BinaryOp::And => "&&", BinaryOp::Or => "||", BinaryOp::Implies => "=>" };
     fn round_code(RoundMode) { RoundMode::Floor => "floor", RoundMode::Ceil => "ceil", RoundMode::HalfUp => "half_up", RoundMode::HalfEven => "half_even" };
     fn agg_op_code(AggregateOp) { AggregateOp::All => "all", AggregateOp::Any => "any", AggregateOp::Count => "count", AggregateOp::Sum => "sum", AggregateOp::Min => "min", AggregateOp::Max => "max" };

@@ -13,7 +13,7 @@ use crate::ir::{self, ClauseVerifiability as Cv};
 use crate::syntax::expr_parser::{
     ExprBudget, PRes, cut_date, cut_enum, cut_id, cut_kw, cut_lit, cut_rat, cut_str, cut_sym,
     cut_u32, cut_unit, delim, ensure, kw_enum, more, opt_kw, opt_p, opt_sym, parens, parse_expr,
-    parse_int_iv, parse_ont_scope, parse_rat_iv, st, tbl,
+    parse_expr_min_bp, parse_int_iv, parse_ont_scope, parse_rat_iv, st, tbl,
 };
 use crate::syntax::{SyntaxError, ast, lexer as lx, units};
 
@@ -116,14 +116,16 @@ fn parse_pkg(i: &mut &str, b: &mut ExprBudget) -> PRes<ast::DslPackage> {
         effective_until: p.effective_until, facility_scope: p.facility_scope, subject_scope: p.subject_scope,
     );
     let (mut derived, mut tables, mut chapters) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut clauses, mut rules, mut n) = (Vec::new(), Vec::new(), 0);
+    let (mut clauses, mut rules, mut r_tot, mut cl_tot) = (Vec::new(), Vec::new(), 0, 0);
     while more(i, "")? {
         match cut_id(i, "объявление")?.as_str() {
             "derived" => push_lim!(derived, ir::MAX_DERIVED_PER_PKG; parse_derived(i, b)?),
             "table" => push_lim!(tables, ir::MAX_TABLES_PER_PKG; parse_table(i, b)?),
-            "chapter" => push_lim!(chapters, ir::MAX_RULES_PER_PKG; parse_chapter(i, b, &mut n)?),
-            "clause" => push_lim!(clauses, ir::MAX_RULES_PER_PKG; parse_clause(i, b, &mut n)?),
-            "rule" => rules.push(parse_rule(i, b, &mut n)?),
+            "chapter" => {
+                push_lim!(chapters, ir::MAX_RULES_PER_PKG; parse_chapter(i, b, &mut r_tot, &mut cl_tot)?);
+            }
+            "clause" => clauses.push(parse_clause(i, b, &mut r_tot, &mut cl_tot)?),
+            "rule" => rules.push(parse_rule(i, b, &mut r_tot)?),
             _ => return Err(lx::cut_msg("неизвестное объявление")),
         }
     }
@@ -154,30 +156,42 @@ fn parse_scope(i: &mut &str) -> PRes<ast::DslPartialScope> {
     Ok(sc)
 }
 /// Разбирает раздел `chapter "<id>" { scope? (clause | rule)* }`.
-fn parse_chapter(i: &mut &str, b: &mut ExprBudget, tot: &mut usize) -> PRes<ast::DslChapter> {
+fn parse_chapter(
+    i: &mut &str,
+    b: &mut ExprBudget,
+    r_tot: &mut usize,
+    cl_tot: &mut usize,
+) -> PRes<ast::DslChapter> {
     let id = cut_str(i)?;
     cut_sym(i, "{", "`{`")?;
     let scope = opt_p!(opt_kw; i, "scope", parse_scope(i));
     let (mut clauses, mut rules) = (Vec::new(), Vec::new());
     while more(i, "}")? {
         match cut_id(i, "clause/rule/`}`")?.as_str() {
-            "clause" => push_lim!(clauses, ir::MAX_RULES_PER_PKG; parse_clause(i, b, tot)?),
-            "rule" => rules.push(parse_rule(i, b, tot)?),
+            "clause" => clauses.push(parse_clause(i, b, r_tot, cl_tot)?),
+            "rule" => rules.push(parse_rule(i, b, r_tot)?),
             _ => return Err(lx::cut_msg("ожидался `clause` или `rule`")),
         }
     }
     cut_sym(i, "}", "`}`")?;
     Ok(st!(ast::DslChapter; id, scope, clauses, rules))
 }
-/// Разбирает пункт `clause "<id>" { scope? rule* }`.
-fn parse_clause(i: &mut &str, b: &mut ExprBudget, tot: &mut usize) -> PRes<ast::DslClause> {
+/// Разбирает пункт `clause "<id>" { scope? rule* }` со сквозным лимитом `MAX_RULES_PER_PKG`.
+fn parse_clause(
+    i: &mut &str,
+    b: &mut ExprBudget,
+    r_tot: &mut usize,
+    cl_tot: &mut usize,
+) -> PRes<ast::DslClause> {
+    ensure(*cl_tot < ir::MAX_RULES_PER_PKG, "лимит числа пунктов")?;
+    *cl_tot += 1;
     let id = cut_str(i)?;
     cut_sym(i, "{", "`{`")?;
     let scope = opt_p!(opt_kw; i, "scope", parse_scope(i));
     let mut rules = Vec::new();
     while more(i, "}")? {
         cut_kw(i, "rule", "`rule` или `}`")?;
-        rules.push(parse_rule(i, b, tot)?);
+        rules.push(parse_rule(i, b, r_tot)?);
     }
     cut_sym(i, "}", "`}`")?;
     Ok(st!(ast::DslClause; id, scope, rules))
@@ -218,37 +232,43 @@ fn parse_table(i: &mut &str, b: &mut ExprBudget) -> PRes<ast::DslTable> {
         entries: entries.unwrap_or_default(), modifiers: mods.unwrap_or_default(),
     ))
 }
-/// Разбирает ось `name: mode domain (unit u)?`.
+/// Разбирает ось `name: mode domain (unit u)?` (Fail-Closed для режима `ontology`).
 fn parse_axis(i: &mut &str) -> PRes<ast::DslAxis> {
     use {ast::DslDomain as D, ir::AxisMatchMode as M};
     let name = cut_id(i, "имя оси")?;
     cut_sym(i, ":", "`:`")?;
-    let saved = *i;
-    let match_mode = match cut_id(i, "режим оси")?.as_str() {
-        "exact" => M::Exact,
-        "range" => M::Range,
-        "interpolate" => M::Interpolate,
-        "ontology" => {
-            if !more(i, "(")? {
-                *i = saved;
+    let mode_kw = cut_id(i, "режим оси")?;
+    let (match_mode, domain) = if mode_kw == "ontology" {
+        // При режиме `ontology` допустим только домен `ontology(...)` (или сокращённо `ontology(...)`).
+        if !opt_sym(i, "(")? {
+            cut_kw(i, "ontology", "`ontology(...)`")?;
+            cut_sym(i, "(", "`(`")?;
+        }
+        let sc = parse_ont_scope(i)?;
+        cut_sym(i, ")", "`)`")?;
+        (M::Exact, D::Ontology(sc))
+    } else {
+        let match_mode = match mode_kw.as_str() {
+            "exact" => M::Exact,
+            "range" => M::Range,
+            "interpolate" => M::Interpolate,
+            _ => return Err(lx::cut_msg("режим оси")),
+        };
+        let domain = match cut_id(i, "домен оси")?.as_str() {
+            "int" => {
+                let (min, max) = parse_int_iv(i)?;
+                st!(D::IntRange; min, max)
             }
-            M::Exact
-        }
-        _ => return Err(lx::cut_msg("режим оси")),
-    };
-    let domain = match cut_id(i, "домен оси")?.as_str() {
-        "int" => {
-            let (min, max) = parse_int_iv(i)?;
-            st!(D::IntRange; min, max)
-        }
-        "rational" => {
-            let (min, max, a, c) = parse_rat_iv(i)?;
-            st!(D::RationalRange; min, max, inclusive_min: a, inclusive_max: c)
-        }
-        "enum" => st!(D::EnumSet; values: delim(i, "{}", ir::MAX_IN_SET_ITEMS, cut_enum)?),
-        "bool" => D::BoolDomain,
-        "ontology" => D::Ontology(parens(i, parse_ont_scope)?),
-        _ => return Err(lx::cut_msg("домен оси")),
+            "rational" => {
+                let (min, max, a, c) = parse_rat_iv(i)?;
+                st!(D::RationalRange; min, max, inclusive_min: a, inclusive_max: c)
+            }
+            "enum" => st!(D::EnumSet; values: delim(i, "{}", ir::MAX_IN_SET_ITEMS, cut_enum)?),
+            "bool" => D::BoolDomain,
+            "ontology" => D::Ontology(parens(i, parse_ont_scope)?),
+            _ => return Err(lx::cut_msg("домен оси")),
+        };
+        (match_mode, domain)
     };
     Ok(st!(ast::DslAxis; name, match_mode, domain, unit: opt_p!(opt_kw; i, "unit", cut_unit(i))))
 }
@@ -427,11 +447,10 @@ fn parse_rule(inp: &mut &str, bud: &mut ExprBudget, tot: &mut usize) -> PRes<ast
         scope: sc, context: wh, exclude_when: ex, overrides: ov.unwrap_or_default(), body,
     ))
 }
-/// Разбирает `check_table: "<id>"(args...) <cmp> <target_expr>`.
+/// Разбирает `check_table: <target_expr> <cmp> "<id>"(args...)` в естественном порядке операндов.
 fn parse_check_table(i: &mut &str, b: &mut ExprBudget) -> PRes<RawBody> {
     use ir::TableCmpOp as Tc;
-    let tid = cut_str(i)?;
-    let args = delim(i, "()", ir::MAX_TABLE_AXES, |s| parse_expr(s, b))?;
+    let target = parse_expr_min_bp(i, 11, b)?;
     lx::ws(i)?;
     let ops: &[(&str, Tc)] = tbl!(("==", Tc::Eq); ("!=", Tc::Neq); ("<=", Tc::Le); (">=", Tc::Ge); ("<", Tc::Lt); (">", Tc::Gt));
     let cmp = if let Some(&(s, op)) = ops.iter().find(|(s, _)| i.starts_with(s)) {
@@ -440,5 +459,7 @@ fn parse_check_table(i: &mut &str, b: &mut ExprBudget) -> PRes<RawBody> {
     } else {
         kw_enum!(i, "оператор check_table", "meets_fire_rating" => Tc::MeetsFireRating, "in_range" => Tc::InRange)?
     };
-    Ok(RawBody::T(tid, args, cmp, parse_expr(i, b)?))
+    let tid = cut_str(i)?;
+    let args = delim(i, "()", ir::MAX_TABLE_AXES, |s| parse_expr(s, b))?;
+    Ok(RawBody::T(tid, args, cmp, target))
 }

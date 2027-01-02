@@ -1,6 +1,7 @@
 //! Лексические примитивы парсера `Rule DSL` на `winnow 1.0` (пробелы, комментарии, числа, даты,
 //! `FireRating`, единицы СИ и диагностика позиции ошибки).
 
+use normacore_core::math::codec::MAX_DECIMAL_STR_LEN;
 use normacore_core::{ExactRational, FireResistanceRating, NormDate, UnitOfMeasure};
 use winnow::ModalResult;
 use winnow::combinator::{alt, opt};
@@ -193,9 +194,9 @@ pub(crate) fn string_lit(input: &mut &str) -> ModalResult<String> {
                 };
                 out.push(decoded);
             }
-            '\n' | '\r' => {
+            c if c.is_control() => {
                 return Err(cut_msg(
-                    "недопустимый перевод строки внутри строкового литерала",
+                    "недопустимый управляющий символ внутри строкового литерала",
                 ));
             }
             other => out.push(other),
@@ -207,18 +208,18 @@ pub(crate) fn string_lit(input: &mut &str) -> ModalResult<String> {
     Err(cut_msg("незакрытый строковый литерал `\"`"))
 }
 
-/// Разбирает знаковое целое `i64` (для целочисленных осей, `IntRange` и индексов).
+/// Разбирает знаковое целое `i64` (для целочисленных осей, `IntRange` и индексов) без аллокации.
 pub(crate) fn int_lit(input: &mut &str) -> ModalResult<i64> {
     ws(input)?;
     let saved = *input;
-    let sign = opt(alt(("-", "+"))).parse_next(input)?;
-    let digits = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
-    let mut s = String::with_capacity(digits.len() + 1);
-    if let Some(sg) = sign {
-        s.push_str(sg);
+    let _ = opt(alt(("-", "+"))).parse_next(input)?;
+    let _ = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
+    let len = saved.len() - input.len();
+    if len > 20 {
+        *input = saved;
+        return Err(cut_msg("переполнение 64-битного целого"));
     }
-    s.push_str(digits);
-    s.parse::<i64>().map_err(|_| {
+    saved[..len].parse::<i64>().map_err(|_| {
         *input = saved;
         cut_msg("переполнение 64-битного целого")
     })
@@ -233,81 +234,50 @@ pub(crate) fn u32_lit(input: &mut &str) -> ModalResult<u32> {
         .map_err(|_| cut_msg("переполнение беззнакового целого u32"))
 }
 
-/// Разбирает точное рациональное число (`12`, `-3.5`, `3/4`, `-7/2`) с проверкой битности
-/// и сообщает, является ли оно синтаксически «чистым целым» (без `.` и `/`).
+/// Разбирает точное рациональное число (`12`, `-3.5`, `3/4`, `-7/2`) без аллокации `String`,
+/// с контролем `MAX_DECIMAL_STR_LEN` и битности, сообщая о синтаксически «чистом целом».
 ///
 /// Знак `-` захватывается только если сразу за ним без пробела идёт цифра (чтобы `-20 C` был
 /// отрицательным литералом температуры, а `- 5` или `-self.x` — унарным `UnaryOp::Neg`).
 pub(crate) fn number_token(input: &mut &str) -> ModalResult<(ExactRational, Option<i64>)> {
     ws(input)?;
     let saved = *input;
-    let neg = if input.starts_with('-') && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+    if input.starts_with('-') && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
         let _ = literal("-").parse_next(input)?;
-        true
-    } else {
-        false
-    };
-    let int_part = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
-
-    // Ветка рациональной дроби `num/den` (только если за `/` сразу идёт цифра без пробела,
-    // чтобы не перехватить бинарный оператор деления `a / b`).
-    if input.starts_with('/') && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+    }
+    let _ = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
+    let mut is_plain_int = true;
+    let err_msg = if input.starts_with('/')
+        && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+    {
+        // Рациональная дробь `num/den` (только без пробела после `/`, чтобы не перехватить деление).
+        is_plain_int = false;
         let _ = literal("/").parse_next(input)?;
-        let den_part = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
-        let mut s = String::with_capacity(int_part.len() + den_part.len() + 2);
-        if neg {
-            s.push('-');
-        }
-        s.push_str(int_part);
-        s.push('/');
-        s.push_str(den_part);
-        let r = ExactRational::from_decimal_str(&s).map_err(|_| {
-            *input = saved;
-            cut_msg("некорректная рациональная дробь (возможно, знаменатель 0)")
-        })?;
-        check_rational_bits(&r).map_err(|_| {
-            *input = saved;
-            cut_msg("превышен лимит битности рационального числа")
-        })?;
-        return Ok((r, None));
-    }
-
-    // Ветка десятичной дроби `12.34` (не путать с оператором диапазона `..`!).
-    if input.starts_with('.') && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        let _ = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
+        "некорректная рациональная дробь (возможно, знаменатель 0)"
+    } else if input.starts_with('.') && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        // Десятичная дробь `12.34` (не путать с оператором диапазона `..`).
+        is_plain_int = false;
         let _ = literal(".").parse_next(input)?;
-        let frac_part = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
-        let mut s = String::with_capacity(int_part.len() + frac_part.len() + 2);
-        if neg {
-            s.push('-');
-        }
-        s.push_str(int_part);
-        s.push('.');
-        s.push_str(frac_part);
-        let r = ExactRational::from_decimal_str(&s).map_err(|_| {
-            *input = saved;
-            cut_msg("некорректное десятичное число")
-        })?;
-        check_rational_bits(&r).map_err(|_| {
-            *input = saved;
-            cut_msg("превышен лимит битности рационального числа")
-        })?;
-        return Ok((r, None));
-    }
-
-    let mut s = String::with_capacity(int_part.len() + 1);
-    if neg {
-        s.push('-');
-    }
-    s.push_str(int_part);
-    let r = ExactRational::from_decimal_str(&s).map_err(|_| {
+        let _ = take_while(1.., |c: char| c.is_ascii_digit()).parse_next(input)?;
+        "некорректное десятичное число"
+    } else {
+        "некорректное целое число"
+    };
+    let raw = &saved[..saved.len() - input.len()];
+    if raw.len() > MAX_DECIMAL_STR_LEN {
         *input = saved;
-        cut_msg("некорректное целое число")
+        return Err(cut_msg("превышена максимальная длина числового литерала"));
+    }
+    let r = ExactRational::from_decimal_str(raw).map_err(|_| {
+        *input = saved;
+        cut_msg(err_msg)
     })?;
     check_rational_bits(&r).map_err(|_| {
         *input = saved;
         cut_msg("превышен лимит битности рационального числа")
     })?;
-    Ok((r, s.parse::<i64>().ok()))
+    Ok((r, is_plain_int.then(|| raw.parse::<i64>().ok()).flatten()))
 }
 
 /// Разбирает точное рациональное число `ExactRational` (любой формы: целое, десятичное, дробь).
@@ -392,14 +362,18 @@ pub(crate) fn fire_rating_body(input: &mut &str) -> ModalResult<FireResistanceRa
             .parse::<u16>()
             .map_err(|_| cut_msg("переполнение минут предела огнестойкости (u16)"))?;
         for ch in flags.chars() {
-            match ch {
-                'R' => fr.r = Some(mins),
-                'E' => fr.e = Some(mins),
-                'I' => fr.i = Some(mins),
-                'W' => fr.w = Some(mins),
-                'S' => fr.s = Some(mins),
-                _ => {}
+            let slot = match ch {
+                'R' => &mut fr.r,
+                'E' => &mut fr.e,
+                'I' => &mut fr.i,
+                'W' => &mut fr.w,
+                'S' => &mut fr.s,
+                _ => continue,
+            };
+            if slot.is_some() {
+                return Err(cut_msg("дубликат критерия предела огнестойкости"));
             }
+            *slot = Some(mins);
         }
         ws(input)?;
         if opt(literal(",")).parse_next(input)?.is_none() {

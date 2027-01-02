@@ -9,6 +9,10 @@ use crate::syntax::{ast, lexer as lx, units};
 
 /// Краткий псевдоним результата парсера `winnow`.
 pub(crate) type PRes<T> = ModalResult<T>;
+/// Результат разбора выражения: пара `(DslExpr, реальная высота AST)`.
+type ERes = PRes<(ast::DslExpr, usize)>;
+/// Результат разбора упакованного подвыражения: `(Box<DslExpr>, реальная высота AST)`.
+type BRes = PRes<(Box<ast::DslExpr>, usize)>;
 
 /// Компактный конструктор структур и вариантов по списку полей с проверкой компилятора.
 macro_rules! st { ($($p:ident)::+; $($f:ident $(: $v:expr)?),+ $(,)?) => { $($p)::+ { $($f $(: $v)?),+ } }; }
@@ -63,11 +67,21 @@ const INFIX: &[(&str, Bo, u8, u8)] = tbl!(
     (">", Bo::Gt, 9, 10); ("+", Bo::Add, 11, 12); ("-", Bo::Sub, 11, 12); ("*", Bo::Mul, 13, 14); ("/", Bo::Div, 13, 14);
 );
 
+/// Зарезервированные идентификаторы, запрещённые как имя переменной агрегата / `VarProp`.
+pub(crate) const RESERVED_VARS: &[&str] =
+    &["self", "project", "site", "spatial", "true", "false", "if"];
+/// Проверяет, является ли имя переменной `name` зарезервированным в `Rule DSL`.
+pub(crate) fn is_reserved_var(name: &str) -> bool {
+    RESERVED_VARS.contains(&name)
+}
+
 /// Бюджет разбора выражения `Rule DSL`, защищающий от переполнения стека и `CPU`/`OOM` `DoS`.
 #[derive(Debug, Default)]
 pub(crate) struct ExprBudget {
     /// Счётчик разобранных узлов `DslExpr` в текущем выражении.
     pub(crate) nodes: usize,
+    /// Текущая глубина открытых группирующих скобок `(...)`.
+    pub(crate) open_parens: usize,
     /// Флаг превышения предельной глубины вложенности `MAX_EXPR_DEPTH`.
     pub(crate) depth_exceeded: bool,
     /// Флаг превышения предельного числа узлов `MAX_EXPR_NODES`.
@@ -80,15 +94,21 @@ impl ExprBudget {
         self.nodes_exceeded |= self.nodes > ir::MAX_EXPR_NODES;
         ensure(!self.nodes_exceeded, "лимит узлов выражения")
     }
-    /// Проверяет глубину вложенности и прерывает парсинг при превышении `MAX_EXPR_DEPTH`.
-    fn depth(&mut self, d: usize) -> PRes<()> {
-        self.depth_exceeded |= d > ir::MAX_EXPR_DEPTH;
+    /// Проверяет реальную высоту AST (или глубину `(...)`) по пределу `MAX_EXPR_DEPTH`.
+    fn depth(&mut self, h: usize) -> PRes<()> {
+        self.depth_exceeded |= h > ir::MAX_EXPR_DEPTH;
         ensure(!self.depth_exceeded, "глубина выражения")
     }
-    /// Проверяет глубину `d` и учитывает новый узел `DslExpr`.
-    fn node(&mut self, d: usize) -> PRes<()> {
-        self.depth(d)?;
-        self.bump()
+    /// Ограничивает глубину стека рекурсии (`MAX_EXPR_DEPTH * 2` допускает round-trip со скобками).
+    fn stack(&mut self, sd: usize) -> PRes<()> {
+        self.depth_exceeded |= sd > ir::MAX_EXPR_DEPTH * 2;
+        ensure(!self.depth_exceeded, "глубина рекурсии выражения")
+    }
+    /// Проверяет высоту `h`, учитывает узел `DslExpr` и возвращает `(expr, h)`.
+    fn mk(&mut self, e: ast::DslExpr, h: usize) -> ERes {
+        self.depth(h)?;
+        self.bump()?;
+        Ok((e, h))
     }
 }
 /// Возвращает `Cut`-ошибку `m`, если условие `ok` ложно.
@@ -153,14 +173,18 @@ pub(crate) fn parse_rat_iv(i: &mut &str) -> PRes<(ExactRational, ExactRational, 
     let (min, max) = iv_pair(i, cut_rat)?;
     Ok((min, max, a, bound(i, b']', b')', "`]` или `)`")?))
 }
-/// Разбирает одно независимое выражение `DslExpr` со сбросом счётчика узлов.
+/// Разбирает одно независимое выражение `DslExpr` со сбросом счётчиков узлов и скобок.
 pub(crate) fn parse_expr(i: &mut &str, b: &mut ExprBudget) -> PRes<ast::DslExpr> {
-    b.nodes = 0;
-    parse_bp(i, 0, 1, b)
+    parse_expr_min_bp(i, 0, b)
 }
-/// Разбирает подвыражение на глубине `d + 1` и упаковывает в `Box<DslExpr>`.
-fn bx(i: &mut &str, bp: u8, d: usize, b: &mut ExprBudget) -> PRes<Box<ast::DslExpr>> {
-    parse_bp(i, bp, d + 1, b).map(Box::new)
+/// Разбирает выражение `DslExpr` с минимальной силой связывания `min_bp` (в т.ч. для `check_table`).
+pub(crate) fn parse_expr_min_bp(i: &mut &str, bp: u8, b: &mut ExprBudget) -> PRes<ast::DslExpr> {
+    (b.nodes, b.open_parens) = (0, 0);
+    parse_bp(i, bp, 1, b).map(|(e, _)| e)
+}
+/// Разбирает подвыражение на глубине стека `sd + 1`, возвращая `(Box<DslExpr>, высота AST)`.
+fn bx(i: &mut &str, bp: u8, sd: usize, b: &mut ExprBudget) -> BRes {
+    parse_bp(i, bp, sd + 1, b).map(|(e, h)| (Box::new(e), h))
 }
 /// Разбирает онтологическую область `inc (- exc)? (with req)? (without exc_r)?`.
 pub(crate) fn parse_ont_scope(i: &mut &str) -> PRes<ast::DslOntologyScope> {
@@ -252,10 +276,10 @@ fn peek_infix(i: &mut &str) -> PRes<Option<InfixHit>> {
     *i = saved;
     Ok(kw.map(|op| (op, 9, 10, len)))
 }
-/// Pratt-парсер выражений уровней 1–9 с приоритетами EBNF и контролем глубины/узлов.
-fn parse_bp(inp: &mut &str, min_bp: u8, depth: usize, bud: &mut ExprBudget) -> PRes<ast::DslExpr> {
+/// Pratt-парсер выражений уровней 1–9 с контролем реальной высоты AST (`<= MAX_EXPR_DEPTH`).
+fn parse_bp(inp: &mut &str, min_bp: u8, sd: usize, bud: &mut ExprBudget) -> ERes {
     use {ast::DslExpr as E, ir::UnaryOp as U};
-    bud.depth(depth)?;
+    bud.stack(sd)?;
     lx::ws(inp)?;
     let d1 = inp.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
     let pfx = if min_bp <= 7 && inp.starts_with('!') && !inp.starts_with("!=") {
@@ -263,120 +287,119 @@ fn parse_bp(inp: &mut &str, min_bp: u8, depth: usize, bud: &mut ExprBudget) -> P
     } else {
         (inp.starts_with('-') && !d1 && !inp.starts_with("->")).then_some((U::Neg, 15))
     };
-    let mut lhs = if let Some((op, bp)) = pfx {
+    let (mut lhs, mut lhs_h) = if let Some((op, bp)) = pfx {
         *inp = &inp[1..];
-        bud.node(depth + 1)?;
-        st!(E::Unary; op, expr: bx(inp, bp, depth, bud)?)
+        let (expr, sh) = bx(inp, bp, sd, bud)?;
+        bud.mk(st!(E::Unary; op, expr), sh + 1)?
     } else {
-        parse_primary(inp, depth, bud)?
+        parse_primary(inp, sd, bud)?
     };
-    let (mut chain_d, mut last_cmp) = (depth, false);
+    let mut last_cmp = false;
     while let Some((op_opt, lb, rb, len)) = peek_infix(inp)? {
         if lb < min_bp {
             break;
         }
         ensure(!(last_cmp && lb == 9), "цепочка сравнений запрещена")?;
         *inp = &inp[len..];
-        chain_d += 1;
-        bud.node(chain_d)?;
-        lhs = if let Some(op) = op_opt {
-            st!(E::Binary; op, left: Box::new(lhs), right: bx(inp, rb, depth, bud)?)
+        (lhs, lhs_h) = if let Some(op) = op_opt {
+            let (right, rh) = bx(inp, rb, sd, bud)?;
+            let e = st!(E::Binary; op, left: Box::new(lhs), right);
+            bud.mk(e, lhs_h.max(rh) + 1)?
         } else {
             lx::ws(inp)?;
             if inp.starts_with(['[', '(']) {
                 let lo_inc = bound(inp, b'[', b'(', "`[` или `(`")?;
-                let min = bx(inp, 0, depth, bud)?;
+                let (min, mh) = bx(inp, 0, sd, bud)?;
                 cut_sym(inp, "..", "`..`")?;
-                let max = bx(inp, 0, depth, bud)?;
+                let (max, xh) = bx(inp, 0, sd, bud)?;
                 let hi_inc = bound(inp, b']', b')', "`]` или `)`")?;
-                st!(E::InRange; expr: Box::new(lhs), min, max, inclusive_min: lo_inc, inclusive_max: hi_inc)
+                let e = st!(E::InRange; expr: Box::new(lhs), min, max, inclusive_min: lo_inc, inclusive_max: hi_inc);
+                bud.mk(e, lhs_h.max(mh).max(xh) + 1)?
             } else {
                 let values = delim(inp, "{}", ir::MAX_IN_SET_ITEMS, cut_lit)?;
                 ensure(!values.is_empty(), "пустое множество `in`")?;
-                st!(E::InSet; expr: Box::new(lhs), values)
+                bud.mk(st!(E::InSet; expr: Box::new(lhs), values), lhs_h + 1)?
             }
         };
         last_cmp = lb == 9;
     }
-    Ok(lhs)
+    Ok((lhs, lhs_h))
 }
-/// Разбирает первичное выражение (скобки, `if`, вызовы, контексты, литералы, `var.prop`).
-fn parse_primary(inp: &mut &str, depth: usize, bud: &mut ExprBudget) -> PRes<ast::DslExpr> {
+/// Разбирает первичное выражение, возвращая `(DslExpr, реальная высота AST)`.
+fn parse_primary(inp: &mut &str, sd: usize, bud: &mut ExprBudget) -> ERes {
     use ast::{DslExpr as E, DslLit as L};
     lx::ws(inp)?;
     if inp.starts_with('(') {
-        return parens(inp, |s| parse_bp(s, 0, depth + 1, bud));
+        bud.open_parens += 1;
+        bud.depth(bud.open_parens)?;
+        let res = parens(inp, |s| parse_bp(s, 0, sd + 1, bud))?;
+        bud.open_parens -= 1;
+        return Ok(res);
     }
     if inp.starts_with(['"', '@', '-']) || inp.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        let lit = cut_lit(inp)?;
-        bud.bump()?;
-        return Ok(E::Literal(lit));
+        return bud.mk(E::Literal(cut_lit(inp)?), 1);
     }
     let word = cut_id(inp, "выражение")?;
     match word.as_str() {
-        "true" | "false" => {
-            bud.bump()?;
-            Ok(E::Literal(L::Bool(word == "true")))
-        }
+        "true" | "false" => bud.mk(E::Literal(L::Bool(word == "true")), 1),
         "if" => {
-            bud.node(depth + 1)?;
-            let cond = bx(inp, 0, depth, bud)?;
+            let (cond, ch) = bx(inp, 0, sd, bud)?;
             cut_kw(inp, "then", "`then`")?;
-            let then_branch = bx(inp, 0, depth, bud)?;
+            let (then_branch, th) = bx(inp, 0, sd, bud)?;
             cut_kw(inp, "else", "`else`")?;
-            Ok(st!(E::If; cond, then_branch, else_branch: bx(inp, 0, depth, bud)?))
+            let (else_branch, eh) = bx(inp, 0, sd, bud)?;
+            let e = st!(E::If; cond, then_branch, else_branch);
+            bud.mk(e, ch.max(th).max(eh) + 1)
         }
-        _ if opt_sym(inp, ".")? => parse_dot(word, inp, depth, bud),
-        _ if opt_sym(inp, "(")? => parse_call(&word, inp, depth, bud),
+        _ if opt_sym(inp, ".")? => parse_dot(word, inp, sd, bud),
+        _ if opt_sym(inp, "(")? => parse_call(&word, inp, sd, bud),
         _ => Err(lx::cut_msg("неожиданный идентификатор")),
     }
 }
 /// Разбирает обращение через `.` (`project.*`, `site.*`, `self.*`, `spatial.*`, `var.prop`).
-fn parse_dot(head: String, i: &mut &str, d: usize, b: &mut ExprBudget) -> PRes<ast::DslExpr> {
+fn parse_dot(head: String, i: &mut &str, sd: usize, b: &mut ExprBudget) -> ERes {
     use ast::DslExpr as E;
     if head == "spatial" {
-        return parse_spatial(i, d, b);
+        return parse_spatial(i, sd, b);
     }
-    b.bump()?;
     let f = cut_id(i, "поле")?;
     let pe = || lx::cut_msg("поле контекста");
-    match head.as_str() {
+    let leaf = match head.as_str() {
         "project" => units::parse_project_field(&f)
             .map(E::ProjectField)
-            .ok_or_else(pe),
-        "site" => units::parse_site_field(&f).map(E::SiteField).ok_or_else(pe),
+            .ok_or_else(pe)?,
+        "site" => units::parse_site_field(&f)
+            .map(E::SiteField)
+            .ok_or_else(pe)?,
         "self" => match f.as_str() {
-            "class" => Ok(E::SelfClass),
-            "has_role" => parens(i, |s| cut_id(s, "роль")).map(E::HasRole),
-            "is_class" => parens(i, |s| cut_id(s, "класс")).map(E::IsClass),
-            _ if opt_sym(i, "->")? => {
-                Ok(st!(E::RelatedProp; relation: f, prop: cut_id(i, "поле")?))
-            }
-            _ => Ok(E::SelfProp(f)),
+            "class" => E::SelfClass,
+            "has_role" => E::HasRole(parens(i, |s| cut_id(s, "роль"))?),
+            "is_class" => E::IsClass(parens(i, |s| cut_id(s, "класс"))?),
+            _ if opt_sym(i, "->")? => st!(E::RelatedProp; relation: f, prop: cut_id(i, "поле")?),
+            _ => E::SelfProp(f),
         },
-        _ => Ok(st!(E::VarProp; var: head, prop: f)),
-    }
+        _ => st!(E::VarProp; var: head, prop: f),
+    };
+    b.mk(leaf, 1)
 }
 /// Разбирает вызов `abs`/`round`/`table`/агрегатов/именованных литералов после `(`.
-fn parse_call(name: &str, i: &mut &str, d: usize, b: &mut ExprBudget) -> PRes<ast::DslExpr> {
+fn parse_call(name: &str, i: &mut &str, sd: usize, b: &mut ExprBudget) -> ERes {
     use {ast::DslExpr as E, ir::AggregateOp as A};
     if let Some(lit) = parse_tagged_lit(name, i)? {
-        b.bump()?;
-        return Ok(E::Literal(lit));
+        return b.mk(E::Literal(lit), 1);
     }
-    b.node(d + 1)?;
     let aggs: &[(&str, A)] = tbl!(("all", A::All); ("any", A::Any); ("count", A::Count); ("sum", A::Sum); ("min", A::Min); ("max", A::Max));
     if let Some(&(_, op)) = aggs.iter().find(|(k, _)| *k == name) {
-        return agg(i, op, d, b);
+        return agg(i, op, sd, b);
     }
     match name {
         "abs" => {
-            let expr = bx(i, 0, d, b)?;
+            let (expr, sh) = bx(i, 0, sd, b)?;
             cut_sym(i, ")", "`)`")?;
-            Ok(st!(E::Unary; op: ir::UnaryOp::Abs, expr))
+            b.mk(st!(E::Unary; op: ir::UnaryOp::Abs, expr), sh + 1)
         }
         "round" => {
-            let expr = bx(i, 0, d, b)?;
+            let (expr, sh) = bx(i, 0, sd, b)?;
             cut_sym(i, ",", "`,`")?;
             let step = cut_rat(i)?;
             cut_sym(i, ",", "`,`")?;
@@ -391,47 +414,52 @@ fn parse_call(name: &str, i: &mut &str, d: usize, b: &mut ExprBudget) -> PRes<as
                 (Some(u), rm(i)?)
             };
             cut_sym(i, ")", "`)`")?;
-            Ok(st!(E::Round; expr, step, unit, mode))
+            b.mk(st!(E::Round; expr, step, unit, mode), sh + 1)
         }
         "table" => {
             let table_id = cut_str(i)?;
-            let mut tbl_args = Vec::new();
+            let (mut tbl_args, mut max_h) = (Vec::new(), 0usize);
             while opt_sym(i, ",")? && more(i, ")")? {
                 ensure(tbl_args.len() < ir::MAX_TABLE_AXES, "лимит аргументов")?;
-                tbl_args.push(parse_bp(i, 0, d + 1, b)?);
+                let (arg, ah) = parse_bp(i, 0, sd + 1, b)?;
+                max_h = max_h.max(ah);
+                tbl_args.push(arg);
             }
             cut_sym(i, ")", "`)`")?;
-            Ok(st!(E::TableLookup; table_id, args: tbl_args))
+            b.mk(st!(E::TableLookup; table_id, args: tbl_args), max_h + 1)
         }
         _ => Err(lx::cut_msg("неизвестная функция")),
     }
 }
 /// Разбирает агрегат `(var in scope [via rel] scope agg [group_by p] [where e] [: e] [unit u])`.
-fn agg(i: &mut &str, op: ir::AggregateOp, d: usize, b: &mut ExprBudget) -> PRes<ast::DslExpr> {
+fn agg(i: &mut &str, op: ir::AggregateOp, sd: usize, b: &mut ExprBudget) -> ERes {
     use {ast::DslExpr as E, ir::AggregationScope as As};
     let var = cut_id(i, "переменная")?;
+    ensure(!is_reserved_var(&var), "зарезервированное имя переменной")?;
     cut_kw(i, "in", "`in`")?;
     let ts = parse_ont_scope(i)?;
     let vr = opt_p!(opt_kw; i, "via", cut_id(i, "связь"));
     cut_kw(i, "scope", "`scope`")?;
     let asc = kw_enum!(i, "agg_scope", "per_space" => As::PerSpace, "per_storey" => As::PerStorey, "per_fire_compartment" => As::PerFireCompartment, "per_section" => As::PerSection, "per_federation" => As::PerFederation)?;
     let gb = opt_p!(opt_kw; i, "group_by", cut_id(i, "group_by"));
-    let fl = opt_p!(opt_kw; i, "where", bx(i, 0, d, b));
-    let bd = opt_p!(opt_sym; i, ":", bx(i, 0, d, b));
+    let fl = opt_p!(opt_kw; i, "where", bx(i, 0, sd, b));
+    let bd = opt_p!(opt_sym; i, ":", bx(i, 0, sd, b));
     let ru = opt_p!(opt_kw; i, "unit", cut_unit(i));
     cut_sym(i, ")", "`)`")?;
-    Ok(
-        st!(E::Aggregate; op, var, target_scope: ts, via_relation: vr, agg_scope: asc, group_by: gb, filter: fl, body: bd, result_unit: ru),
-    )
+    let (fh, bh) = (
+        fl.as_ref().map_or(0, |x| x.1),
+        bd.as_ref().map_or(0, |x| x.1),
+    );
+    let e = st!(E::Aggregate; op, var, target_scope: ts, via_relation: vr, agg_scope: asc, group_by: gb, filter: fl.map(|x| x.0), body: bd.map(|x| x.0), result_unit: ru);
+    b.mk(e, fh.max(bh) + 1)
 }
 /// Разбирает вызов 3D-предиката после `spatial.`.
-fn parse_spatial(inp: &mut &str, depth: usize, bud: &mut ExprBudget) -> PRes<ast::DslExpr> {
+fn parse_spatial(inp: &mut &str, sd: usize, bud: &mut ExprBudget) -> ERes {
     use ir::SpatialLocality as Sl;
     let pred_code = cut_id(inp, "3D-предикат")?;
     let predicate =
         units::parse_spatial_pred(&pred_code).ok_or_else(|| lx::cut_msg("3D-предикат"))?;
     cut_sym(inp, "(", "`(`")?;
-    bud.node(depth + 1)?;
     let locality = if opt_kw(inp, "local_tile")? {
         parens(inp, |s| {
             let halo_mm = cut_u32(s)?;
@@ -441,7 +469,7 @@ fn parse_spatial(inp: &mut &str, depth: usize, bud: &mut ExprBudget) -> PRes<ast
     } else {
         kw_enum!(inp, "локальность", "same_storey" => Sl::SameStorey, "adjacent_storey" => Sl::AdjacentStorey, "global_graph" => Sl::GlobalGraph)?
     };
-    let (mut target_scope, mut params) = (None, Vec::new());
+    let (mut target_scope, mut params, mut max_h) = (None, Vec::new(), 0usize);
     while opt_sym(inp, ",")? && more(inp, ")")? {
         let name = cut_id(inp, "параметр")?;
         if name == "target" && opt_sym(inp, ":")? {
@@ -452,8 +480,13 @@ fn parse_spatial(inp: &mut &str, depth: usize, bud: &mut ExprBudget) -> PRes<ast
         ensure(!params.iter().any(|(k, _)| k == &name), "дубликат")?;
         ensure(params.len() < ir::MAX_SPATIAL_PARAMS, "лимит параметров")?;
         cut_sym(inp, "=", "`=`")?;
-        params.push((name, parse_bp(inp, 0, depth + 1, bud)?));
+        let (val, vh) = parse_bp(inp, 0, sd + 1, bud)?;
+        max_h = max_h.max(vh);
+        params.push((name, val));
     }
     cut_sym(inp, ")", "`)`")?;
-    Ok(st!(ast::DslExpr::SpatialCall; predicate, locality, target_scope, params))
+    bud.mk(
+        st!(ast::DslExpr::SpatialCall; predicate, locality, target_scope, params),
+        max_h + 1,
+    )
 }

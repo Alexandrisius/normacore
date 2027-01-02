@@ -10,6 +10,8 @@
 
 #![allow(clippy::expect_used)]
 
+use std::fmt::Write as _;
+
 use normacore_core::{
     Cardinality, ClassId, ClassLifecycle, ClassMutability, DeonticModality, ExactRational,
     FireResistanceRating, Jurisdiction, JurisdictionProfile, LifecycleScope, NormDate,
@@ -398,7 +400,12 @@ fn parse_single_expr(expr_src: &str) -> Result<DslExpr, SyntaxError> {
         ..
     }) = pkg.rules.into_iter().next()
     else {
-        return Err(SyntaxError::InvalidConstruct("нет правила r1".to_owned()));
+        return Err(SyntaxError::Parse {
+            line: 0,
+            col: 0,
+            message: "нет правила r1".to_owned(),
+            snippet: String::new(),
+        });
     };
     Ok(target)
 }
@@ -2065,7 +2072,7 @@ fn smart_table_all_8_output_types_and_check_table_8_cmp_ops() {
   clause: "5.1",
   span: "п. 5.1",
   modality: must,
-  check_table: "t_out"(self.is_heated) {cmp_s} self.clear_width,
+  check_table: self.clear_width {cmp_s} "t_out"(self.is_heated),
 }}"#
         ));
         let pkg = parse_dsl(&src).expect("разбор check_table");
@@ -2132,6 +2139,12 @@ rule "r_syn_2" {
     };
     assert_eq!(alt1.allowed_substantiations, expected);
     assert_eq!(alt2.allowed_substantiations, expected);
+    // Канонический вывод `format_dsl` обязан печатать именно `modeling_report` и `expert_opinion`.
+    let formatted = format_dsl(&pkg);
+    assert!(formatted.contains("modeling_report"));
+    assert!(formatted.contains("expert_opinion"));
+    assert!(!formatted.contains("simulation_study"));
+    assert!(!formatted.contains("expert_conclusion"));
     assert_pkg_roundtrip(&pkg);
 }
 
@@ -2265,7 +2278,7 @@ rule "r_pkg_top" {
     );
 }
 
-/// 32. Проверяет sound `RuleSelector`: `context_predicates` включает только не-derived и CSC-совместимые.
+/// 32. Проверяет sound `RuleSelector`: при чистом `when` извлекает CSC-предикаты, при `derived` очищает их (Fail-Closed).
 #[test]
 fn lower_sound_rule_selector_excludes_derived_and_non_csc_types() {
     let env = DslTestEnv::new();
@@ -2275,24 +2288,34 @@ fn lower_sound_rule_selector_excludes_derived_and_non_csc_types() {
   expr: self.clear_width * self.ceiling_height,
 }
 
-rule "r_sel" {
+rule "r_sel_clean" {
   clause: "3.1",
   span: "п. 3.1",
   modality: must,
   when: self.clear_width >= 1.2 m
     && self.is_heated
     && self.fire_class in {@С0, @С1}
-    && self.derived_l1 >= 10 m2
     && self.fire_rating == fire_rating(REI60),
+  assert: self.thickness >= 0.2 m,
+}
+
+rule "r_sel_dirty_derived" {
+  clause: "3.2",
+  span: "п. 3.2",
+  modality: must,
+  when: self.clear_width >= 1.2 m
+    && self.is_heated
+    && self.derived_l1 >= 10 m2,
   assert: self.thickness >= 0.2 m,
 }"#,
     );
     let (pkg, _report) = compile_dsl(&src, &env.graph, &env.closure).expect("compile_dsl");
-    let rule = &pkg.rules[0];
+    let clean = &pkg.rules[0];
+    let dirty = &pkg.rules[1];
     let std_props = env.graph.standard_props().expect("StandardProps");
 
-    // Должны войти только 3 безопасных CSC-предиката: `clear_width`, `is_heated`, `fire_class`.
-    let preds = &rule.selector.context_predicates;
+    // 1. Чистое правило: вошли ровно 3 безопасных CSC-предиката (без не-CSC `fire_rating`), pushdown звучен.
+    let preds = &clean.selector.context_predicates;
     assert_eq!(preds.len(), 3, "фактические предикаты: {preds:?}");
     assert!(preds.iter().any(|p| matches!(
         p,
@@ -2310,13 +2333,15 @@ rule "r_sel" {
         p,
         SelectorPredicate::PropIn { prop, .. } if *prop == env.prop_fire_class
     )));
-    // Ни производное `derived_l1`, ни не-CSC `fire_rating` НЕ должны попасть в `context_predicates`!
-    assert!(!preds.iter().any(|p| p.prop_id() == env.prop_derived_l1));
     assert!(!preds.iter().any(|p| p.prop_id() == env.prop_fire_rating));
+    assert!(clean.is_pushdown_safe(&env.graph, &pkg.derived_properties));
+
+    // 2. Правило с `derived_l1` в `when`: pushdown мог бы скрыть `Err`, поэтому `context_predicates` очищается!
     assert!(
-        rule.selector
-            .is_pushdown_safe(&env.graph, &pkg.derived_properties)
+        dirty.selector.context_predicates.is_empty(),
+        "при наличии derived в when ранний pushdown обязан сбрасываться"
     );
+    assert!(dirty.is_pushdown_safe(&env.graph, &pkg.derived_properties));
 }
 
 /// 33. Проверяет автоматическую стратификацию `DerivedProperties` на 3 слоя (включая обратный порядок объявления).
@@ -2428,7 +2453,7 @@ rule "r_table" {
   clause: "1.2",
   span: "п. 1.2",
   modality: must,
-  check_table: "t_lin"(self.fire_class) <= self.clear_width,
+  check_table: self.clear_width <= "t_lin"(self.fire_class),
 }
 
 rule "r_agg" {
@@ -2442,7 +2467,7 @@ rule "r_nonlinear" {
   clause: "1.4",
   span: "п. 1.4",
   modality: must,
-  check_table: "t_bilin"(self.clear_width, self.ceiling_height) <= self.thickness,
+  check_table: self.thickness <= "t_bilin"(self.clear_width, self.ceiling_height),
 }
 
 rule "r_spatial" {
@@ -2644,9 +2669,9 @@ chapter "ch_fire" {
       when: self.floor_index >= 0 && !self.is_heated == false,
       exclude_when: self.has_role(WetZone),
       overrides: ["r_old"],
-      check_table: "t_fire"(self.fire_class, self.fire_height) meets_fire_rating self.fire_rating,
+      check_table: self.fire_rating meets_fire_rating "t_fire"(self.fire_class, self.fire_height),
       alternatives: [self.fire_rating meets_fire_rating fire_rating(REI180)],
-      substantiations: [fire_risk_calculation, simulation_study],
+      substantiations: [fire_risk_calculation, modeling_report],
     }
   }
   rule "r_manual" {
@@ -3464,7 +3489,7 @@ fn parser_fail_closed_trailing_tokens_and_invalid_body_combinations() {
   clause: "1.1",
   span: "п. 1.1",
   modality: must,
-  check_table: "t1"(true) == 1,
+  check_table: 1 == "t1"(true),
   evidence: ["Акт"],
 }"#,
     );
@@ -3647,7 +3672,7 @@ rule "r_must_not" {
   span: "п. 1.2",
   verifiability: requires_calc_artifact,
   modality: must_not,
-  check_table: "t_w"(self.fire_class) > self.clear_width,
+  check_table: self.clear_width > "t_w"(self.fire_class),
 }
 
 rule "r_may" {
@@ -4030,7 +4055,7 @@ rule "r_det" {
   clause: "3.1",
   span: "п. 3.1",
   modality: must,
-  check_table: "t_det"(self.is_heated) <= self.clear_width,
+  check_table: self.clear_width <= "t_det"(self.is_heated),
 }"#,
     );
     let (pkg, _) = compile_dsl(&src, &env.graph, &env.closure).expect("compile_dsl");
@@ -4044,4 +4069,239 @@ rule "r_det" {
     for _ in 0..5 {
         assert_eq!(to_cnl_ru(&pkg, &env.graph), first);
     }
+}
+
+// ============================================================================
+// Группа 10: Регрессии Волны 2 (DoS высоты AST, CrossRef, Fail-Closed, CNL)
+// ============================================================================
+
+/// 61. Отклоняет обход лимита глубины вложенными скобками с левыми цепочками и унарными цепочками.
+#[test]
+fn dos_real_ast_height_blocks_nested_parens_left_chain_and_unary_plus_chain() {
+    // 1) Атака `((...(1+1)+1+1)...)`: 30 пар скобок с `+ 1 + 1 + 1` на каждом уровне -> высота > 64.
+    let mut nested = "1 + 1".to_owned();
+    for _ in 0..30 {
+        nested = format!("({nested}) + 1 + 1 + 1");
+    }
+    assert_eq!(
+        parse_single_expr(&nested),
+        Err(SyntaxError::ExprDepthExceeded {
+            max: MAX_EXPR_DEPTH
+        })
+    );
+
+    // 2) Атака `---...self.x + 1 + ...`: 40 унарных `-` + 30 сложений -> высота 71 > 64.
+    let unary_plus = format!("{}self.x{}", "-".repeat(40), " + 1".repeat(30));
+    assert_eq!(
+        parse_single_expr(&unary_plus),
+        Err(SyntaxError::ExprDepthExceeded {
+            max: MAX_EXPR_DEPTH
+        })
+    );
+
+    // 3) Сбалансированное `a + (b + (c + ...))` предельной высоты 64 (63 скобки) обязано проходить round-trip.
+    let mut right_chain = DslExpr::SelfProp("x".to_owned());
+    for _ in 0..(MAX_EXPR_DEPTH - 1) {
+        right_chain = DslExpr::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(DslExpr::SelfProp("x".to_owned())),
+            right: Box::new(right_chain),
+        };
+    }
+    assert_expr_roundtrip(&right_chain);
+}
+
+/// 62. Проверяет round-trip цепочек высоты 64 (`=>`, `!`, `+`) без лишних скобок.
+#[test]
+fn formatter_associativity_roundtrips_depth_64_implies_and_not_chains() {
+    // Цепочка из 50 правоассоциативных `=>` (высота 51 <= 64): форматируется без единой скобки.
+    let mut imp = DslExpr::SelfProp("x".to_owned());
+    for _ in 0..50 {
+        imp = DslExpr::Binary {
+            op: BinaryOp::Implies,
+            left: Box::new(DslExpr::SelfProp("a".to_owned())),
+            right: Box::new(imp),
+        };
+    }
+    let imp_fmt = format_dsl(&pkg_with_expr(imp.clone()));
+    assert!(
+        !imp_fmt.contains("(self.a =>"),
+        "лишние скобки в `=>`: {imp_fmt}"
+    );
+    assert_expr_roundtrip(&imp);
+
+    // Цепочка из 50 унарных `!` (высота 51 <= 64): форматируется как `!!!...self.x` без скобок.
+    let mut nots = DslExpr::SelfProp("x".to_owned());
+    for _ in 0..50 {
+        nots = DslExpr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(nots),
+        };
+    }
+    let not_fmt = format_dsl(&pkg_with_expr(nots.clone()));
+    assert!(!not_fmt.contains("!(!"), "лишние скобки в `!`: {not_fmt}");
+    assert_expr_roundtrip(&nots);
+
+    // Проверка сложного `target_expr` в `check_table` (арифметика без скобок и `if` в скобках).
+    let complex_ct = wrap_pkg(
+        r#"rule "r_ct_arith" {
+  clause: "1.1",
+  span: "п. 1.1",
+  modality: must,
+  check_table: self.clear_width + self.thickness <= "t1"(self.is_heated),
+}
+
+rule "r_ct_if" {
+  clause: "1.2",
+  span: "п. 1.2",
+  modality: must,
+  check_table: (if self.is_heated then self.clear_width else self.thickness) <= "t1"(self.is_heated),
+}"#,
+    );
+    let ast = parse_dsl(&complex_ct).expect("сложный check_table");
+    assert_pkg_roundtrip(&ast);
+}
+
+/// 63. Проверяет синхронный расчёт `DecidabilityProfile` через `ProfileCache` при `CrossRef -> SpatialOracle`.
+#[test]
+fn compile_dsl_propagates_cross_ref_profile_into_rule_ir() {
+    let env = DslTestEnv::new();
+    let src = wrap_pkg(
+        r#"table "t_xref" {
+  span: "табл. 1",
+  axes: [k: exact enum { @С0, @С1 }],
+  interpolation: exact,
+  output: quantity(length, m),
+  entries: [
+    (@С0) => 1.5 m,
+    (@С1) => cross_ref("7.9"),
+  ],
+}
+
+rule "r_caller" {
+  clause: "5.1",
+  span: "п. 5.1",
+  modality: must,
+  check_table: self.clear_width <= "t_xref"(self.fire_class),
+}
+
+rule "r_target_spatial" {
+  clause: "7.9",
+  span: "п. 7.9",
+  modality: must,
+  assert: spatial.clear_distance(same_storey, target: Door) >= 1.2 m,
+}"#,
+    );
+    let (pkg, report) = compile_dsl(&src, &env.graph, &env.closure).expect("compile_dsl");
+    for rule in &pkg.rules {
+        assert_eq!(
+            Some(&rule.profile),
+            report.rule_profiles.get(&rule.id),
+            "профиль правила `{}` обязан совпадать с отчётом typecheck_package",
+            rule.id
+        );
+    }
+    assert_eq!(pkg.rules[0].profile, DecidabilityProfile::SpatialOracle);
+}
+
+/// 64. Проверяет Fail-Closed для оси `ontology`, управляющих символов в строке, дублей `fire_rating`, зарезервированных `var`, лимита `clauses` и CNL `effective_until`.
+#[test]
+fn wave2_fail_closed_axis_controls_fire_rating_reserved_var_clauses_and_cnl() {
+    // 1) `ontology int` и `ontology bool` на оси обязаны отклоняться.
+    for bad_ax in [
+        "a: ontology int [1..5]",
+        "a: ontology bool",
+        "a: ontology enum { @A }",
+    ] {
+        let src = wrap_pkg(&format!(
+            r#"table "t1" {{ span: "т.1", axes: [{bad_ax}], output: int, entries: [] }}"#
+        ));
+        assert!(
+            matches!(parse_dsl(&src), Err(SyntaxError::Parse { .. })),
+            "ось `{bad_ax}` обязана отклоняться"
+        );
+    }
+
+    // 2) Сырые управляющие символы (`\x1b`, `\0`, `\t`) в строковом литерале запрещены.
+    for bad_s in ["\"ansi\x1b[31m\"", "\"nul\0byte\"", "\"raw\ttab\""] {
+        assert!(
+            matches!(parse_single_expr(bad_s), Err(SyntaxError::Parse { .. })),
+            "сырой управляющий символ обязан отклоняться"
+        );
+    }
+
+    // 3) Дубликаты критериев предела огнестойкости (`RR60`, `R60, R120`, `REI60, E30`) запрещены.
+    for bad_fr in [
+        "fire_rating(RR60)",
+        "fire_rating(R60, R120)",
+        "fire_rating(REI60, E30)",
+    ] {
+        assert!(
+            matches!(parse_single_expr(bad_fr), Err(SyntaxError::Parse { .. })),
+            "дубликат критерия `{bad_fr}` обязан отклоняться"
+        );
+    }
+
+    // 4) Зарезервированные имена переменных агрегата отклоняются и парсером, и `lower_package`.
+    let env = DslTestEnv::new();
+    for reserved in ["self", "project", "site", "spatial", "true", "false", "if"] {
+        let src = format!("count({reserved} in Door scope per_storey) >= 1");
+        assert!(
+            matches!(parse_single_expr(&src), Err(SyntaxError::Parse { .. })),
+            "зарезервированная переменная `{reserved}` обязана отклоняться парсером"
+        );
+        let manual_ast = pkg_with_expr(DslExpr::VarProp {
+            var: reserved.to_owned(),
+            prop: "clear_width".to_owned(),
+        });
+        assert!(
+            matches!(
+                lower_package(&manual_ast, &env.graph, &env.closure),
+                Err(SyntaxError::Ir(IrValidationError::InvalidExpr(_)))
+            ),
+            "зарезервированная переменная `{reserved}` обязана отклоняться в lower_package"
+        );
+    }
+
+    // 5) Сквозной лимит `clauses` (`MAX_RULES_PER_PKG`) по всем `chapter`.
+    let mut many_clauses = String::new();
+    for ch in 0..101 {
+        let _ = write!(many_clauses, "chapter \"c{ch}\" {{ ");
+        for cl in 0..100 {
+            let _ = write!(many_clauses, "clause \"p{cl}\" {{}} ");
+        }
+        many_clauses.push_str("}\n");
+    }
+    assert!(
+        matches!(
+            parse_dsl(&wrap_pkg(&many_clauses)),
+            Err(SyntaxError::Parse { .. })
+        ),
+        "превышение сквозного лимита clauses (10100 > 10000) обязано отклоняться"
+    );
+
+    // 6) CNL: `effective_until` без `effective_from` выводит `, действует по <дата>`.
+    let only_until = r#"document "d_until" {
+  code: "СН 1.01",
+  title: "Только effective_until",
+  references: [],
+}
+scope {
+  jurisdiction: BY,
+  mandatory: mandatory,
+  effective_until: 2028-12-31,
+  subject: Wall,
+}
+rule "r1" {
+  clause: "1.1",
+  span: "п. 1.1",
+  modality: must,
+  assert: self.clear_width >= 1 m,
+}"#;
+    let (pkg_u, _) = compile_dsl(only_until, &env.graph, &env.closure).expect("compile");
+    let cnl_u = to_cnl_ru(&pkg_u, &env.graph);
+    assert!(
+        cnl_u.contains(", действует по 2028-12-31"),
+        "ожидалось `, действует по 2028-12-31`, получено:\n{cnl_u}"
+    );
 }

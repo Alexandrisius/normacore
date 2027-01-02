@@ -418,9 +418,55 @@ fn matches_schema_type(val: &Value, ty: &str) -> bool {
     }
 }
 
+/// Проверяет соответствие строки `s` одному из поддерживаемых паттернов `Core IR` JSON Schema
+/// (`ExactRational` и `NormDate` ISO-8601). Fail-Closed для неизвестных паттернов.
+fn matches_schema_pattern(pat: &str, s: &str) -> Result<bool, String> {
+    const RAT_PAT: &str =
+        "^[+-]?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|[0-9]+/[+-]?[1-9][0-9]*)$";
+    const DATE_PAT: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
+    if pat == DATE_PAT {
+        let b = s.as_bytes();
+        return Ok(b.len() == 10
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit));
+    }
+    if pat == RAT_PAT {
+        let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+        if let Some((num, den)) = body.split_once('/') {
+            let d = den.strip_prefix(['+', '-']).unwrap_or(den);
+            let mut db = d.bytes();
+            let first_ok = db.next().is_some_and(|c| (b'1'..=b'9').contains(&c));
+            return Ok(!num.is_empty()
+                && num.bytes().all(|c| c.is_ascii_digit())
+                && first_ok
+                && db.all(|c| c.is_ascii_digit()));
+        }
+        let (mant, exp) = match body.find(['e', 'E']) {
+            Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+            None => (body, None),
+        };
+        let mant_ok = if let Some((a, b)) = mant.split_once('.') {
+            (!a.is_empty() || !b.is_empty())
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        } else {
+            !mant.is_empty() && mant.bytes().all(|c| c.is_ascii_digit())
+        };
+        let exp_ok = exp.is_none_or(|e| {
+            let ed = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !ed.is_empty() && ed.bytes().all(|c| c.is_ascii_digit())
+        });
+        return Ok(mant_ok && exp_ok);
+    }
+    Err(format!("неподдерживаемый pattern в схеме: `{pat}`"))
+}
+
 /// Компактный рекурсивный валидатор подмножества JSON Schema Draft 2020-12 (`$ref`, `type`,
 /// `const`, `oneOf`, `anyOf`, `properties`, `required`, `additionalProperties`, `items`,
-/// `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `maxLength`).
+/// `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `maxLength`, `pattern`).
 fn validate_json_against_schema(
     root: &Value,
     schema: &Value,
@@ -487,14 +533,22 @@ fn validate_json_against_schema(
             return Err(format!("{path}: значение {n} > maximum {hi}"));
         }
     }
-    if let Some(s) = val.as_str()
-        && let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
-        && u64::try_from(s.chars().count()).is_ok_and(|n| n > max_len)
-    {
-        return Err(format!(
-            "{path}: длина строки {} > maxLength {max_len}",
-            s.chars().count()
-        ));
+    if let Some(s) = val.as_str() {
+        if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
+            && u64::try_from(s.chars().count()).is_ok_and(|n| n > max_len)
+        {
+            return Err(format!(
+                "{path}: длина строки {} > maxLength {max_len}",
+                s.chars().count()
+            ));
+        }
+        if let Some(pat) = obj.get("pattern").and_then(Value::as_str)
+            && !matches_schema_pattern(pat, s)?
+        {
+            return Err(format!(
+                "{path}: строка `{s}` не соответствует pattern `{pat}`"
+            ));
+        }
     }
     if let Some(val_obj) = val.as_object() {
         if let Some(reqs) = obj.get("required").and_then(Value::as_array) {
@@ -709,4 +763,22 @@ fn schema_validator_rejects_broken_rule_package_payloads() {
         validate_json_against_schema(&schema_val, &schema_val, &bad_len, "$", 0).is_err(),
         "строка ExactRational длиннее maxLength (2048) обязана отклоняться"
     );
+
+    // 5. Нарушение `pattern` для `ExactRational` и `NormDate`.
+    for bad_rat in ["1/0", "abc", "1.2.3", "1e", "/2", ""] {
+        let mut p = valid_val.clone();
+        p["derived_properties"][0]["expr"]["round"]["step"] = Value::String(bad_rat.into());
+        assert!(
+            validate_json_against_schema(&schema_val, &schema_val, &p, "$", 0).is_err(),
+            "невалидный ExactRational `{bad_rat}` обязан отклоняться по pattern"
+        );
+    }
+    for bad_date in ["2020/01/01", "2020-1-1", "20200101", "abcd-ef-gh"] {
+        let mut p = valid_val.clone();
+        p["document_scope"]["regulatory"]["effective_from"] = Value::String(bad_date.into());
+        assert!(
+            validate_json_against_schema(&schema_val, &schema_val, &p, "$", 0).is_err(),
+            "невалидная дата `{bad_date}` обязана отклоняться по pattern"
+        );
+    }
 }

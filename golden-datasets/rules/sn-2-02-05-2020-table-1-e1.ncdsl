@@ -115,7 +115,7 @@ rule "sn_2_02_05_table_1_fire_rating" {
   scope {
     subject: [Wall, Column, Slab, Door] with FireBarrier,
   },
-  check_table: "sn_2_02_05_table_1"(self.fire_degree, self.class) meets_fire_rating self.fire_rating,
+  check_table: self.fire_rating meets_fire_rating "sn_2_02_05_table_1"(self.fire_degree, self.class),
 }
 
 rule "sn_2_02_05_clause_7_2_4_fire_door" {
@@ -139,5 +139,5 @@ rule "sn_2_02_05_table_e1_compartment_area" {
   scope {
     subject: FireCompartment,
   },
-  check_table: "sn_2_02_05_table_e1"(self.fire_degree, self.storey_count) <= self.effective_compartment_area,
+  check_table: self.effective_compartment_area <= "sn_2_02_05_table_e1"(self.fire_degree, self.storey_count),
 }

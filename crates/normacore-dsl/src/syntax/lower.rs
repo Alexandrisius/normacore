@@ -11,10 +11,13 @@ use normacore_core::{
     RoleId, UnitOfMeasure,
 };
 
-use crate::ir;
+use crate::ir::{self, IrValidationError};
 use crate::scope::{extract_selector_predicates, merge_scopes, stratify_derived};
-use crate::syntax::{SyntaxError, ast, expr_parser::st};
-use crate::typecheck::infer_rule_profile;
+use crate::syntax::{
+    SyntaxError, ast,
+    expr_parser::{is_reserved_var, st},
+};
+use crate::typecheck::profile::ProfileCache;
 
 /// Краткий псевдоним результата компиляции AST в `Core IR`.
 type Res<T> = Result<T, SyntaxError>;
@@ -44,13 +47,8 @@ struct LowerCtx<'a> {
     /// Индекс направленных связей T-Box по машинному коду.
     relations: HashMap<&'a str, RelationId>,
 }
-/// Окружение компиляции правил `(doc_scope, derived_set, table_map, derived_map)`.
-struct RuleEnv<'a>(
-    &'a ir::DocumentScope,
-    HashSet<PropId>,
-    HashMap<&'a str, &'a ir::SmartTable>,
-    HashMap<PropId, &'a ir::DerivedPropertyDef>,
-);
+/// Окружение компиляции правил `(doc_scope, derived_set)`.
+struct RuleEnv<'a>(&'a ir::DocumentScope, HashSet<PropId>);
 /// Применяет fallible-преобразование `f` ко всем элементам среза `xs`.
 fn mv<T, U>(xs: &[T], f: impl FnMut(&T) -> Res<U>) -> Res<Vec<U>> {
     xs.iter().map(f).collect()
@@ -148,6 +146,12 @@ impl<'a> LowerCtx<'a> {
             DE::SelfProp(prop) => E::SelfProp(self.prop(prop)?),
             DE::SelfClass => E::SelfClass,
             DE::VarProp { var, prop } => {
+                if is_reserved_var(var) {
+                    return Err(IrValidationError::InvalidExpr(
+                        "зарезервированное имя переменной агрегата",
+                    )
+                    .into());
+                }
                 st!(E::VarProp; var: var.clone(), prop: self.prop(prop)?)
             }
             DE::RelatedProp { relation, prop } => {
@@ -201,13 +205,21 @@ impl<'a> LowerCtx<'a> {
                 filter: fl,
                 body: bd,
                 result_unit,
-            } => st!(E::Aggregate;
-                op: *op, var: var.clone(), target_scope: self.scope(ts)?,
-                via_relation: vr.as_deref().map(|r| self.rel(r)).transpose()?,
-                agg_scope: *agg_scope, group_by: gb.as_deref().map(|p| self.prop(p)).transpose()?,
-                filter: fl.as_deref().map(|x| self.bx(x, nx, nodes)).transpose()?,
-                body: bd.as_deref().map(|x| self.bx(x, nx, nodes)).transpose()?, result_unit: *result_unit,
-            ),
+            } => {
+                if is_reserved_var(var) {
+                    return Err(IrValidationError::InvalidExpr(
+                        "зарезервированное имя переменной агрегата",
+                    )
+                    .into());
+                }
+                st!(E::Aggregate;
+                    op: *op, var: var.clone(), target_scope: self.scope(ts)?,
+                    via_relation: vr.as_deref().map(|r| self.rel(r)).transpose()?,
+                    agg_scope: *agg_scope, group_by: gb.as_deref().map(|p| self.prop(p)).transpose()?,
+                    filter: fl.as_deref().map(|x| self.bx(x, nx, nodes)).transpose()?,
+                    body: bd.as_deref().map(|x| self.bx(x, nx, nodes)).transpose()?, result_unit: *result_unit,
+                )
+            }
             DE::SpatialCall {
                 predicate,
                 locality,
@@ -293,7 +305,7 @@ impl<'a> LowerCtx<'a> {
             output_type, output_unit, entries, modifier_policy: t.modifier_policy, modifiers,
         ))
     }
-    /// Компилирует правило `DslRule`: 4-уровневый `merge_scopes`, `RuleSelector`, `infer_rule_profile`.
+    /// Компилирует правило `DslRule`: 4-уровневый `merge_scopes` и звучный `RuleSelector`.
     fn rule(
         &self,
         env: &RuleEnv<'_>,
@@ -352,7 +364,10 @@ impl<'a> LowerCtx<'a> {
             verifiability: r.verifiability, modality: r.modality,
             profile: ir::DecidabilityProfile::DecidableLinear, selector, context, exclude_when, body,
         );
-        rule.profile = infer_rule_profile(&rule, &env.2, &env.3);
+        // Отказ от pushdown (Fail-Closed), если `when`/`exclude_when` может породить `Err` в `K_3 + Err`.
+        if !rule.is_pushdown_safe_with_set(self.graph, &env.1) {
+            rule.selector.context_predicates.clear();
+        }
         Ok(rule)
     }
 }
@@ -409,8 +424,6 @@ pub fn lower_package(
     let env = RuleEnv(
         &document_scope,
         derived_properties.iter().map(|x| x.prop_id).collect(),
-        tables.iter().map(|t| (t.id.as_str(), t)).collect(),
-        derived_properties.iter().map(|x| (x.prop_id, x)).collect(),
     );
     let mut rules = Vec::new();
     let mut push = |rs: &[ast::DslRule],
@@ -435,6 +448,11 @@ pub fn lower_package(
         push(&cl.rules, None, ls.as_ref())?;
     }
     push(&pkg.rules, None, None)?;
+    // Глобальный расчёт `DecidabilityProfile` через `ProfileCache` (включая `CellValue::CrossRef`).
+    let cache = ProfileCache::build(&tables, &derived_properties, &rules);
+    for (idx, rule) in rules.iter_mut().enumerate() {
+        rule.profile = cache.rule_profile_at(idx);
+    }
     let out = st!(ir::RulePackageIr; schema_version: ir::CORE_IR_SCHEMA_VERSION, document, document_scope, derived_properties, tables, rules);
     out.validate_ir()?;
     Ok(out)
