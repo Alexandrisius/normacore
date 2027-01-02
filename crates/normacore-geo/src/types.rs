@@ -29,6 +29,8 @@ pub const MAX_OBJ_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STEP_SUBGRAPH_BYTES: usize = 2 * 1024 * 1024;
 /// Максимальное число вершин одного `2D`-полигона в `i_overlay`.
 pub const MAX_FOOTPRINT_VERTICES: usize = 16_384;
+/// Защитный потолок модуля `2D`-координат в `i_overlay` (метры; строго ниже предела `2^500` в `i_float`).
+pub const MAX_FOOTPRINT_COORD_M: f64 = 1.0e12;
 /// Максимальное число записей в бинарном индексе `BlasStore` (защита от `DoS`).
 pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
 /// Максимальный размер файла индекса `BlasStore` в байтах (64 МБ).

@@ -170,8 +170,10 @@ impl MacroTopologyGraph {
                 self.add_space(entry.entity_id, entry.storey);
             } else if entry.kind == GeoElementKind::Door {
                 let width = door_width_m(tlas, entry);
-                doors.insert(entry.entity_id, width);
-                self.add_door(entry.entity_id, entry.storey, width);
+                if width.is_finite() && width > 0.0 {
+                    doors.insert(entry.entity_id, width);
+                    self.add_door(entry.entity_id, entry.storey, width);
+                }
             }
         }
         // Индекс встроенных дверей `(door_id, opening_id)` по несущему ограждению `host_id`.
@@ -400,14 +402,40 @@ fn door_width_m(tlas: &TlasTable, entry: &TlasEntry) -> f64 {
     }
     ((ext.x + ext.y) / (ca + sa)).max(ext.x.max(ext.y))
 }
-/// Проверяет строгий контакт двери (и при наличии — проёма `op`) с обоими помещениями.
+/// Проверяет контакт двери (или проёма `op`) с обоими помещениями, включая толстые стены `0.3..0.6 м`.
 fn door_near(tlas: &TlasTable, d: EntityId, a: EntityId, b: EntityId, op: EntityId) -> bool {
     let (Some(door), Some(sp_a), Some(sp_b)) = (tlas.entry(d), tlas.entry(a), tlas.entry(b)) else {
         return true;
     };
-    let hit = |c: &Aabb3, s: &Aabb3| {
-        c.min_distance_to(s) <= DOOR_CONTACT_TOL_M && c.min().z < s.max().z && s.min().z < c.max().z
+    let z_hit = |c: &Aabb3, s: &Aabb3| c.min().z < s.max().z && s.min().z < c.max().z;
+    if !z_hit(&door.aabb, &sp_a.aabb) || !z_hit(&door.aabb, &sp_b.aabb) {
+        return false;
+    }
+    let hit = |c: &Aabb3, s: &Aabb3| c.min_distance_to(s) <= DOOR_CONTACT_TOL_M && z_hit(c, s);
+    if let Some(opening) = tlas.entry(op) {
+        return hit(&opening.aabb, &sp_a.aabb)
+            && hit(&opening.aabb, &sp_b.aabb)
+            && door.aabb.min_distance_to(&opening.aabb) <= DOOR_CONTACT_TOL_M;
+    }
+    // Без проёма в `TLAS` допускаем зазор толстой стены (`> 0.15 м`) только строго между `sp_a` и `sp_b`.
+    let axis_ok = |d_lo: f64, d_hi: f64, a_lo: f64, a_hi: f64, b_lo: f64, b_hi: f64| {
+        let gap = (a_lo - b_hi).max(b_lo - a_hi).max(0.0);
+        let da = (d_lo - a_hi).max(a_lo - d_hi).max(0.0);
+        let db = (d_lo - b_hi).max(b_lo - d_hi).max(0.0);
+        if gap > DOOR_CONTACT_TOL_M {
+            let lim = gap + 0.05;
+            da.min(db) <= DOOR_CONTACT_TOL_M && da <= lim && db <= lim && da + db <= lim
+        } else {
+            da <= DOOR_CONTACT_TOL_M && db <= DOOR_CONTACT_TOL_M
+        }
     };
-    let ok = |x: &Aabb3| hit(x, &sp_a.aabb) && hit(x, &sp_b.aabb);
-    ok(&door.aabb) && tlas.entry(op).is_none_or(|o| ok(&o.aabb))
+    let (dm, dx, am, ax, bm, bx) = (
+        door.aabb.min(),
+        door.aabb.max(),
+        sp_a.aabb.min(),
+        sp_a.aabb.max(),
+        sp_b.aabb.min(),
+        sp_b.aabb.max(),
+    );
+    axis_ok(dm.x, dx.x, am.x, ax.x, bm.x, bx.x) && axis_ok(dm.y, dx.y, am.y, ax.y, bm.y, bx.y)
 }

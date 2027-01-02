@@ -7,7 +7,14 @@ use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
 use i_overlay::float::overlay::FloatOverlay;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Aabb3, GeoError, MAX_FOOTPRINT_VERTICES, is_valid_pose, validated_serde};
+use crate::types::{
+    Aabb3, GeoError, MAX_FOOTPRINT_COORD_M, MAX_FOOTPRINT_VERTICES, is_valid_pose, validated_serde,
+};
+
+/// Проверяет конечность `2D`-координаты и защиту от переполнения адаптера `i_overlay` (`2^500`).
+fn is_safe_coord_2d(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_FOOTPRINT_COORD_M
+}
 
 /// Замкнутый `2D`-контур проекции (внешний контур `CCW` + опциональные вырезы-дыры `CW`, метры `f64`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,10 +49,10 @@ impl Footprint2D {
         if outer
             .iter()
             .chain(holes.iter().flatten())
-            .any(|p| !p[0].is_finite() || !p[1].is_finite())
+            .any(|p| !is_safe_coord_2d(p[0]) || !is_safe_coord_2d(p[1]))
         {
             return Err(GeoError::InvalidGeometry(
-                "неконечные координаты в Footprint2D",
+                "координаты Footprint2D неконечны или превышают MAX_FOOTPRINT_COORD_M",
             ));
         }
         // Гарантируем каноническую ориентацию: внешний контур `CCW`, дыры `CW`.
@@ -134,8 +141,19 @@ pub fn project_trimesh_footprint(
     let mut tris_2d: Vec<Vec<[f64; 2]>> = Vec::new();
     for &tri in indices {
         let (p0, p1, p2) = (get_pt(tri[0])?, get_pt(tri[1])?, get_pt(tri[2])?);
-        if !(p0.is_finite() && p1.is_finite() && p2.is_finite()) {
-            return Err(GeoError::InvalidGeometry("неконечные вершины меша"));
+        if !(p0.is_finite()
+            && p1.is_finite()
+            && p2.is_finite()
+            && is_safe_coord_2d(p0.x)
+            && is_safe_coord_2d(p0.y)
+            && is_safe_coord_2d(p1.x)
+            && is_safe_coord_2d(p1.y)
+            && is_safe_coord_2d(p2.x)
+            && is_safe_coord_2d(p2.y))
+        {
+            return Err(GeoError::InvalidGeometry(
+                "вершины меша неконечны или превышают MAX_FOOTPRINT_COORD_M",
+            ));
         }
         // Берём только невертикальные грани (`|n.z| = 2 * Area_2D > 1e-9`, Fail-Closed против `NaN`).
         if (p1 - p0).cross(p2 - p0).z.abs() > 1e-9 {
@@ -161,6 +179,17 @@ pub fn overlay_intersection_area(
 ) -> Result<f64, GeoError> {
     if subj.is_empty() || clip.is_empty() {
         return Ok(0.0);
+    }
+    let bad = subj.iter().chain(clip).any(|fp| {
+        fp.outer
+            .iter()
+            .chain(fp.holes.iter().flatten())
+            .any(|p| !is_safe_coord_2d(p[0]) || !is_safe_coord_2d(p[1]))
+    });
+    if bad {
+        return Err(GeoError::InvalidGeometry(
+            "координаты Footprint2D превышают MAX_FOOTPRINT_COORD_M",
+        ));
     }
     let s_shapes: Vec<Vec<Vec<[f64; 2]>>> = subj.iter().map(Footprint2D::as_contours).collect();
     let c_shapes: Vec<Vec<Vec<[f64; 2]>>> = clip.iter().map(Footprint2D::as_contours).collect();
@@ -220,16 +249,18 @@ fn shapes_to_footprints(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> Result<Vec<Footprint
         .collect()
 }
 
-/// Вычисляет знаковую площадь замкнутого `2D`-контура по формуле Гаусса (`CCW > 0`).
+/// Вычисляет знаковую площадь замкнутого `2D`-контура со сдвигом к `ring[0]` (`CCW > 0`).
 #[must_use]
 pub fn contour_signed_area(ring: &[[f64; 2]]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
+    let origin = ring[0];
     let mut sum = 0.0;
     for i in 0..ring.len() {
         let (p0, p1) = (ring[i], ring[(i + 1) % ring.len()]);
-        sum += p0[0] * p1[1] - p1[0] * p0[1];
+        sum +=
+            (p0[0] - origin[0]) * (p1[1] - origin[1]) - (p1[0] - origin[0]) * (p0[1] - origin[1]);
     }
     sum * 0.5
 }

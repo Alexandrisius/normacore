@@ -127,15 +127,16 @@ impl TlasTable {
             }
             checked_add_u32(base, local_key, "переполнение ключа refine_source")?;
         }
-        // Регистрируем/сшиваем этажи шарда и строим ремаппинг `local -> global`.
+        // Регистрируем/сшиваем этажи на копии для полной атомарности при отказе `MAX_STOREYS`.
+        let mut next_storeys = self.storeys.clone();
         let mut remap = HashMap::with_capacity(shard.storeys.len());
         for info in shard.storeys {
             remap.insert(
                 info.id,
-                self.storeys
-                    .register_or_merge(info.name, info.elevation_m)?,
+                next_storeys.register_or_merge(info.name, info.elevation_m)?,
             );
         }
+        self.storeys = next_storeys;
         self.parts_pool.extend(shard.parts);
         for (local_key, src) in shard.refine_sources {
             let key = checked_add_u32(base, local_key, "переполнение refine_source")?;

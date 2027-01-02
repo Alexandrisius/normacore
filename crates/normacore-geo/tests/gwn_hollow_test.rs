@@ -3007,3 +3007,56 @@ fn gwn_volumetric_penetration_leaky_center_and_dense_local_collision() -> TestRe
     )?;
     Ok(())
 }
+
+/// Проверяет защиту от паники `i_overlay 9.5` на координатах `1e200` (`> MAX_FOOTPRINT_COORD_M`)
+/// во всех точках входа (`try_new`, `serde_json`, `project_trimesh_footprint`, `from_aabb -> overlay`)
+/// и точность `contour_signed_area` на малом полигоне в госкоординатах `(500_000, 6_000_000)`.
+#[test]
+fn footprint_extreme_coords_1e200_fail_closed_no_panic_and_state_area() -> TestResult {
+    // 1. `Footprint2D::try_new` и `serde_json` отклоняют `1e200` до попадания в `i_overlay`.
+    assert_invalid_geometry(
+        Footprint2D::try_new(vec![[0.0, 0.0], [1e200, 0.0], [0.0, 1e200]], Vec::new()),
+        "Footprint2D::try_new 1e200",
+    )?;
+    let bad_json = r#"{"outer":[[0.0,0.0],[1e200,0.0],[0.0,1e200]],"holes":[]}"#;
+    assert!(serde_json::from_str::<Footprint2D>(bad_json).is_err());
+
+    // 2. `project_trimesh_footprint` отклоняет меш с вершиной `1e200` без паники `i_overlay`.
+    let huge_verts = [
+        DVec3::ZERO,
+        DVec3::new(1e200, 0.0, 0.0),
+        DVec3::new(0.0, 1e200, 0.0),
+    ];
+    assert_invalid_geometry(
+        project_trimesh_footprint(&huge_verts, &[[0, 1, 2]], &DPose3::IDENTITY),
+        "project_trimesh_footprint 1e200",
+    )?;
+
+    // 3. `Footprint2D::from_aabb(&extreme) -> overlay_intersection_area` отклоняется Fail-Closed.
+    let extreme_aabb = Aabb3::try_new(DVec3::ZERO, DVec3::new(1e200, 1e200, 10.0))?;
+    let extreme_fp = Footprint2D::from_aabb(&extreme_aabb);
+    let unit_fp = make_rect_footprint(0.0, 0.0, 1.0, 1.0)?;
+    assert_invalid_geometry(
+        overlay_intersection_area(
+            std::slice::from_ref(&extreme_fp),
+            std::slice::from_ref(&unit_fp),
+        ),
+        "overlay_intersection_area extreme from_aabb",
+    )?;
+
+    // 4. `contour_signed_area` на малом квадрате `0.01 × 0.01 м` в госкоординатах `(5e5, 6e6)`.
+    let (ox, oy) = (500_000.0, 6_000_000.0);
+    let tiny_state_ring = [
+        [ox, oy],
+        [ox + 0.01, oy],
+        [ox + 0.01, oy + 0.01],
+        [ox, oy + 0.01],
+    ];
+    assert_near(
+        contour_signed_area(&tiny_state_ring),
+        1e-4,
+        1e-10,
+        "contour_signed_area at state coords",
+    )?;
+    Ok(())
+}

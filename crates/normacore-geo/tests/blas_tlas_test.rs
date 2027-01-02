@@ -3657,3 +3657,127 @@ fn macro_topology_slab_no_same_storey_clique_long_wall_and_door_45_deg() -> Test
     verify_corridor_door_near_partition_no_false_portal()?;
     verify_rotated_45_deg_doors_clear_width()
 }
+
+/// Проверяет `door_near` в толстой несущей/противопожарной стене `0.45 м` (дверь `0.08 м` заподлицо
+/// с одной гранью, как при наличии `IfcOpeningElement`, так и без него) и потокобезопасность
+/// конкурентного `BlasStore::save_index(&self)` из нескольких потоков `rayon`.
+#[test]
+fn macro_topology_thick_wall_door_near_and_concurrent_save_index() -> TestResult {
+    // 1. Толстая стена `0.45 м` между `room_a` `[0, 4]` и `room_b` `[4.45, 8.45]`, дверь `[4.0, 4.08]`.
+    for with_opening in [true, false] {
+        let mut tlas = TlasTable::new();
+        let st0 = tlas.storeys_mut().register_or_merge("Этаж 1", 0.0)?;
+        let (room_a, room_b, wall, door, opening) = (
+            EntityId(1),
+            EntityId(2),
+            EntityId(3),
+            EntityId(4),
+            EntityId(5),
+        );
+        tlas.push_entry(
+            make_tlas_entry(
+                room_a.0,
+                GeoElementKind::Space,
+                make_aabb([0.0, 0.0, 0.0], [4.0, 4.0, 3.0])?,
+                st0,
+                None,
+            ),
+            &[],
+            &[],
+        )?;
+        tlas.push_entry(
+            make_tlas_entry(
+                room_b.0,
+                GeoElementKind::Space,
+                make_aabb([4.45, 0.0, 0.0], [8.45, 4.0, 3.0])?,
+                st0,
+                None,
+            ),
+            &[],
+            &[],
+        )?;
+        tlas.push_entry(
+            make_tlas_entry(
+                wall.0,
+                GeoElementKind::Wall,
+                make_aabb([4.0, 0.0, 0.0], [4.45, 4.0, 3.0])?,
+                st0,
+                None,
+            ),
+            &[],
+            &[],
+        )?;
+        tlas.push_entry(
+            make_tlas_entry(
+                door.0,
+                GeoElementKind::Door,
+                make_aabb([4.0, 1.5, 0.0], [4.08, 2.4, 2.1])?,
+                st0,
+                None,
+            ),
+            &[],
+            &[],
+        )?;
+        if with_opening {
+            tlas.push_entry(
+                make_tlas_entry(
+                    opening.0,
+                    GeoElementKind::Opening,
+                    make_aabb([4.0, 1.5, 0.0], [4.45, 2.4, 2.1])?,
+                    st0,
+                    None,
+                ),
+                &[],
+                &[],
+            )?;
+        }
+        let boundaries = [
+            SpaceBoundaryLink {
+                space_id: room_a,
+                element_id: wall,
+                is_external: false,
+            },
+            SpaceBoundaryLink {
+                space_id: room_b,
+                element_id: wall,
+                is_external: false,
+            },
+        ];
+        let fillings = [DoorFillingLink {
+            filling_id: door,
+            opening_id: opening,
+            host_id: wall,
+        }];
+        let mut graph = MacroTopologyGraph::new();
+        graph.populate_from_boundaries(&tlas, &boundaries, &fillings);
+        let portals = graph
+            .inner()
+            .edge_weights()
+            .filter(
+                |e| matches!(e, MacroEdge::DoorPortal { door_entity, .. } if *door_entity == door),
+            )
+            .count();
+        assert_eq!(portals, 1);
+    }
+
+    // 2. Конкурентный вызов `BlasStore::save_index(&self)` из 32 параллельных задач `rayon`.
+    let dir = TempDir::new("concurrent_save")?;
+    let budget = MemoryBudget::try_new(1024 * 1024, 64)?;
+    let mut store = BlasStore::open_dir(dir.path(), budget)?;
+    let (verts, indices, samples) = cube_mesh(DVec3::ZERO, 1.0);
+    let id = store.insert_mesh(&verts, &indices, 0.0, &samples)?;
+    let results: Vec<Result<(), GeoError>> = (0..32u32)
+        .into_par_iter()
+        .map(|_| store.save_index())
+        .collect();
+    for res in results {
+        res?;
+    }
+    drop(store);
+    let reopened = BlasStore::open_dir(dir.path(), budget)?;
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.get(id)?.vertices(), verts.as_slice());
+    drop(reopened);
+    dir.remove_and_verify()?;
+    Ok(())
+}

@@ -89,6 +89,7 @@ struct DiskState {
     writer: Option<Mutex<BufWriter<File>>>,
     len: u64,
     flushed: AtomicU64,
+    save_lock: Mutex<()>,
     #[cfg(unix)]
     readers: Mutex<HashMap<u32, Arc<File>>>,
     #[cfg(windows)]
@@ -114,7 +115,7 @@ impl DiskState {
             let cur = regular_len_opt(&pack(&self.dir, self.pack_id))?.unwrap_or(0);
             (self.len, *self.flushed.get_mut()) = (cur, cur);
         }
-        if self.len > 0 && self.len.saturating_add(n) > limit {
+        while self.len > 0 && self.len.saturating_add(n) > limit {
             let next = self.pack_id.checked_add(1).ok_or(BudgetExceeded("pack"))?;
             let nl = regular_len_opt(&pack(&self.dir, next))?.unwrap_or(0);
             self.flush_active()?;
@@ -259,6 +260,7 @@ impl BlasStore {
             writer: None,
             len,
             flushed: AtomicU64::new(len),
+            save_lock: Mutex::new(()),
             #[cfg(unix)]
             readers: Mutex::default(),
             #[cfg(windows)]
@@ -279,6 +281,9 @@ impl BlasStore {
         let enc = encode_blas(vertices, indices, chord_error_m, component_samples)?;
         if let Some(&id) = self.dedup.get(&enc.dedup_key_128) {
             return Ok(id);
+        }
+        if self.entries.len() >= crate::types::MAX_INDEX_ENTRIES {
+            return Err(BudgetExceeded("превышен лимит MAX_INDEX_ENTRIES"));
         }
         let id = BlasId(u32::try_from(self.entries.len()).map_err(|_| BudgetExceeded("BLAS"))?);
         let len = u32::try_from(enc.compressed.len()).map_err(|_| BudgetExceeded("блок"))?;
@@ -307,9 +312,10 @@ impl BlasStore {
         self.dedup.insert(enc.dedup_key_128, id);
         Ok(id)
     }
-    /// Атомарно сохраняет индекс `index.ncidx` на диск (для `InMemory` — пустая операция).
+    /// Атомарно и потокобезопасно сохраняет индекс `index.ncidx` на диск.
     pub fn save_index(&self) -> Result<(), GeoError> {
         if let StoreBackend::Disk(d) = &self.backend {
+            let _save_guard = lock_unpoison(&d.save_lock);
             d.flush_active()?;
             let encoded = encode_index(&self.entries)?;
             let (tmp, idx) = (d.dir.join("index.ncidx.tmp"), d.dir.join(INDEX_FILE));
@@ -400,17 +406,21 @@ fn regular_len_opt(path: &Path) -> Result<Option<u64>, GeoError> {
         Err(err) => Err(err),
     }
 }
-/// Проверяет регулярность pack-файла и открывает его в режиме только чтения.
+/// Проверяет регулярность pack-файла до и после открытия и открывает его только на чтение.
 fn open_pack_ro(dir: &Path, pack_id: u32) -> Result<File, GeoError> {
     let p = pack(dir, pack_id);
     ensure_regular_file(&p)?;
-    open_file(&p, |o| o.read(true)).map_err(GeoError::from)
+    let file = open_file(&p, |o| o.read(true))?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(CorruptedBlas("не обычный файл"));
+    }
+    Ok(file)
 }
 /// Открывает файл с опциями `f` и совместным доступом (`share_mode(0x7)` на Windows).
 fn open_file(p: &Path, f: impl FnOnce(&mut OpenOptions) -> &mut OpenOptions) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0x7); // RW+DELETE share
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0x7); // совместный доступ чтения, записи и удаления
     f(&mut opts).open(p)
 }
 /// Выполняет полный цикл позиционного чтения `len` байт из `file` со смещения `off` без `unsafe`.

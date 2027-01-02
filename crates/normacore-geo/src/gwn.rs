@@ -230,7 +230,9 @@ pub fn volumetric_penetration_lower_bound(
     if ca == GwnClass::Inside && cb == GwnClass::Inside {
         let da = a.surface_distance(pose_a, ctr);
         best = best.max(fin(da.max(b.surface_distance(pose_b, ctr))));
-    } else if is_amb(ea, ca) || is_amb(eb, cb) {
+    } else if (is_amb(ea, ca) && cb != GwnClass::Outside)
+        || (is_amb(eb, cb) && ca != GwnClass::Outside)
+    {
         saw_amb = true;
     }
     let depth = best.max(contact_pen_m);

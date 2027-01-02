@@ -211,6 +211,10 @@ pub fn decode_blas(compressed: &[u8], expected_xxh3_64: u64) -> Result<BlasMesh,
                 max_bytes: MAX_BLAS_UNCOMPRESSED_BYTES,
             });
         }
+        if raw.capacity() - raw.len() < n {
+            let rem = MAX_BLAS_UNCOMPRESSED_BYTES - raw.len();
+            raw.reserve_exact(raw.len().max(8_192).min(rem).max(n));
+        }
         raw.extend_from_slice(&chunk[..n]);
     }
     if XxHash3_64::oneshot(&raw) != expected_xxh3_64 {
@@ -259,6 +263,9 @@ pub fn decode_blas(compressed: &[u8], expected_xxh3_64: u64) -> Result<BlasMesh,
 
 /// Кодирует записи `PackIndexEntry` в бинарный формат `NCIX` с хвостовым `XxHash3_64`.
 pub fn encode_index(entries: &[PackIndexEntry]) -> Result<Vec<u8>, GeoError> {
+    if entries.len() > MAX_INDEX_ENTRIES {
+        return Err(BudgetExceeded("число записей индекса превышает лимит"));
+    }
     let entry_count =
         u32::try_from(entries.len()).map_err(|_| BudgetExceeded("число записей индекса > u32"))?;
     let total_len = entries
@@ -267,6 +274,9 @@ pub fn encode_index(entries: &[PackIndexEntry]) -> Result<Vec<u8>, GeoError> {
         .and_then(|n| INDEX_HEADER_LEN.checked_add(n))
         .and_then(|n| n.checked_add(INDEX_CHECKSUM_LEN))
         .ok_or(BudgetExceeded("переполнение размера индекса"))?;
+    if total_len > MAX_INDEX_BYTES {
+        return Err(BudgetExceeded("размер индекса BLAS превышает лимит"));
+    }
 
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&INDEX_MAGIC);

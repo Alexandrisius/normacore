@@ -55,7 +55,7 @@ impl StoreyTable {
             if !seen.insert(info.id) {
                 return Err(GeoError::InvalidGeometry("StoreyTable: дубль StoreyId"));
             }
-            if prev_elev.is_some_and(|prev| prev > info.elevation_m) {
+            if prev_elev.is_some_and(|prev| prev >= info.elevation_m) {
                 return Err(GeoError::InvalidGeometry(
                     "StoreyTable: порядок elevation_m",
                 ));
