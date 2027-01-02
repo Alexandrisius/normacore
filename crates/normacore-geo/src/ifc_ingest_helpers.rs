@@ -256,20 +256,17 @@ pub(crate) fn build_columnar_entity_index(
     content_len: usize,
 ) -> Result<Arc<ColumnarEntityIndex>, GeoError> {
     use GeoError as E;
-    if u32::try_from(content_len).is_err() {
-        return Err(E::BudgetExceeded(
-            "размер IFC превышает 4 ГБ для ColumnarEntityIndex",
-        ));
-    }
+    let ovf = E::BudgetExceeded("размер IFC превышает 4 ГБ для ColumnarEntityIndex");
+    u32::try_from(content_len).map_err(|_| ovf)?;
     let bad = || E::InvalidGeometry("некорректный байтовый срез STEP-сущности");
     let mut rows: Vec<(u32, u32, u32)> = Vec::with_capacity(spans.len());
     for (id, (start, end)) in spans {
-        let len = end.checked_sub(start).ok_or_else(bad)?;
-        let (s32, l32) = (
-            u32::try_from(start).map_err(|_| bad())?,
-            u32::try_from(len).map_err(|_| bad())?,
-        );
-        rows.push((id, s32, l32));
+        let len = (end <= content_len)
+            .then(|| end.checked_sub(start))
+            .flatten()
+            .ok_or_else(bad)?;
+        let (s32, l32) = (u32::try_from(start), u32::try_from(len));
+        rows.push((id, s32.map_err(|_| bad())?, l32.map_err(|_| bad())?));
     }
     rows.sort_unstable_by_key(|r| r.0);
     let n = rows.len();
@@ -278,10 +275,10 @@ pub(crate) fn build_columnar_entity_index(
         Vec::with_capacity(n),
         Vec::with_capacity(n),
     );
-    for (id, start, len) in rows {
+    for (id, s, l) in rows {
         ids.push(id);
-        starts.push(start);
-        lengths.push(len);
+        starts.push(s);
+        lengths.push(l);
     }
     ColumnarEntityIndex::from_owned_columns(ids, starts, lengths)
         .map(Arc::new)

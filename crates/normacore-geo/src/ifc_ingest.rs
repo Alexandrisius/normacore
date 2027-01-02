@@ -10,8 +10,8 @@ use crate::ifc_analytic::{
     try_extract_tier_a_and_meta,
 };
 use crate::ifc_geometry_utils::{
-    build_system_remap, build_transitive_aggregate_pairs, maybe_push_tier_a_endpoints,
-    maybe_push_tier_b_endpoints,
+    build_system_remap, build_transitive_aggregate_pairs, decode_bounded,
+    maybe_push_tier_a_endpoints, maybe_push_tier_b_endpoints,
 };
 use crate::ifc_ingest_helpers::{
     AggregateResolveState, CsgBudgetGuard, allocate_entity_maps, build_columnar_entity_index,
@@ -76,16 +76,17 @@ pub fn ingest_ifc_shard(
     {
         return Err(E::InvalidGeometry("некорректный IngestConfig"));
     }
-    if content.len() > c.max_ifc_bytes {
-        return Err(E::BudgetExceeded("превышен max_ifc_bytes"));
+    if content.len() > c.max_ifc_bytes || u32::try_from(content.len()).is_err() {
+        return Err(E::BudgetExceeded("превышен лимит размера IFC"));
     }
     if federation.shards().iter().any(|s| s.name == meta.name) {
         return Err(FederationError::DuplicateShardName(meta.name.clone()).into());
     }
+    let max_parts = c.max_shard_parts.min(u32::MAX as usize);
     let orig = federation.federation_origin();
     let rtc = compute_shard_rtc(orig, meta.local_origin_offset, meta.coord_mode)?;
     let mut rel = scan_ifc_relations(content)?;
-    if rel.product_ids.len() > c.max_shard_parts {
+    if rel.product_ids.len() > max_parts {
         return Err(E::BudgetExceeded("число продуктов > max_shard_parts"));
     }
     let idx_arc =
@@ -206,17 +207,25 @@ pub fn ingest_ifc_shard(
             spans: &*idx_arc,
             max_brep_bytes_remaining: brep_rem,
         };
-        let Ok(mut res) = try_extract_tier_a_and_meta(&entity, &mut decoder, &base_router, &ctx)
-        else {
-            own_rep_failed[entry_idx] = true;
-            entries.push(make_entry(Q::Failed, point_aabb, 0));
-            continue;
+        let mut res = match try_extract_tier_a_and_meta(&entity, &mut decoder, &base_router, &ctx) {
+            Ok(r) => r,
+            Err(err) => {
+                if matches!(err, E::BudgetExceeded(_)) {
+                    diag.budget_refusal_events = diag.budget_refusal_events.saturating_add(1);
+                }
+                decoder.clear_entity_cache();
+                decoder.clear_point_cache();
+                (pts_base, tier_b_bytes) = (decoder.point_cache_stats().1, 0);
+                own_rep_failed[entry_idx] = true;
+                entries.push(make_entry(Q::Failed, point_aabb, 0));
+                continue;
+            }
         };
         brep_rem = brep_rem.saturating_sub(res.brep_bytes_used);
 
         // Ветка Tier A: элемент целиком представлен аналитическими примитивами без вырезов.
         if !res.tier_a_parts.is_empty() && decoder.refused_records() == 0 {
-            check_parts_limit(parts.len(), res.tier_a_parts.len(), c.max_shard_parts)?;
+            check_parts_limit(parts.len(), res.tier_a_parts.len(), max_parts)?;
             let part_count = u16::try_from(res.tier_a_parts.len()).map_err(ovf_u16)?;
             for &part in &res.tier_a_parts {
                 parts.push(part);
@@ -232,17 +241,24 @@ pub fn ingest_ifc_shard(
         if let Some(vids) = voids {
             match max_voids_chord_error(vids, &mut decoder, &base_router, &ctx) {
                 Ok((ve, vu)) => {
-                    res.chord_error_m = res.chord_error_m.max(ve);
+                    let sum = res.chord_error_m + ve;
+                    res.chord_error_m = if sum.is_finite() {
+                        sum
+                    } else {
+                        COMPLEX_CURVE_CHORD_ERROR_M
+                    };
                     res.has_unbounded_curvature |= vu;
                 }
-                Err(E::BudgetExceeded(_)) => {
-                    diag.budget_refusal_events = diag.budget_refusal_events.saturating_add(1);
-                    own_rep_failed[entry_idx] = true;
-                    entries.push(make_entry(Q::Failed, point_aabb, 0));
-                    continue;
-                }
-                Err(_) => {
-                    diag.failed_opening_events = diag.failed_opening_events.saturating_add(1);
+                Err(err) => {
+                    let cnt = if matches!(err, E::BudgetExceeded(_)) {
+                        &mut diag.budget_refusal_events
+                    } else {
+                        &mut diag.failed_opening_events
+                    };
+                    *cnt = cnt.saturating_add(1);
+                    decoder.clear_entity_cache();
+                    decoder.clear_point_cache();
+                    (pts_base, tier_b_bytes) = (decoder.point_cache_stats().1, 0);
                     own_rep_failed[entry_idx] = true;
                     entries.push(make_entry(Q::Failed, point_aabb, 0));
                     continue;
@@ -275,7 +291,7 @@ pub fn ingest_ifc_shard(
                 match ingest_mesh_to_part(mesh, rtc, effective_chord, blas_store) {
                     Ok(Some(part)) => {
                         elem_parts.push(part);
-                        check_parts_limit(parts.len(), elem_parts.len(), c.max_shard_parts)?;
+                        check_parts_limit(parts.len(), elem_parts.len(), max_parts)?;
                     }
                     Ok(None) => {
                         diag.budget_refusal_events = diag.budget_refusal_events.saturating_add(1);
@@ -344,7 +360,7 @@ pub fn ingest_ifc_shard(
             parts: &mut parts,
             refine_sources: &mut refine_sources,
             diagnostics: &mut diag,
-            max_shard_parts: c.max_shard_parts,
+            max_shard_parts: max_parts,
         },
     )?;
     diag.failed_count = entries.iter().filter(|e| e.quality == Q::Failed).count();
@@ -354,8 +370,7 @@ pub fn ingest_ifc_shard(
         .iter()
         .filter_map(|&(p1, p2)| Some((eid(p1)?, eid(p2)?)))
         .collect();
-    let aggregate_pairs =
-        build_transitive_aggregate_pairs(&rel.aggregates, &s2e, c.max_shard_parts)?;
+    let aggregate_pairs = build_transitive_aggregate_pairs(&rel.aggregates, &s2e, max_parts)?;
     let mut space_boundaries = Vec::new();
     for &(sp, el, is_external) in &rel.space_boundaries {
         if let (Some(space_id), Some(element_id)) = (eid(sp), eid(el)) {
@@ -472,8 +487,7 @@ fn max_voids_chord_error<L: StepSpanLookup + ?Sized>(
             decoder.clear_entity_cache();
             decoder.clear_point_cache();
         }
-        let ent = decoder
-            .decode_by_id(oid)
+        let ent = decode_bounded(decoder, base_ctx.spans, oid)
             .map_err(|_| GeoError::InvalidGeometry("ошибка декодирования проёма IFC"))?;
         let meta = try_extract_tier_a_and_meta(&ent, decoder, base_router, &ctx)?;
         max_err = max_err.max(meta.chord_error_m);

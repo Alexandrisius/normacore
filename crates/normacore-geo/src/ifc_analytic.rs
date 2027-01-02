@@ -15,7 +15,8 @@ use ifc_lite_geometry::{
 pub use crate::ifc_geometry_utils::circle_chord_error;
 use crate::ifc_geometry_utils::{
     ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, collect_product_rep_items,
-    fallback_radius, linear_scale, rect_cuboid, rigid_rot,
+    decode_bounded, extrusion_depth_and_axis, extrusion_tilt_chord_error, fallback_radius,
+    linear_scale, rect_cuboid, rigid_rot,
 };
 use crate::ifc_relations::{StepSpanLookup, extract_minimal_step_subgraph as extract_step};
 use crate::model::{AnalyticRefineSource as Refine, TlasPart, TlasPartKind};
@@ -30,8 +31,6 @@ pub const MAX_MAPPED_ITEM_DEPTH: usize = 16;
 pub const MAX_ANALYTIC_WALK_NODES: usize = 4_096;
 /// Максимальное число `IfcShapeRepresentation` у одного продукта `IFC` (защита от `OOM`/`DoS`).
 pub const MAX_REPS_PER_PRODUCT: usize = 64;
-/// Порог байтового среза `STEP`-записи, выше которого используется `decode_at_uncached` (анти-OOM).
-const UNCACHED_STEP_SPAN_BYTES: usize = 65_536;
 const MAX_TIER_A_PARTS_PER_ENTITY: usize = 1_024; // лимит частей Tier A на продукт `IFC`
 
 /// Результат анализа аналитической геометрии Tier A и метаданных криволинейности для Tier B/C.
@@ -126,16 +125,16 @@ pub fn try_extract_tier_a_and_meta<L: StepSpanLookup + ?Sized>(
     let rep_id = product
         .get_ref(6)
         .ok_or(E::InvalidGeometry("некорректная ссылка Representation"))?;
-    let shape = decoder
-        .decode_by_id(rep_id)
-        .map_err(|e| E::IfcParse(e.to_string()))?;
+    let shape =
+        decode_bounded(decoder, ctx.spans, rep_id).map_err(|e| E::IfcParse(e.to_string()))?;
     let shape_ok = shape.ifc_type == IfcType::IfcProductDefinitionShape
         || (shape.ifc_type == IfcType::IfcProductRepresentation
             && product.ifc_type.is_subtype_of(IfcType::IfcStructuralMember));
     if !shape_ok {
         return Err(E::InvalidGeometry("некорректный тип Representation"));
     }
-    let (item_ids, fallback_ids, err) = collect_product_rep_items(product, &shape, decoder)?;
+    let (item_ids, fallback_ids, err) =
+        collect_product_rep_items(product, &shape, decoder, ctx.spans)?;
     let mut w = AnalyticWalker {
         decoder,
         router,
@@ -147,7 +146,7 @@ pub fn try_extract_tier_a_and_meta<L: StepSpanLookup + ?Sized>(
     };
     err.then(|| w.drop_refine(true));
     w.walk_ids(item_ids, &pmat, 0);
-    if !w.can_tier_a {
+    if !w.can_tier_a || w.out.tier_a_parts.is_empty() {
         w.out.tier_a_parts.clear();
         if !fallback_ids.is_empty() {
             w.drop_refine(false);
@@ -197,21 +196,27 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
     }
     /// Проверяет, что опциональная ссылка `id` декодируется в сущность типа `ty`.
     fn is_t(&mut self, id: Option<u32>, ty: &IfcType) -> bool {
-        id.is_some_and(|i| matches!(self.decoder.decode_by_id(i), Ok(e) if e.ifc_type == *ty))
+        id.is_some_and(|i| {
+            matches!(decode_bounded(self.decoder, self.ctx.spans, i), Ok(e) if e.ifc_type == *ty)
+        })
     }
     /// Проверяет строгий контракт захвата аналитического Tier C `SweptArc`.
     fn can_refine(&self) -> bool {
         let blocked = self.ctx.has_voids || self.st.analytic_refine_blocked;
         !blocked && self.st.leaf_items == 1 && self.out.refine_source.is_none()
     }
-    /// Повышает `chord_error_m` для дуги с учётом масштаба `mat` и капа сегментов `ifc-lite`.
-    fn bump_arc_chord(&mut self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) {
+    /// Оценивает ошибку хорды дуги с учётом масштаба `mat` и капа сегментов `ifc-lite`.
+    fn eval_arc_chord(&self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) -> f64 {
         let full = self.ctx.chord_segments.min(max_full);
-        let err = linear_scale(mat)
+        linear_scale(mat)
             .filter(|ls| (r * ls).is_finite() && r * ls > 0.0 && sw.is_finite() && sw.abs() > 0.0)
             .map(|ls| arc_chord_error(r * ls, sw, full, cap))
             .filter(|e| e.is_finite())
-            .unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M);
+            .unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M)
+    }
+    /// Повышает `chord_error_m` для дуги с учётом масштаба `mat` и капа сегментов `ifc-lite`.
+    fn bump_arc_chord(&mut self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) {
+        let err = self.eval_arc_chord(r, sw, max_full, cap, mat);
         self.out.chord_error_m = self.out.chord_error_m.max(err);
     }
     /// Добавляет валидированную часть Tier A с мировым `Aabb3` и лимитом числа частей.
@@ -236,16 +241,7 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
             if self.st.visited_nodes > MAX_ANALYTIC_WALK_NODES {
                 return self.drop_refine(true);
             }
-            let big = self
-                .ctx
-                .spans
-                .span_of(id)
-                .filter(|&(s, e)| e.saturating_sub(s) > UNCACHED_STEP_SPAN_BYTES);
-            let decoded = match big {
-                Some((s, e)) => self.decoder.decode_at_uncached(s, e),
-                None => self.decoder.decode_by_id(id),
-            };
-            match decoded {
+            match decode_bounded(self.decoder, self.ctx.spans, id) {
                 Ok(sub) => self.walk_item(&sub, mat, depth),
                 Err(_) => self.drop_refine(true),
             }
@@ -332,7 +328,7 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
     /// Обрабатывает `IfcMappedItem` с защитой от циклов `#id`, масштаба и обхода лимита узлов.
     fn walk_mapped(&mut self, item: &DecodedEntity, mat: &DMat4, depth: usize) -> Option<()> {
         (!self.st.active_mapped_ids.contains(&item.id)).then_some(())?;
-        let src = self.decoder.decode_by_id(item.get_ref(0)?).ok()?;
+        let src = decode_bounded(self.decoder, self.ctx.spans, item.get_ref(0)?).ok()?;
         (src.ifc_type == IfcType::IfcRepresentationMap).then_some(())?;
         let (r, d) = (self.router, &mut *self.decoder);
         let m = r.resolve_scaled_mapped_item_transform(item, &src, d).ok()?;
@@ -340,7 +336,7 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         (m.is_some() && rigid_rot(&mm).is_none()).then(|| self.drop_refine(false));
         let child = *mat * mm;
         child.is_finite().then_some(())?;
-        let rep = self.decoder.decode_by_id(src.get_ref(1)?).ok()?;
+        let rep = decode_bounded(self.decoder, self.ctx.spans, src.get_ref(1)?).ok()?;
         (rep.ifc_type == IfcType::IfcShapeRepresentation).then_some(())?;
         let list = rep.get_list(3).filter(|l| !l.is_empty())?;
         if self.st.visited_nodes.saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
@@ -363,7 +359,7 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
     /// Анализирует `IfcExtrudedAreaSolid`: круг -> `Cylinder`, прям. -> `Cuboid`, дуги -> `RawBrepStep`.
     fn walk_extrusion(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
         use AnalyticStatus::Complete;
-        let (scale, mut has_arc) = (self.router.unit_scale(), false);
+        let (scale, mut has_arc, mut prof_err) = (self.router.unit_scale(), false, 0.0_f64);
         let ext = extract_analytic_extrusion(item, self.decoder);
         if let Some(p) = ext.profile.as_ref().filter(|p| p.status == Complete) {
             let is_circle = self.is_t(ext.swept_area_id, &IfcType::IfcCircleProfileDef);
@@ -373,31 +369,35 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
                 has_arc = true;
                 let full = is_circle && a.5.abs() >= TAU - 1e-4;
                 let (mf, cap) = if full { cp } else { ap };
-                self.bump_arc_chord(a.3 * scale, a.5, mf, cap, mat);
+                prof_err = prof_err.max(self.eval_arc_chord(a.3 * scale, a.5, mf, cap, mat));
             }
             if ext.status != Complete && (has_arc || p.loops.is_empty()) {
-                self.out.chord_error_m = self.out.chord_error_m.max(COMPLEX_CURVE_CHORD_ERROR_M);
+                prof_err = prof_err.max(COMPLEX_CURVE_CHORD_ERROR_M);
             }
-        } else if let Some((rad, max_segs)) = fallback_radius(self.decoder, ext.swept_area_id) {
-            self.bump_arc_chord(rad * scale, TAU, max_segs, max_segs, mat);
+        } else if let Some((rad, max_segs)) =
+            fallback_radius(self.decoder, self.ctx.spans, ext.swept_area_id)
+        {
+            prof_err = prof_err.max(self.eval_arc_chord(rad * scale, TAU, max_segs, max_segs, mat));
         } else {
             self.capture_brep();
+            prof_err = prof_err.max(COMPLEX_CURVE_CHORD_ERROR_M);
         }
-        let (depth, axis) = (ext.depth?, ext.axis_unit_vector?);
+        let Some((depth, axis)) =
+            extrusion_depth_and_axis(item, &ext, self.decoder, self.ctx.spans)
+        else {
+            self.out.chord_error_m = self.out.chord_error_m.max(prof_err);
+            self.capture_brep();
+            return None;
+        };
         let (h, az, tilt) = (depth * scale, axis[2].abs(), axis[0].hypot(axis[1]));
-        // `ifc-lite 41.1` выпрямляет экструзии с `|ax|,|ay| < 1e-3` в вертикальные: учитываем сдвиг в `chord_error_m`.
-        if h > 0.0
-            && h.is_finite()
-            && axis[0].abs() < 1e-3
-            && axis[1].abs() < 1e-3
-            && (tilt > 1e-9 || tilt * h > 1e-6)
-        {
-            let err = linear_scale(mat)
-                .map(|ls| h * tilt.hypot((1.0 - az).abs()) * ls)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M);
-            self.out.chord_error_m = self.out.chord_error_m.max(err);
-        }
+        // `ifc-lite 41.1` выпрямляет экструзии с `|ax|,|ay| < 1e-3`: складываем сагитту и сдвиг верха.
+        let tilt_err = extrusion_tilt_chord_error(h, axis, mat, COMPLEX_CURVE_CHORD_ERROR_M);
+        let sum = prof_err + tilt_err;
+        self.out.chord_error_m = self.out.chord_error_m.max(if sum.is_finite() {
+            sum
+        } else {
+            COMPLEX_CURVE_CHORD_ERROR_M
+        });
         let prof = ext.profile.as_ref()?;
         let tr = |r: Option<[f64; 16]>| {
             let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));

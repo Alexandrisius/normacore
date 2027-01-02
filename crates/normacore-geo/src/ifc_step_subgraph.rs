@@ -1,6 +1,6 @@
 //! Извлечение минимального самодостаточного `STEP`-подграфа для внешнего перетесселятора Tier C.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
@@ -25,6 +25,18 @@ impl<S: BuildHasher> StepSpanLookup for HashMap<u32, (usize, usize), S> {
 impl StepSpanLookup for ColumnarEntityIndex {
     fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
         self.lookup(step_id)
+    }
+}
+
+impl<T: StepSpanLookup + ?Sized> StepSpanLookup for &T {
+    fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
+        (**self).span_of(step_id)
+    }
+}
+
+impl<T: StepSpanLookup + ?Sized> StepSpanLookup for Arc<T> {
+    fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
+        (**self).span_of(step_id)
     }
 }
 
@@ -53,10 +65,10 @@ struct SubgraphBfs<'a, L: StepSpanLookup + ?Sized> {
     content: &'a [u8],
     /// Источник байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
     spans: &'a L,
-    /// Множество уже включённых в подграф `STEP`-идентификаторов.
-    visited: HashSet<u32>,
-    /// Очередь обхода транзитивных `#id`-ссылок.
-    queue: VecDeque<u32>,
+    /// Кэш проверенных байтовых срезов `(start, end)` включённых `STEP`-сущностей (1 вызов `span_of`).
+    visited: HashMap<u32, (usize, usize)>,
+    /// Очередь проверенных срезов для обхода транзитивных `#id`-ссылок без повторных поисков.
+    queue: VecDeque<(usize, usize)>,
     /// Накопленная оценка размера итогового буфера в байтах.
     est_bytes: usize,
     /// Жёсткий лимит размера итогового `STEP`-подграфа в байтах.
@@ -64,23 +76,24 @@ struct SubgraphBfs<'a, L: StepSpanLookup + ?Sized> {
 }
 
 impl<L: StepSpanLookup + ?Sized> SubgraphBfs<'_, L> {
-    /// Добавляет `STEP`-сущность в очередь `BFS` с проверкой границ среза и лимита `max_bytes`.
+    /// Добавляет `STEP`-сущность в очередь `BFS`, однократно валидируя срез и лимит `max_bytes`.
     fn push_step_ref(&mut self, step_id: u32) -> Result<(), GeoError> {
+        if self.visited.contains_key(&step_id) {
+            return Ok(());
+        }
         let Some((start, end)) = self.spans.span_of(step_id) else {
             return Ok(());
         };
         if start > end || end > self.content.len() {
             return Err(GeoError::InvalidGeometry("некорректный срез STEP-записи"));
         }
-        if !self.visited.insert(step_id) {
-            return Ok(());
-        }
         let record_len = self.content[start..end].trim_ascii_end().len();
         self.est_bytes = self.est_bytes.saturating_add(record_len.saturating_add(1));
         if self.est_bytes > self.max_bytes {
             return Err(GeoError::BudgetExceeded("STEP-подграф превышает max_bytes"));
         }
-        self.queue.push_back(step_id);
+        self.visited.insert(step_id, (start, end));
+        self.queue.push_back((start, end));
         Ok(())
     }
 }
@@ -148,11 +161,6 @@ pub fn extract_minimal_step_subgraph<L: StepSpanLookup + ?Sized>(
     spans: &L,
     max_bytes: usize,
 ) -> Result<Arc<[u8]>, GeoError> {
-    if spans.span_of(root_product_id).is_none() {
-        return Err(GeoError::InvalidGeometry(
-            "root_product_id отсутствует в spans",
-        ));
-    }
     let schema = detect_file_schema(content);
     let header_len = STEP_HEADER_PREFIX
         .len()
@@ -167,30 +175,32 @@ pub fn extract_minimal_step_subgraph<L: StepSpanLookup + ?Sized>(
     let mut bfs = SubgraphBfs {
         content,
         spans,
-        visited: HashSet::new(),
+        visited: HashMap::new(),
         queue: VecDeque::new(),
         est_bytes: base_bytes,
         max_bytes,
     };
-    for seed in [Some(root_product_id), project_id].into_iter().flatten() {
-        bfs.push_step_ref(seed)?;
+    bfs.push_step_ref(root_product_id)?;
+    if !bfs.visited.contains_key(&root_product_id) {
+        return Err(GeoError::InvalidGeometry(
+            "root_product_id отсутствует в spans",
+        ));
     }
-    while let Some(cur_id) = bfs.queue.pop_front() {
-        if let Some((start, end)) = spans.span_of(cur_id) {
-            visit_step_refs(&content[start..end], |ref_id| bfs.push_step_ref(ref_id))?;
-        }
+    if let Some(pid) = project_id {
+        bfs.push_step_ref(pid)?;
     }
-    let mut ids: Vec<u32> = bfs.visited.into_iter().collect();
-    ids.sort_unstable();
+    while let Some((start, end)) = bfs.queue.pop_front() {
+        visit_step_refs(&content[start..end], |ref_id| bfs.push_step_ref(ref_id))?;
+    }
+    let mut records: Vec<(u32, (usize, usize))> = bfs.visited.into_iter().collect();
+    records.sort_unstable_by_key(|&(id, _)| id);
     let mut out = Vec::with_capacity(bfs.est_bytes);
     out.extend_from_slice(STEP_HEADER_PREFIX);
     out.extend_from_slice(schema.as_bytes());
     out.extend_from_slice(STEP_HEADER_SUFFIX);
-    for id in ids {
-        if let Some((start, end)) = spans.span_of(id) {
-            out.extend_from_slice(content[start..end].trim_ascii_end());
-            out.push(b'\n');
-        }
+    for (_, (start, end)) in records {
+        out.extend_from_slice(content[start..end].trim_ascii_end());
+        out.push(b'\n');
     }
     out.extend_from_slice(STEP_FOOTER);
     if out.len() > max_bytes {

@@ -9,17 +9,21 @@ use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
 use glamx::DPose3;
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, IfcType};
 use ifc_lite_geometry::{
-    AnalyticCurveSegment as Seg, representation::meshed_representations_with_context as meshed_reps,
+    AnalyticCurveSegment as Seg, AnalyticExtrusion,
+    representation::meshed_representations_with_context as meshed_reps,
 };
 use normacore_core::EntityId;
 
 use crate::ifc_analytic::{MAX_ANALYTIC_WALK_NODES, MAX_REPS_PER_PRODUCT};
+use crate::ifc_relations::StepSpanLookup;
 
 use crate::ingest_types::PortEndpoint;
 use crate::model::{AnalyticRefineSource, TlasPart, TlasPartKind};
 use crate::primitives::{Aabb3, AnalyticPrimitive as Prim};
 use crate::types::{GeoElementKind, GeoError, SystemId};
 
+/// Порог байтового среза `STEP`-записи, выше которого используется `decode_at_uncached` (анти-OOM).
+pub(crate) const UNCACHED_STEP_SPAN_BYTES: usize = 65_536;
 /// Сегменты полной окружности `IfcCircle*`/`IfcEllipse*` в `ifc-lite-geometry 41.1` (`Medium`).
 pub(crate) const CIRCLE_SEGS: u32 = 36;
 /// Сегменты кольца `IfcSweptDiskSolid`, сферы и скруглений углов в `ifc-lite-geometry 41.1`.
@@ -28,6 +32,68 @@ pub(crate) const DISK_SEGS: u32 = 24;
 pub(crate) const ARC_SEGS: u32 = 32;
 /// Консервативный кап сегментов на одну дугу профиля/направляющей (`IfcIndexedPolyCurve`).
 pub(crate) const ARC_CAP: u32 = 16;
+
+/// Декодирует `STEP`-сущность `id`, минуя `EntityDecoder::cache` при размере среза `> 64 КБ`.
+pub(crate) fn decode_bounded<L: StepSpanLookup + ?Sized>(
+    decoder: &mut EntityDecoder,
+    spans: &L,
+    id: u32,
+) -> ifc_lite_core::Result<DecodedEntity> {
+    match spans.span_of(id) {
+        Some((s, e)) if e.saturating_sub(s) > UNCACHED_STEP_SPAN_BYTES => {
+            decoder.decode_at_uncached(s, e)
+        }
+        _ => decoder.decode_by_id(id),
+    }
+}
+
+/// Извлекает пару `(depth, unit_axis)` экструзии: из `AnalyticExtrusion`, а при неподдерживаемом
+/// профиле (`IfcCircleHollowProfileDef` и др.) — напрямую из слотов `#2`/`#3` `IfcExtrudedAreaSolid`.
+pub(crate) fn extrusion_depth_and_axis<L: StepSpanLookup + ?Sized>(
+    item: &DecodedEntity,
+    ext: &AnalyticExtrusion,
+    decoder: &mut EntityDecoder,
+    spans: &L,
+) -> Option<(f64, [f64; 3])> {
+    if let (Some(d), Some(ax)) = (ext.depth, ext.axis_unit_vector) {
+        return Some((d, ax));
+    }
+    let depth = ext.depth.or_else(|| item.get_float(3))?;
+    let axis = if let Some(ax) = ext.axis_unit_vector {
+        ax
+    } else {
+        let dir = decode_bounded(decoder, spans, item.get_ref(2)?).ok()?;
+        (dir.ifc_type == IfcType::IfcDirection).then_some(())?;
+        let ratios = dir.get_list(0)?;
+        let (x, y, z) = (
+            ratios.first()?.as_float()?,
+            ratios.get(1)?.as_float()?,
+            ratios.get(2)?.as_float()?,
+        );
+        let len = x.hypot(y).hypot(z);
+        (len.is_finite() && len > 1e-12).then_some([x / len, y / len, z / len])?
+    };
+    Some((depth, axis))
+}
+
+/// Оценивает погрешность выпрямления наклонной экструзии с `|ax|,|ay| < 1e-3` в `ifc-lite 41.1`.
+pub(crate) fn extrusion_tilt_chord_error(
+    h: f64,
+    axis: [f64; 3],
+    mat: &DMat4,
+    fallback: f64,
+) -> f64 {
+    let (az, tilt, ls) = (axis[2].abs(), axis[0].hypot(axis[1]), linear_scale(mat));
+    let small_tilt = axis[0].abs() < 1e-3 && axis[1].abs() < 1e-3;
+    let significant = tilt > 1e-9 || ls.is_none_or(|s| tilt * h * s > 1e-6);
+    if h > 0.0 && h.is_finite() && small_tilt && significant {
+        ls.map(|s| h * tilt.hypot((1.0 - az).abs()) * s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(fallback)
+    } else {
+        0.0
+    }
+}
 
 /// Вычисляет верхнюю границу стрелы прогиба хорды `r * (1 - cos(PI / N))` в метрах.
 #[must_use]
@@ -52,8 +118,12 @@ pub(crate) fn arc_chord_error(r_m: f64, sweep_rad: f64, full_segs: u32, max_segs
 }
 
 /// Читает характерный радиус (в единицах файла) и кап сегментов `ifc-lite` для профиля.
-pub(crate) fn fallback_radius(dec: &mut EntityDecoder, id: Option<u32>) -> Option<(f64, u32)> {
-    let a = dec.decode_by_id(id?).ok()?;
+pub(crate) fn fallback_radius<L: StepSpanLookup + ?Sized>(
+    dec: &mut EntityDecoder,
+    spans: &L,
+    id: Option<u32>,
+) -> Option<(f64, u32)> {
+    let a = decode_bounded(dec, spans, id?).ok()?;
     let (rad, segs) = match a.ifc_type {
         IfcType::IfcCircleHollowProfileDef => (a.get_float(3)?, CIRCLE_SEGS),
         IfcType::IfcRoundedRectangleProfileDef => (a.get_float(5)?, DISK_SEGS),
@@ -282,10 +352,11 @@ pub(crate) fn build_system_remap(
 
 /// Отбирает `#id` элементов основных (`meshed_reps`) и резервных 3D body-представлений продукта.
 /// Возвращает `(item_ids, fallback_ids, had_error)` с жёсткими лимитами против `OOM`/`DoS`.
-pub(crate) fn collect_product_rep_items(
+pub(crate) fn collect_product_rep_items<L: StepSpanLookup + ?Sized>(
     product: &DecodedEntity,
     shape: &DecodedEntity,
     decoder: &mut EntityDecoder,
+    spans: &L,
 ) -> Result<(Vec<u32>, Vec<u32>, bool), GeoError> {
     use GeoError as E;
     let list = shape
@@ -298,7 +369,7 @@ pub(crate) fn collect_product_rep_items(
     for v in list {
         match v
             .as_entity_ref()
-            .and_then(|id| decoder.decode_by_id(id).ok())
+            .and_then(|id| decode_bounded(decoder, spans, id).ok())
         {
             Some(r) => all_reps.push(r),
             None => err = true,
@@ -324,7 +395,7 @@ pub(crate) fn collect_product_rep_items(
     for rep in &all_reps {
         let is_fb = !selected_ids.contains(&rep.id)
             && rep.ifc_type == IfcType::IfcShapeRepresentation
-            && rep.get_string(1).is_none_or(|t| {
+            && rep.get_string(1).map(str::trim).is_none_or(|t| {
                 t.is_empty()
                     || [
                         "Body",

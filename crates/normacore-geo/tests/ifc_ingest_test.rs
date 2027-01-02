@@ -7316,3 +7316,234 @@ fn slightly_tilted_tall_extrusion_and_bad_mapped_item_type_skip_tier_a() -> Test
     );
     Ok(())
 }
+
+/// Прямой тест публичного трейта `StepSpanLookup`: `ColumnarEntityIndex`, `&Arc<T>`,
+/// `&dyn StepSpanLookup`, а также защита от паники на враждебной неидемпотентной реализации.
+#[test]
+fn step_span_lookup_columnar_dyn_arc_and_non_idempotent_panic_safe() -> TestResult {
+    use ifc_lite_core::ColumnarEntityIndex;
+    use normacore_geo::{StepSpanLookup, extract_minimal_step_subgraph};
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    // Враждебная неидемпотентная реализация: при первом обращении к ID отдаёт валидный срез,
+    // а при любом повторном обращении (если код вызывает `span_of` > 1 раза) — out-of-bounds.
+    struct FlakyLookup<'a> {
+        inner: &'a ColumnarEntityIndex,
+        seen_root: Cell<bool>,
+    }
+    impl StepSpanLookup for FlakyLookup<'_> {
+        fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
+            if step_id == 34 && self.seen_root.replace(true) {
+                return Some((usize::MAX - 4, usize::MAX));
+            }
+            self.inner.span_of(step_id)
+        }
+    }
+
+    let ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.5);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,2.);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n\
+         #33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));\n\
+         #34=IFCCOLUMN('0NormaCoreSsl0000034',$,'Колонна-Lookup',$,$,#15,#33,$,.NOTDEFINED.);\n",
+    );
+    let bytes = ifc.as_bytes();
+    let rel = scan_ifc_relations(bytes)?;
+
+    // Строим `ColumnarEntityIndex` напрямую из отсканированных срезов.
+    let mut rows: Vec<(u32, u32, u32)> = rel
+        .entity_spans
+        .iter()
+        .map(|(&id, &(s, e))| Ok((id, u32::try_from(s)?, u32::try_from(e.saturating_sub(s))?)))
+        .collect::<TestResult<_>>()?;
+    rows.sort_unstable_by_key(|r| r.0);
+    let (mut ids, mut starts, mut lengths) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, s, l) in rows {
+        ids.push(id);
+        starts.push(s);
+        lengths.push(l);
+    }
+    let col = Arc::new(
+        ColumnarEntityIndex::from_owned_columns(ids, starts, lengths)
+            .map_err(|e| fail(format!("ошибка ColumnarEntityIndex: {e}")))?,
+    );
+
+    // 1. Вызов через `&ColumnarEntityIndex`, `&Arc<ColumnarEntityIndex>` и `&dyn StepSpanLookup`.
+    let sub_ref = extract_minimal_step_subgraph(bytes, 34, rel.project_id, col.as_ref(), 65_536)?;
+    let sub_arc = extract_minimal_step_subgraph(bytes, 34, rel.project_id, &col, 65_536)?;
+    let dyn_lookup: &dyn StepSpanLookup = col.as_ref();
+    let sub_dyn = extract_minimal_step_subgraph(bytes, 34, rel.project_id, dyn_lookup, 65_536)?;
+    assert_eq!(sub_ref.as_ref(), sub_arc.as_ref());
+    assert_eq!(sub_ref.as_ref(), sub_dyn.as_ref());
+    let text = std::str::from_utf8(sub_ref.as_ref())?;
+    assert!(text.contains("#34=IFCCOLUMN("));
+
+    // 2. Проверка неидемпотентной реализации `FlakyLookup` без паники и повторного вызова `span_of`.
+    let flaky = FlakyLookup {
+        inner: col.as_ref(),
+        seen_root: Cell::new(false),
+    };
+    let sub_flaky = extract_minimal_step_subgraph(bytes, 34, rel.project_id, &flaky, 65_536)?;
+    assert_eq!(sub_flaky.as_ref(), sub_ref.as_ref());
+
+    // 3. Отсутствующий `root_product_id` возвращает `Err(InvalidGeometry)` без паники.
+    let missing = extract_minimal_step_subgraph(bytes, 999_999, rel.project_id, &col, 65_536);
+    assert!(matches!(missing, Err(GeoError::InvalidGeometry(_))));
+    Ok(())
+}
+
+/// Проверяет: (а) `' Body-FallBack '` с пробелами вокруг идентификатора учитывается в кривизне;
+/// (б) пустое не-body представление `'Axis'` (`Items = ()`) + криволинейный `'Body-FallBack'`
+/// (когда `item_ids.is_empty()` и `can_tier_a == true`) также обходит `fallback_ids`.
+#[test]
+fn trimmed_body_fallback_and_empty_preferred_tier_preserve_curvature() -> TestResult {
+    let expected_chord = circle_chord_error(0.5, 36);
+
+    // (а) Пустой `Body` + `' Body-FallBack '` с пробелами.
+    let trimmed_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#50=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
+         #51=IFCTRIANGULATEDFACESET(#50,$,$,(),$);\n\
+         #52=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#51));\n\
+         #53=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.5);\n\
+         #54=IFCEXTRUDEDAREASOLID(#53,$,#7,3.);\n\
+         #55=IFCSHAPEREPRESENTATION(#6,' Body-FallBack ','SweptSolid',(#54));\n\
+         #56=IFCPRODUCTDEFINITIONSHAPE($,$,(#52,#55));\n\
+         #60=IFCCOLUMN('0NormaCoreTrm0000060',$,'Колонна-ПробелыFallback',$,$,#15,#56,$,.NOTDEFINED.);\n\
+         #61=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreTrm0000061',$,$,$,(#60),#16);\n",
+    );
+    let trimmed_res =
+        run_analytic_extract_for_step(trimmed_ifc.as_bytes(), 60, false, true, 65_536)?;
+    assert_eq!(trimmed_res.tier_a_parts.len(), 0);
+    assert!(
+        trimmed_res.chord_error_m >= expected_chord - 1e-12,
+        "пробелы вокруг ' Body-FallBack ' не должны терять кривизну: {}",
+        trimmed_res.chord_error_m
+    );
+
+    // (б) `IfcStructuralCurveMember` с пустым `Body` + пустым не-body `Preferred` (`IfcTopologyRepresentation`)
+    // и резервным `'Body-FallBack'` (цилиндр `r = 0.5 м`): `item_ids` пуст и `can_tier_a == true`,
+    // но `fallback_ids` обязан обходиться!
+    let empty_preferred_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#51=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',());\n\
+         #52=IFCTOPOLOGYREPRESENTATION(#6,'Reference','Edge',());\n\
+         #53=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.5);\n\
+         #54=IFCEXTRUDEDAREASOLID(#53,$,#7,3.);\n\
+         #55=IFCSHAPEREPRESENTATION(#6,'Body-FallBack','SweptSolid',(#54));\n\
+         #56=IFCPRODUCTDEFINITIONSHAPE($,$,(#51,#52,#55));\n\
+         #60=IFCSTRUCTURALCURVEMEMBER('0NormaCoreEpr0000060',$,'Стержень-ПустойRef',$,$,#15,#56,.RIGID_JOINED_MEMBER.,#7);\n",
+    );
+    let empty_pref_res =
+        run_analytic_extract_for_step(empty_preferred_ifc.as_bytes(), 60, false, true, 65_536)?;
+    assert_eq!(empty_pref_res.tier_a_parts.len(), 0);
+    assert!(
+        empty_pref_res.chord_error_m >= expected_chord - 1e-12,
+        "пустой не-body Preferred + Body-FallBack обязан обходить fallback_ids: {}",
+        empty_pref_res.chord_error_m
+    );
+    assert!(matches!(
+        empty_pref_res.refine_source,
+        Some(AnalyticRefineSource::RawBrepStep { .. })
+    ));
+    Ok(())
+}
+
+/// Проверяет компенсацию порога `1e-3` `ifc-lite 41.1` и аддитивное сложение `prof_err + tilt_err`:
+/// (а) наклонная полая труба `IfcCircleHollowProfileDef` (`R = 0.05 м`, `Depth = 20 м`, `axis = (0.0009, 0, 1)`);
+/// (б) наклонный цилиндр `IfcCircleProfileDef` (`R = 0.5 м`, `Depth = 20 м`, `axis = (0.0005, 0, 1)`).
+#[test]
+fn tilted_hollow_and_circular_extrusions_sum_profile_and_tilt_errors() -> TestResult {
+    // (а) Полая труба: сагитта 0.19 мм + сдвиг верха 18.0 мм -> `chord_error_m >= 18.1 мм`.
+    let hollow_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCDIRECTION((0.0009,0.,1.));\n\
+         #31=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.05,0.005);\n\
+         #32=IFCEXTRUDEDAREASOLID(#31,$,#30,20.);\n\
+         #33=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#32));\n\
+         #34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));\n\
+         #35=IFCPIPESEGMENT('0NormaCoreHlw0000035',$,'Труба-ПолаяНаклон',$,$,#15,#34,$,.NOTDEFINED.);\n\
+         #36=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreHlw0000036',$,$,$,(#35),#16);\n",
+    );
+    let hollow_prof = circle_chord_error(0.05, 36);
+    let hollow_res = run_analytic_extract_for_step(hollow_ifc.as_bytes(), 35, false, true, 65_536)?;
+    assert_eq!(hollow_res.tier_a_parts.len(), 0);
+    assert!(
+        hollow_res.chord_error_m >= hollow_prof + 0.017_99,
+        "полая наклонная труба обязана суммировать сагитту ({hollow_prof}) и сдвиг 18 мм, получено {}",
+        hollow_res.chord_error_m
+    );
+    assert!(matches!(
+        hollow_res.refine_source,
+        Some(AnalyticRefineSource::RawBrepStep { .. })
+    ));
+
+    // (б) Полный круглый цилиндр: сагитта `circle_chord_error(0.5, 36) ≈ 1.9 мм` + сдвиг 10.0 мм.
+    let circle_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCDIRECTION((0.0005,0.,1.));\n\
+         #31=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.5);\n\
+         #32=IFCEXTRUDEDAREASOLID(#31,$,#30,20.);\n\
+         #33=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#32));\n\
+         #34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));\n\
+         #35=IFCCOLUMN('0NormaCoreClr0000035',$,'Колонна-КругНаклон',$,$,#15,#34,$,.NOTDEFINED.);\n\
+         #36=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreClr0000036',$,$,$,(#35),#16);\n",
+    );
+    let circle_prof = circle_chord_error(0.5, 36);
+    let circle_res = run_analytic_extract_for_step(circle_ifc.as_bytes(), 35, false, true, 65_536)?;
+    assert_eq!(circle_res.tier_a_parts.len(), 0);
+    assert!(
+        circle_res.chord_error_m >= circle_prof + 0.009_99,
+        "круглый наклонный цилиндр обязан суммировать сагитту ({circle_prof}) и сдвиг 10 мм, получено {}",
+        circle_res.chord_error_m
+    );
+    Ok(())
+}
+
+/// Проверяет: (а) продукт с > `MAX_REPS_PER_PRODUCT` представлений переводится в `Failed` с инкрементом
+/// `budget_refusal_events >= 1`; (б) `generate_mega_bim_federation(1, u32::MAX, 1, ...)` мгновенно
+/// отклоняется с `BudgetExceeded` до аллокации вектора этажей.
+#[test]
+fn oversized_reps_counts_budget_refusal_and_mega_bim_rejects_excess_storeys() -> TestResult {
+    let mut reps = String::from(
+        "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,3.);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n",
+    );
+    let mut rep_refs = String::new();
+    for i in 0..70u32 {
+        if i > 0 {
+            rep_refs.push(',');
+        }
+        rep_refs.push_str("#32");
+    }
+    let _ = write!(
+        reps,
+        "#33=IFCPRODUCTDEFINITIONSHAPE($,$,({rep_refs}));\n\
+         #34=IFCCOLUMN('0NormaCoreRep0000034',$,'Колонна-70Reps',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #35=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreRep0000035',$,$,$,(#34),#16);\n"
+    );
+    let ifc = build_minimal_ifc(DEFAULT_METRE_UNITS, &reps);
+    let meta = make_shard_meta(
+        "AR_ManyReps",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle =
+        ingest_single_bundle(ifc.as_bytes(), DVec3::ZERO, &meta, &IngestConfig::default())?;
+    let col = find_entry_by_step(&bundle.tlas, 34)?;
+    assert_eq!(col.quality, GeometryQuality::Failed);
+    assert!(
+        bundle.output.diagnostics.budget_refusal_events >= 1,
+        "Err(BudgetExceeded) из try_extract_tier_a_and_meta обязан инкрементировать budget_refusal_events"
+    );
+
+    // Отказ до аллокации ~16 ГБ `storey_ids` при `storeys = u32::MAX`.
+    let mega_out =
+        generate_mega_bim_federation(1, u32::MAX, 1, MemoryBudget::default_workstation());
+    assert!(matches!(mega_out, Err(GeoError::BudgetExceeded(_))));
+    Ok(())
+}

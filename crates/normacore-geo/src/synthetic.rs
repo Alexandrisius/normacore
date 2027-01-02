@@ -15,7 +15,7 @@ use crate::{
     primitives::{Aabb3, AnalyticPrimitive as Ap},
     tlas::TlasTable,
     topology::PortTopology,
-    types::{BlasId, GeoElementKind as K, GeoError, MemoryBudget, StoreyId, SystemId},
+    types::{BlasId, GeoElementKind as K, GeoError, MAX_STOREYS, MemoryBudget, StoreyId, SystemId},
 };
 
 /// Ширина секции ЖК (`30 м`), высота этажа (`3 м`) и число вертикальных стояков на ячейку.
@@ -442,6 +442,9 @@ pub fn generate_mega_bim_federation(
 ) -> Result<(TlasTable, BlasStore, PortTopology), GeoError> {
     if sections == 0 || storeys == 0 || elements_per_cell == 0 {
         return Err(GeoError::InvalidGeometry("размеры должны быть > 0"));
+    }
+    if !matches!(usize::try_from(storeys), Ok(n) if n <= MAX_STOREYS) {
+        return Err(GeoError::BudgetExceeded("число этажей > MAX_STOREYS"));
     }
     let cells = sections.checked_mul(storeys);
     let total = cells.and_then(|c| c.checked_mul(elements_per_cell));
