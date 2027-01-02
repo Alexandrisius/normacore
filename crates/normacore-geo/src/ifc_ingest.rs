@@ -14,11 +14,11 @@ use crate::ifc_geometry_utils::{
     maybe_push_tier_b_endpoints,
 };
 use crate::ifc_ingest_helpers::{
-    AggregateResolveState, CsgBudgetGuard, allocate_entity_maps, build_shard_storeys,
-    ingest_mesh_to_part, max_mesh_local_diag, resolve_aggregates_bottom_up, resolve_entity_pose,
-    storey_for_z_slice, union_parts_aabb,
+    AggregateResolveState, CsgBudgetGuard, allocate_entity_maps, build_columnar_entity_index,
+    build_shard_storeys, ingest_mesh_to_part, max_mesh_local_diag, resolve_aggregates_bottom_up,
+    resolve_entity_pose, storey_for_z_slice, union_parts_aabb,
 };
-use crate::ifc_relations::scan_ifc_relations;
+use crate::ifc_relations::{StepSpanLookup, scan_ifc_relations};
 use crate::ingest_types::{
     DoorFillingLink, IngestConfig, IngestDiagnostics, ShardIngestOutput, ShardMeta,
     SpaceBoundaryLink,
@@ -26,7 +26,7 @@ use crate::ingest_types::{
 use crate::model::{AnalyticRefineSource, TlasEntry};
 use crate::primitives::Aabb3;
 use crate::types::{GeoError, compute_shard_rtc};
-use ifc_lite_core::{AttributeValue, EntityDecoder, EntityIndex};
+use ifc_lite_core::{AttributeValue, EntityDecoder};
 use ifc_lite_geometry::resource::{ExecutionAccount, ExecutionPolicy, ResourceLimits};
 use ifc_lite_geometry::{GeometryRouter, Mesh, RouterConfig, TessellationQuality, kernel};
 use normacore_core::{
@@ -34,7 +34,6 @@ use normacore_core::{
 };
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 use twox_hash::XxHash3_64;
 
@@ -89,10 +88,10 @@ pub fn ingest_ifc_shard(
     if rel.product_ids.len() > c.max_shard_parts {
         return Err(E::BudgetExceeded("число продуктов > max_shard_parts"));
     }
-    let idx_arc: Arc<EntityIndex> = Arc::new(rel.entity_spans.drain().collect());
-    rel.entity_spans.shrink_to_fit();
+    let idx_arc =
+        build_columnar_entity_index(std::mem::take(&mut rel.entity_spans), content.len())?;
     let mut decoder =
-        EntityDecoder::with_arc_index(content, Arc::clone(&idx_arc)).with_strict_reals();
+        EntityDecoder::with_arc_columnar_index(content, Arc::clone(&idx_arc)).with_strict_reals();
     // Read-only роутер шарда: проверяет единицы длины и разрешает позы/аналитику без тесселяции.
     let base_router = GeometryRouter::with_units(&content, &mut decoder);
     let unit_scale = base_router.unit_scale();
@@ -149,8 +148,8 @@ pub fn ingest_ifc_shard(
             continue;
         };
         let entry_idx = entries.len();
-        let &(start, end) = idx_arc
-            .get(&step_id)
+        let (start, end) = idx_arc
+            .lookup(step_id)
             .ok_or(E::InvalidGeometry("нет STEP-среза"))?;
         let entity = decoder
             .decode_at_uncached(start, end)
@@ -432,7 +431,8 @@ fn run_mesh_scope(
         let meshes = account.scope(|| router.process_element_with_voids_parts(ent, dec, &sv));
         let mem_stopped = account.check().is_err();
         let pf = router.finish_product_failures();
-        let csg_failed = !pf.is_ok_and(|res| res.records.is_empty() && res.items.is_empty());
+        let csg_failed = !pf.is_ok_and(|res| res.records.is_empty() && res.items.is_empty())
+            || !router.take_csg_failures().is_empty();
         let (bt, _) = router.take_budget_refusal_report();
         let budget_total = bt.saturating_add(u64::from(mem_stopped));
         let (host_diag, no_ops) = router.take_host_opening_report();
@@ -454,11 +454,11 @@ fn run_mesh_scope(
 }
 /// Вычисляет максимальную ошибку хорды и флаг неограниченной кривизны среди проёмов элемента.
 /// Любая ошибка декодирования/валидации проёма (`*` в слотах 5/6, `BudgetExceeded`) пробрасывается Fail-Closed.
-fn max_voids_chord_error<S: BuildHasher>(
+fn max_voids_chord_error<L: StepSpanLookup + ?Sized>(
     void_ids: &[u32],
     decoder: &mut EntityDecoder,
     base_router: &GeometryRouter,
-    base_ctx: &AnalyticExtractContext<'_, S>,
+    base_ctx: &AnalyticExtractContext<'_, L>,
 ) -> Result<(f64, bool), GeoError> {
     let ctx = AnalyticExtractContext {
         has_voids: false,

@@ -12,7 +12,7 @@ use crate::types::{
 };
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use glamx::DPose3;
-use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityIndex, IfcType};
+use ifc_lite_core::{AttributeValue, ColumnarEntityIndex, DecodedEntity, EntityDecoder, IfcType};
 use ifc_lite_geometry::{GeometryRouter, Mesh, kernel};
 use normacore_core::{EntityId, GeometryQuality};
 use std::cell::Cell;
@@ -249,13 +249,51 @@ pub(crate) struct AggregateResolveState<'a> {
     /// Предельное суммарное число частей `TlasPart` в шарде.
     pub(crate) max_shard_parts: usize,
 }
+/// Строит компактный `ColumnarEntityIndex` (12 Б/сущность, без `FxHashMap`/`HashDoS`) из
+/// `SipHash`-карты срезов, потребляя её до сортировки и уменьшая пиковую RAM на мега-BIM.
+pub(crate) fn build_columnar_entity_index(
+    spans: HashMap<u32, (usize, usize)>,
+    content_len: usize,
+) -> Result<Arc<ColumnarEntityIndex>, GeoError> {
+    use GeoError as E;
+    if u32::try_from(content_len).is_err() {
+        return Err(E::BudgetExceeded(
+            "размер IFC превышает 4 ГБ для ColumnarEntityIndex",
+        ));
+    }
+    let bad = || E::InvalidGeometry("некорректный байтовый срез STEP-сущности");
+    let mut rows: Vec<(u32, u32, u32)> = Vec::with_capacity(spans.len());
+    for (id, (start, end)) in spans {
+        let len = end.checked_sub(start).ok_or_else(bad)?;
+        let (s32, l32) = (
+            u32::try_from(start).map_err(|_| bad())?,
+            u32::try_from(len).map_err(|_| bad())?,
+        );
+        rows.push((id, s32, l32));
+    }
+    rows.sort_unstable_by_key(|r| r.0);
+    let n = rows.len();
+    let (mut ids, mut starts, mut lengths) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for (id, start, len) in rows {
+        ids.push(id);
+        starts.push(start);
+        lengths.push(len);
+    }
+    ColumnarEntityIndex::from_owned_columns(ids, starts, lengths)
+        .map(Arc::new)
+        .map_err(|_| bad())
+}
 /// Проверяет, несёт ли неиндексированный узел `IfcRelAggregates` или его поддерево геометрию
 /// либо индексированных потомков (Fail-Closed защита от потери геометрии через `IfcVirtualElement`).
 fn unindexed_subtree_has_geometry(
     root: u32,
     rel: &IfcRelationsIndex,
     s2i: &HashMap<u32, usize>,
-    spans: &EntityIndex,
+    spans: &ColumnarEntityIndex,
     dec: &mut EntityDecoder,
 ) -> bool {
     let mut stack = vec![root];
@@ -263,7 +301,7 @@ fn unindexed_subtree_has_geometry(
         if step != root && s2i.contains_key(&step) {
             return true;
         }
-        let has_own = spans.get(&step).is_none_or(|&(s, e)| {
+        let has_own = spans.lookup(step).is_none_or(|(s, e)| {
             dec.decode_at_uncached(s, e).map_or(true, |ent| {
                 ent.ifc_type.is_subtype_of(IfcType::IfcProduct)
                     && ent
@@ -283,7 +321,7 @@ fn unindexed_subtree_has_geometry(
 /// при `any_failed` обновляет `aabb`/этаж, но оставляет `part_count = 0` без копирования частей.
 pub(crate) fn resolve_aggregates_bottom_up(
     relations: &IfcRelationsIndex,
-    spans: &EntityIndex,
+    spans: &ColumnarEntityIndex,
     s2i: &HashMap<u32, usize>,
     sorted_storeys: &[(f64, StoreyId)],
     decoder: &mut EntityDecoder,
@@ -393,7 +431,7 @@ pub(crate) fn allocate_entity_maps(
 /// Строит локальную таблицу этажей шарда и карту `storey_step_id -> StoreyId` (Fail-Closed).
 pub(crate) fn build_shard_storeys(
     relations: &IfcRelationsIndex,
-    spans: &EntityIndex,
+    spans: &ColumnarEntityIndex,
     decoder: &mut EntityDecoder,
     router: &GeometryRouter,
     unit_scale: f64,
@@ -408,7 +446,7 @@ pub(crate) fn build_shard_storeys(
     let (mut out, mut map) = (Vec::with_capacity(n), HashMap::with_capacity(n));
     for (idx, (step_id, name, raw_elev)) in relations.storeys.iter().enumerate() {
         let _ = decoder.take_refused_record_ids();
-        let &(s, e) = spans.get(step_id).ok_or_else(bad)?;
+        let (s, e) = spans.lookup(*step_id).ok_or_else(bad)?;
         let ent = decoder.decode_at_uncached(s, e).map_err(|_| bad())?;
         // При явном `ObjectPlacement` (`#5`, включая `*`/не-ссылку) откат к `Elevation` запрещён.
         if matches!(ent.get(5), Some(AttributeValue::Derived)) {

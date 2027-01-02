@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityScanner, IfcType};
 
-pub use crate::ifc_step_subgraph::extract_minimal_step_subgraph;
+pub use crate::ifc_step_subgraph::{StepSpanLookup, extract_minimal_step_subgraph};
 use crate::types::{GeoElementKind, GeoError, SystemId};
 
 /// Максимально допустимая глубина дерева агрегации `IfcRelAggregates` (защита от `DoS`).

@@ -4,10 +4,29 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use ifc_lite_core::declared_schema_bounded;
 use ifc_lite_core::step_encoding::step_string_literal_end;
+use ifc_lite_core::{ColumnarEntityIndex, declared_schema_bounded};
 
 use crate::types::GeoError;
+
+/// Абстракция поиска байтового среза `(start, end)` `STEP`-сущности по `#id`.
+/// Поддерживает `HashMap` (`SipHash`) и компактный `ColumnarEntityIndex` без `FxHashMap`/`HashDoS`.
+pub trait StepSpanLookup {
+    /// Возвращает байтовый срез `(start, end)` для `step_id`, если сущность присутствует.
+    fn span_of(&self, step_id: u32) -> Option<(usize, usize)>;
+}
+
+impl<S: BuildHasher> StepSpanLookup for HashMap<u32, (usize, usize), S> {
+    fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
+        self.get(&step_id).copied()
+    }
+}
+
+impl StepSpanLookup for ColumnarEntityIndex {
+    fn span_of(&self, step_id: u32) -> Option<(usize, usize)> {
+        self.lookup(step_id)
+    }
+}
 
 /// Верхняя граница сканирования секции `HEADER` при определении `FILE_SCHEMA` (8 КБ).
 const MAX_HEADER_SCAN_BYTES: usize = 8 * 1024;
@@ -29,11 +48,11 @@ const STEP_HEADER_SUFFIX: &[u8] = b"'));\nENDSEC;\nDATA;\n";
 const STEP_FOOTER: &[u8] = b"ENDSEC;\nEND-ISO-10303-21;\n";
 
 /// Состояние `BFS`-обхода при сборке минимального `STEP`-подграфа с контролем бюджета.
-struct SubgraphBfs<'a, S> {
+struct SubgraphBfs<'a, L: StepSpanLookup + ?Sized> {
     /// Исходные байты `IFC`-файла.
     content: &'a [u8],
-    /// Карта байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
-    spans: &'a HashMap<u32, (usize, usize), S>,
+    /// Источник байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
+    spans: &'a L,
     /// Множество уже включённых в подграф `STEP`-идентификаторов.
     visited: HashSet<u32>,
     /// Очередь обхода транзитивных `#id`-ссылок.
@@ -44,10 +63,10 @@ struct SubgraphBfs<'a, S> {
     max_bytes: usize,
 }
 
-impl<S: BuildHasher> SubgraphBfs<'_, S> {
+impl<L: StepSpanLookup + ?Sized> SubgraphBfs<'_, L> {
     /// Добавляет `STEP`-сущность в очередь `BFS` с проверкой границ среза и лимита `max_bytes`.
     fn push_step_ref(&mut self, step_id: u32) -> Result<(), GeoError> {
-        let Some(&(start, end)) = self.spans.get(&step_id) else {
+        let Some((start, end)) = self.spans.span_of(step_id) else {
             return Ok(());
         };
         if start > end || end > self.content.len() {
@@ -122,14 +141,14 @@ fn visit_step_refs(
 
 /// Извлекает минимальный валидный `ISO-10303-21` `STEP`-подграф для продукта `root_product_id`
 /// и контекста `project_id` с жёстким контролем бюджета `max_bytes`.
-pub fn extract_minimal_step_subgraph<S: BuildHasher>(
+pub fn extract_minimal_step_subgraph<L: StepSpanLookup + ?Sized>(
     content: &[u8],
     root_product_id: u32,
     project_id: Option<u32>,
-    spans: &HashMap<u32, (usize, usize), S>,
+    spans: &L,
     max_bytes: usize,
 ) -> Result<Arc<[u8]>, GeoError> {
-    if !spans.contains_key(&root_product_id) {
+    if spans.span_of(root_product_id).is_none() {
         return Err(GeoError::InvalidGeometry(
             "root_product_id отсутствует в spans",
         ));
@@ -157,7 +176,7 @@ pub fn extract_minimal_step_subgraph<S: BuildHasher>(
         bfs.push_step_ref(seed)?;
     }
     while let Some(cur_id) = bfs.queue.pop_front() {
-        if let Some(&(start, end)) = spans.get(&cur_id) {
+        if let Some((start, end)) = spans.span_of(cur_id) {
             visit_step_refs(&content[start..end], |ref_id| bfs.push_step_ref(ref_id))?;
         }
     }
@@ -168,7 +187,7 @@ pub fn extract_minimal_step_subgraph<S: BuildHasher>(
     out.extend_from_slice(schema.as_bytes());
     out.extend_from_slice(STEP_HEADER_SUFFIX);
     for id in ids {
-        if let Some(&(start, end)) = spans.get(&id) {
+        if let Some((start, end)) = spans.span_of(id) {
             out.extend_from_slice(content[start..end].trim_ascii_end());
             out.push(b'\n');
         }

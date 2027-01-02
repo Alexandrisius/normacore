@@ -1,9 +1,8 @@
 //! Извлечение аналитических примитивов Tier A (`Cylinder`/`Cuboid`), расчёт верхней границы
 //! ошибки хорды `chord_error_m` и захват источников локального уточнения Tier C (`IFC`).
 
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::HashMap;
 use std::f64::consts::TAU;
-use std::hash::BuildHasher;
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use glamx::DPose3;
@@ -18,7 +17,7 @@ use crate::ifc_geometry_utils::{
     ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, collect_product_rep_items,
     fallback_radius, linear_scale, rect_cuboid, rigid_rot,
 };
-use crate::ifc_relations::extract_minimal_step_subgraph as extract_step;
+use crate::ifc_relations::{StepSpanLookup, extract_minimal_step_subgraph as extract_step};
 use crate::model::{AnalyticRefineSource as Refine, TlasPart, TlasPartKind};
 use crate::primitives::AnalyticPrimitive as Prim;
 use crate::types::{GeoError, MAX_STEP_SUBGRAPH_BYTES as STEP_LIM, is_valid_pose};
@@ -52,7 +51,7 @@ pub struct AnalyticExtractResult {
 
 /// Контекст шарда для извлечения Tier A, оценки `chord_error_m` и захвата Tier C.
 #[derive(Debug)]
-pub struct AnalyticExtractContext<'a, S = RandomState> {
+pub struct AnalyticExtractContext<'a, L: StepSpanLookup + ?Sized = HashMap<u32, (usize, usize)>> {
     /// Наличие проёмов (`IfcRelVoidsElement`) у элемента — запрещает Tier A и Tier C без вырезов.
     pub has_voids: bool,
     /// Единый `RTC`-сдвиг шарда в координатах федерации (`f64`, метры).
@@ -67,13 +66,13 @@ pub struct AnalyticExtractContext<'a, S = RandomState> {
     pub content: &'a [u8],
     /// `STEP` `#id` корневого `IfcProject` (если присутствует в файле).
     pub project_id: Option<u32>,
-    /// Карта байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
-    pub spans: &'a HashMap<u32, (usize, usize), S>,
+    /// Источник байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
+    pub spans: &'a L,
 }
 
-// Реализуем `Copy`/`Clone` вручную без ограничения `S: Copy`/`S: Clone` (ссылка `&HashMap` всегда `Copy`).
-impl<S> Copy for AnalyticExtractContext<'_, S> {}
-impl<S> Clone for AnalyticExtractContext<'_, S> {
+// Реализуем `Copy`/`Clone` вручную без ограничения `L: Copy`/`L: Clone` (ссылка `&L` всегда `Copy`).
+impl<L: StepSpanLookup + ?Sized> Copy for AnalyticExtractContext<'_, L> {}
+impl<L: StepSpanLookup + ?Sized> Clone for AnalyticExtractContext<'_, L> {
     fn clone(&self) -> Self {
         *self
     }
@@ -98,11 +97,11 @@ fn as_arc(seg: &Seg) -> Option<ArcSeg> {
 }
 
 /// Извлекает примитивы Tier A, ошибку хорды и источник Tier C для одного продукта `IFC`.
-pub fn try_extract_tier_a_and_meta<S: BuildHasher>(
+pub fn try_extract_tier_a_and_meta<L: StepSpanLookup + ?Sized>(
     product: &DecodedEntity,
     decoder: &mut EntityDecoder,
     router: &GeometryRouter,
-    ctx: &AnalyticExtractContext<'_, S>,
+    ctx: &AnalyticExtractContext<'_, L>,
 ) -> Result<AnalyticExtractResult, GeoError> {
     use GeoError as E;
     let s = router.unit_scale();
@@ -173,17 +172,17 @@ struct WalkState {
 }
 
 /// Состояние рекурсивного обхода геометрических `IfcRepresentationItem` одного продукта.
-struct AnalyticWalker<'a, 'd, S: BuildHasher> {
+struct AnalyticWalker<'a, 'd, L: StepSpanLookup + ?Sized> {
     decoder: &'a mut EntityDecoder<'d>, // декодер `IFC` для вложенных ссылок
     router: &'a GeometryRouter,         // роутер геометрии для матриц `IfcMappedItem`
-    ctx: &'a AnalyticExtractContext<'a, S>, // контекст шарда (`rtc`, лимиты, `spans`)
+    ctx: &'a AnalyticExtractContext<'a, L>, // контекст шарда (`rtc`, лимиты, `spans`)
     product_id: u32,                    // `STEP` `#id` обрабатываемого `IfcProduct`
     can_tier_a: bool,                   // допустимость полного перевода в Tier A
     st: WalkState,                      // счётчики защиты от `DoS`, циклов и смешивания Tier C
     out: AnalyticExtractResult,         // накапливаемый результат Tier A / Tier B / Tier C
 }
 
-impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
+impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
     /// Отключает Tier A и аналитический Tier C; при `hard` сбрасывает `B-Rep`, кривизну и `2 мм`.
     fn drop_refine(&mut self, hard: bool) {
         (self.can_tier_a, self.st.analytic_refine_blocked) = (false, true);
@@ -240,10 +239,10 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
             let big = self
                 .ctx
                 .spans
-                .get(&id)
-                .filter(|&&(s, e)| e.saturating_sub(s) > UNCACHED_STEP_SPAN_BYTES);
+                .span_of(id)
+                .filter(|&(s, e)| e.saturating_sub(s) > UNCACHED_STEP_SPAN_BYTES);
             let decoded = match big {
-                Some(&(s, e)) => self.decoder.decode_at_uncached(s, e),
+                Some((s, e)) => self.decoder.decode_at_uncached(s, e),
                 None => self.decoder.decode_by_id(id),
             };
             match decoded {
@@ -334,6 +333,7 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
     fn walk_mapped(&mut self, item: &DecodedEntity, mat: &DMat4, depth: usize) -> Option<()> {
         (!self.st.active_mapped_ids.contains(&item.id)).then_some(())?;
         let src = self.decoder.decode_by_id(item.get_ref(0)?).ok()?;
+        (src.ifc_type == IfcType::IfcRepresentationMap).then_some(())?;
         let (r, d) = (self.router, &mut *self.decoder);
         let m = r.resolve_scaled_mapped_item_transform(item, &src, d).ok()?;
         let mm = m.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
@@ -341,6 +341,7 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         let child = *mat * mm;
         child.is_finite().then_some(())?;
         let rep = self.decoder.decode_by_id(src.get_ref(1)?).ok()?;
+        (rep.ifc_type == IfcType::IfcShapeRepresentation).then_some(())?;
         let list = rep.get_list(3).filter(|l| !l.is_empty())?;
         if self.st.visited_nodes.saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
             self.st.visited_nodes = MAX_ANALYTIC_WALK_NODES.saturating_add(1);
@@ -382,8 +383,22 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         } else {
             self.capture_brep();
         }
-        let (prof, depth, axis) = (ext.profile.as_ref()?, ext.depth?, ext.axis_unit_vector?);
-        let (h, az) = (depth * scale, axis[2].abs());
+        let (depth, axis) = (ext.depth?, ext.axis_unit_vector?);
+        let (h, az, tilt) = (depth * scale, axis[2].abs(), axis[0].hypot(axis[1]));
+        // `ifc-lite 41.1` выпрямляет экструзии с `|ax|,|ay| < 1e-3` в вертикальные: учитываем сдвиг в `chord_error_m`.
+        if h > 0.0
+            && h.is_finite()
+            && axis[0].abs() < 1e-3
+            && axis[1].abs() < 1e-3
+            && (tilt > 1e-9 || tilt * h > 1e-6)
+        {
+            let err = linear_scale(mat)
+                .map(|ls| h * tilt.hypot((1.0 - az).abs()) * ls)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M);
+            self.out.chord_error_m = self.out.chord_error_m.max(err);
+        }
+        let prof = ext.profile.as_ref()?;
         let tr = |r: Option<[f64; 16]>| {
             let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
             m.w_axis = (m.w_axis.truncate() * scale).extend(m.w_axis.w);
@@ -392,15 +407,26 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         let total = *mat * tr(ext.position_matrix) * tr(prof.profile_position);
         let rot3 = rigid_rot(&total)?;
         let ok = ext.status == Complete && prof.status == Complete && prof.loops.len() == 1;
-        (ok && h > 0.0 && h.is_finite() && (az - 1.0).abs() <= 1e-9).then_some(())?;
+        // Проверяем поперечную компоненту `sin θ = hypot(ax, ay)` и линейный уход верха `<= 0.001 мм`.
+        (ok && h > 0.0
+            && h.is_finite()
+            && (az - 1.0).abs() <= 1e-6
+            && tilt <= 1e-9
+            && tilt * h <= 1e-6)
+            .then_some(())?;
         let (sign, segs) = (axis[2].signum(), &prof.loops[0].segments);
         let Some(a) = segs.first().filter(|_| segs.len() == 1).and_then(as_arc) else {
             let (prim, pose) = rect_cuboid(segs, (scale, h, sign), &total, &rot3)?;
             return self.push_part(prim, pose);
         };
-        let (swa, nz, r_m) = (a.5.abs(), a.1[2].abs(), a.3 * scale);
+        let (swa, nz, r_m, n_tilt) = (a.5.abs(), a.1[2].abs(), a.3 * scale, a.1[0].hypot(a.1[1]));
         let ok_r = a.3 > 0.0 && r_m > 0.0 && r_m.is_finite() && a.5.is_finite();
-        (ok_r && (swa - TAU).abs() <= 1e-4 && (nz - 1.0).abs() <= 1e-6).then_some(())?;
+        (ok_r
+            && (swa - TAU).abs() <= 1e-4
+            && (nz - 1.0).abs() <= 1e-6
+            && n_tilt <= 1e-7
+            && n_tilt * r_m <= 1e-6)
+            .then_some(())?;
         let (c_loc, q0) = (DVec3::from_array(a.0) * scale, DQuat::from_mat3(&rot3));
         let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * h));
         let cq = (q0 * DQuat::from_rotation_arc(DVec3::Y, DVec3::Z)).normalize();

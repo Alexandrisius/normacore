@@ -7156,3 +7156,163 @@ fn unindexed_virtual_element_subtree_in_aggregates_fails_parent_closed() -> Test
     assert_eq!(bundle.tlas.parts_of(root_a), []);
     Ok(())
 }
+
+/// Проверяет устойчивость инжеста к `HashDoS` по разрежённым `STEP #id = m * 65536`:
+/// `ColumnarEntityIndex` исключает деградацию `FxHashMap` в `O(N^2)` и сохраняет точный инжест.
+#[test]
+fn anti_hashdos_sparse_step_ids_multiple_of_65536_ingests_linearly() -> TestResult {
+    let mut body = String::with_capacity(128 * 1024);
+    for m in 1u32..=2_048 {
+        let step_id = m * 65_536;
+        let _ = writeln!(body, "#{step_id}=IFCCARTESIANPOINT((0.,0.,0.));");
+    }
+    let prof_id = 2_049u32 * 65_536;
+    let solid_id = 2_050u32 * 65_536;
+    let rep_id = 2_051u32 * 65_536;
+    let shape_id = 2_052u32 * 65_536;
+    let col_id = 2_053u32 * 65_536;
+    let contain_id = 2_054u32 * 65_536;
+    let _ = write!(
+        body,
+        "#{prof_id}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #{solid_id}=IFCEXTRUDEDAREASOLID(#{prof_id},$,#7,3.);\n\
+         #{rep_id}=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#{solid_id}));\n\
+         #{shape_id}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep_id}));\n\
+         #{col_id}=IFCCOLUMN('0NormaCoreHds0000001',$,'Колонна-SparseID',$,$,#15,#{shape_id},$,.NOTDEFINED.);\n\
+         #{contain_id}=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreHds0000002',$,$,$,(#{col_id}),#16);\n"
+    );
+    let ifc_text = build_minimal_ifc(DEFAULT_METRE_UNITS, &body);
+    let meta = make_shard_meta(
+        "AR_SparseIds",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.tier_a_count, 1);
+    let col = find_entry_by_step(&bundle.tlas, col_id)?;
+    assert_eq!(col.quality, GeometryQuality::Exact);
+    assert_eq!(col.part_count, 1);
+    Ok(())
+}
+
+/// Проверяет: (а) высокая слегка наклонная экструзия (`ExtrudedDirection = (4e-5, 0, 1)`, `Depth = 50 м`,
+/// боковой сдвиг верха 2 мм ниже порога `1e-3` в `ifc-lite 41.1`) отклоняется из Tier A и получает
+/// честную `chord_error_m >= 1.99 мм` + `RawBrepStep` в Tier B;
+/// (б) экструзия с наклоном `2e-3` (выше порога `ifc-lite`) даёт реальный сдвиг AABB `>= 0.09 м`;
+/// (в) `IfcMappedItem` со ссылкой на не-`IfcRepresentationMap` не проходит в Tier A.
+#[test]
+fn slightly_tilted_tall_extrusion_and_bad_mapped_item_type_skip_tier_a() -> TestResult {
+    // (а) Наклон `4e-5 рад` на высоте 50 м даёт `|az - 1| ≈ 8e-10 <= 1e-9`, сдвиг верха = 2.0 мм.
+    let tilted_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCDIRECTION((0.00004,0.,1.));\n\
+         #31=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #32=IFCEXTRUDEDAREASOLID(#31,$,#30,50.);\n\
+         #33=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#32));\n\
+         #34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));\n\
+         #35=IFCCOLUMN('0NormaCoreTlt0000035',$,'Колонна-Наклон50м',$,$,#15,#34,$,.NOTDEFINED.);\n\
+         #36=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreTlt0000036',$,$,$,(#35),#16);\n",
+    );
+    let tilted_analytic =
+        run_analytic_extract_for_step(tilted_ifc.as_bytes(), 35, false, true, 65_536)?;
+    assert!(
+        tilted_analytic.tier_a_parts.is_empty(),
+        "наклонная высокая экструзия (сдвиг верха 2 мм) обязана не попадать в Tier A"
+    );
+    assert!(
+        tilted_analytic.chord_error_m >= 1.99e-3,
+        "chord_error_m ({}) обязана перекрывать сдвиг 2 мм, схлопнутый ifc-lite 41.1",
+        tilted_analytic.chord_error_m
+    );
+    assert!(
+        matches!(
+            tilted_analytic.refine_source,
+            Some(AnalyticRefineSource::RawBrepStep { .. })
+        ),
+        "схлопнутая ifc-lite наклонная экструзия обязана сохранять RawBrepStep для Tier C"
+    );
+    let meta = make_shard_meta(
+        "AR_TiltedTall",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        tilted_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.tier_a_count, 0);
+    assert_eq!(bundle.output.diagnostics.tier_b_count, 1);
+    let col = find_entry_by_step(&bundle.tlas, 35)?;
+    assert_eq!(col.quality, GeometryQuality::Approximate);
+    let TlasPartKind::Mesh { chord_error_m, .. } = bundle.tlas.parts_of(col)[0].kind else {
+        return Err(fail("ожидалась часть Mesh для наклонной колонны"));
+    };
+    assert!(
+        chord_error_m >= 1.99e-3,
+        "chord_error_m в TLAS ({chord_error_m}) обязана перекрывать 2 мм сдвиг"
+    );
+
+    // (б) Наклон `2e-3 рад` на высоте 50 м (выше порога `1e-3` ifc-lite) -> реальный сдвиг ~0.10 м.
+    let shear_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCDIRECTION((0.002,0.,1.));\n\
+         #31=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #32=IFCEXTRUDEDAREASOLID(#31,$,#30,50.);\n\
+         #33=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#32));\n\
+         #34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));\n\
+         #35=IFCCOLUMN('0NormaCoreShr0000035',$,'Колонна-Сдвиг50м',$,$,#15,#34,$,.NOTDEFINED.);\n\
+         #36=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreShr0000036',$,$,$,(#35),#16);\n",
+    );
+    let shear_meta = make_shard_meta(
+        "AR_ShearTall",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let shear_bundle = ingest_single_bundle(
+        shear_ifc.as_bytes(),
+        DVec3::ZERO,
+        &shear_meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(shear_bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(shear_bundle.output.diagnostics.tier_a_count, 0);
+    let shear_col = find_entry_by_step(&shear_bundle.tlas, 35)?;
+    let x_span = shear_col.aabb.max().x - shear_col.aabb.min().x;
+    assert!(
+        x_span > 0.4 + 0.09,
+        "Tier B AABB наклонной колонны (2e-3 × 50 м) обязан отражать сдвиг ~0.1 м по X (получено {x_span})"
+    );
+
+    // (в) Битый `IfcMappedItem`, указывающий в слоте 0 на `IfcProductDefinitionShape` вместо `IfcRepresentationMap`.
+    let bad_mapped_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.5);\n\
+         #41=IFCEXTRUDEDAREASOLID(#40,$,#7,2.);\n\
+         #42=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#41));\n\
+         #43=IFCPRODUCTDEFINITIONSHAPE($,#42,());\n\
+         #44=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#4,1.,$);\n\
+         #45=IFCMAPPEDITEM(#43,#44);\n\
+         #46=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#45));\n\
+         #47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));\n\
+         #48=IFCCOLUMN('0NormaCoreBmi0000048',$,'Колонна-БитыйMapped',$,$,#15,#47,$,.NOTDEFINED.);\n\
+         #49=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreBmi0000049',$,$,$,(#48),#16);\n",
+    );
+    let bad_res = run_analytic_extract_for_step(bad_mapped_ifc.as_bytes(), 48, false, false, 0)?;
+    assert!(
+        bad_res.tier_a_parts.is_empty(),
+        "IfcMappedItem со ссылкой не на IfcRepresentationMap обязан отклоняться из Tier A"
+    );
+    Ok(())
+}

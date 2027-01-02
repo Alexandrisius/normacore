@@ -47,8 +47,8 @@ pub use ifc_analytic::{
 };
 pub use ifc_ingest::ingest_ifc_shard;
 pub use ifc_relations::{
-    IfcRelationsIndex, MAX_AGGREGATE_DEPTH, MAX_SHARD_STEP_ENTITIES, classify_geo_kind,
-    extract_minimal_step_subgraph, is_ingestible_product, scan_ifc_relations,
+    IfcRelationsIndex, MAX_AGGREGATE_DEPTH, MAX_SHARD_STEP_ENTITIES, StepSpanLookup,
+    classify_geo_kind, extract_minimal_step_subgraph, is_ingestible_product, scan_ifc_relations,
 };
 pub use ingest_types::{
     DoorFillingLink, IngestConfig, IngestDiagnostics, MacroEdge, MacroNode, PortEndpoint,
