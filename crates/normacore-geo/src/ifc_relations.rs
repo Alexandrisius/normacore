@@ -179,10 +179,9 @@ pub fn scan_ifc_relations(
         }
         if up == "IFCPROJECT" && index.project_id.is_none() {
             index.project_id = Some(id);
-        } else if matches!(
-            up,
-            "IFCSYSTEM" | "IFCDISTRIBUTIONSYSTEM" | "IFCBUILDINGSYSTEM"
-        ) {
+        } else if ty.is_subtype_of(IfcType::IfcSystem)
+            && !matches!(ty, IfcType::IfcZone | IfcType::IfcStructuralAnalysisModel)
+        {
             scratch.system_ids.insert(id);
         } else if up.starts_with("IFCRELSPACEBOUNDARY")
             || DECODED_RELS.split('|').any(|name| name == up)

@@ -108,6 +108,23 @@ pub(crate) fn ingest_mesh_to_part(
     })
 }
 
+/// Вычисляет наибольшую диагональ локального AABB среди непустых мешей продукта (`f64`).
+pub(crate) fn max_mesh_local_diag(meshes: &[Mesh]) -> f64 {
+    meshes
+        .iter()
+        .filter(|m| !m.positions.is_empty() && !m.indices.is_empty())
+        .fold(0.0_f64, |acc, m| {
+            let (mut min_p, mut max_p) =
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+            for &[x, y, z] in m.positions.as_chunks::<3>().0 {
+                let p = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+                (min_p, max_p) = (min_p.min(p), max_p.max(p));
+            }
+            let d = (max_p - min_p).length();
+            if d.is_finite() { acc.max(d) } else { acc }
+        })
+}
+
 /// Разбирает row-major матрицу `[f64; 16]` (`Mesh::local_to_world`) в жёсткую позу с вычетом `rtc`.
 fn row_major_to_rigid_pose(rm: &[f64; 16], rtc: DVec3) -> Option<DPose3> {
     let ok = rm.iter().all(|v| v.is_finite())
@@ -135,6 +152,8 @@ fn is_proper_orthonormal(m: &DMat3) -> bool {
 pub(crate) struct AggregateResolveState<'a> {
     /// Записи `TLAS` всех проиндексированных элементов шарда.
     pub(crate) entries: &'a mut [TlasEntry],
+    /// Флаги явного сбоя собственного `Representation` по индексу в `entries`.
+    pub(crate) own_rep_failed: &'a [bool],
     /// Плоский пул геометрических частей элементов шарда.
     pub(crate) parts: &'a mut Vec<TlasPart>,
     /// Разрежённая карта источников Tier C по локальному индексу части.
@@ -161,7 +180,8 @@ fn unindexed_child_has_geometry(
 }
 
 /// Пост-проход `IfcRelAggregates` снизу вверх: поднимает части, `refine_sources` и статус `Failed`.
-/// При `any_failed` обновляет `aabb`/этаж, но оставляет `part_count = 0` без копирования частей.
+/// Пропускает родителей с собственными частями или явным сбоем `Representation` (`own_rep_failed`);
+/// при `any_failed` обновляет `aabb`/этаж, но оставляет `part_count = 0` без копирования частей.
 pub(crate) fn resolve_aggregates_bottom_up(
     relations: &IfcRelationsIndex,
     step_to_entry_idx: &HashMap<u32, usize>,
@@ -176,7 +196,7 @@ pub(crate) fn resolve_aggregates_bottom_up(
         let Some(&p_idx) = step_to_entry_idx.get(&parent_step) else {
             continue;
         };
-        if state.entries[p_idx].part_count > 0 {
+        if state.entries[p_idx].part_count > 0 || state.own_rep_failed[p_idx] {
             continue;
         }
         let Some(children) = relations.aggregates.get(&parent_step) else {
@@ -196,10 +216,8 @@ pub(crate) fn resolve_aggregates_bottom_up(
             total_parts = total_parts.saturating_add(usize::from(c.part_count));
             if c.part_count > 0 {
                 let s = usize::try_from(c.part_offset).map_err(ovf)?;
-                let slice = state
-                    .parts
-                    .get(s..s.saturating_add(usize::from(c.part_count)));
-                for p in slice.into_iter().flatten() {
+                let end = s.saturating_add(usize::from(c.part_count));
+                for p in state.parts.get(s..end).into_iter().flatten() {
                     combined_aabb =
                         Some(combined_aabb.map_or(p.world_aabb, |a| a.union(&p.world_aabb)));
                 }
@@ -223,12 +241,8 @@ pub(crate) fn resolve_aggregates_bottom_up(
             continue;
         }
         let new_count = u16::try_from(total_parts).map_err(ovf)?;
-        if state
-            .parts
-            .len()
-            .checked_add(total_parts)
-            .is_none_or(|n| n > state.max_shard_parts)
-        {
+        let cap = state.parts.len().checked_add(total_parts);
+        if cap.is_none_or(|n| n > state.max_shard_parts) {
             return Err(GeoError::BudgetExceeded("превышен лимит max_shard_parts"));
         }
         let new_offset = u32::try_from(state.parts.len()).map_err(ovf)?;
@@ -282,10 +296,8 @@ fn push_endpoints(
     geom: (DVec3, DVec3, f64),
     out: &mut Vec<PortEndpoint>,
 ) {
-    let linear = matches!(
-        kind,
-        GeoElementKind::Pipe | GeoElementKind::Duct | GeoElementKind::CableTray
-    );
+    use GeoElementKind as K;
+    let linear = matches!(kind, K::Pipe | K::Duct | K::CableTray);
     let (c, ax, half) = geom;
     if !linear || sys.is_none() || half <= 1e-6 {
         return;
@@ -319,13 +331,8 @@ pub(crate) fn maybe_push_tier_a_endpoints(
         return;
     };
     let ax = (part.world_pose.rotation * local_ax).normalize_or_zero();
-    push_endpoints(
-        entity_id,
-        kind,
-        system_id,
-        (part.world_pose.translation, ax, half),
-        out,
-    );
+    let pos = part.world_pose.translation;
+    push_endpoints(entity_id, kind, system_id, (pos, ax, half), out);
 }
 
 /// Извлекает пару крайних торцов `PortEndpoint` по длинной оси `Aabb3` для инженерной трассы Tier B.
@@ -389,10 +396,11 @@ pub(crate) fn build_shard_storeys(
             return Err(GeoError::InvalidGeometry("неконечная отметка этажа IFC"));
         }
         let id = StoreyId(i32::try_from(idx).map_err(|_| GeoError::BudgetExceeded("StoreyId"))?);
+        let (name, elevation_m) = (name.clone(), elev_m);
         out.push(StoreyInfo {
             id,
-            name: name.clone(),
-            elevation_m: elev_m,
+            name,
+            elevation_m,
         });
         map.insert(*step_id, id);
     }

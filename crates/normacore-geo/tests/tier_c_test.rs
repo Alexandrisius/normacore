@@ -232,6 +232,47 @@ fn relative_path_from_dir(from: &Path, to: &Path) -> Result<Option<PathBuf>, Box
     }
 }
 
+/// Возвращает канонический путь существующего каталога без Windows-префикса `\\?\`,
+/// чтобы `%CD%` (`cmd.exe`) и `pwd` (`sh`) совпадали с путём, переданным в `Command::env`.
+fn canonical_dir_for_cli(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let canon = fs::canonicalize(dir)?;
+    #[cfg(windows)]
+    if let Some(stripped) = canon
+        .to_str()
+        .and_then(|raw| raw.strip_prefix(r"\\?\"))
+        .filter(|path| !path.starts_with("UNC\\"))
+    {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(canon)
+}
+
+/// Сравнивает два пути с учётом регистронезависимости файловой системы Windows.
+fn same_path_platform(lhs: &Path, rhs: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        match (lhs.to_str(), rhs.to_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => lhs == rhs,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        lhs == rhs
+    }
+}
+
+/// Извлекает значение поля `KEY=VALUE` из построчного лога stub-скрипта.
+fn extract_log_field<'a>(lines: &[&'a str], key: &str) -> Result<&'a str, Box<dyn Error>> {
+    let prefix = format!("{key}=");
+    for &line in lines {
+        if let Some(value) = line.strip_prefix(&prefix) {
+            return Ok(value);
+        }
+    }
+    Err(format!("в логе stub-скрипта отсутствует поле {key} (строки: {lines:?})").into())
+}
+
 /// Находит реально присутствующую в процессе не-whitelist переменную окружения (без `unsafe set_var`).
 fn find_non_whitelist_env_var() -> Result<String, Box<dyn Error>> {
     // Белый список всех платформ, чтобы гарантированно выбрать очищаемую переменную.
@@ -419,6 +460,14 @@ enum StubMode {
         /// Путь к эталонному `.obj`, копируемому на место выходного файла `%2`/`$2`.
         fixture_obj_path: PathBuf,
     },
+    /// Как `Success`, но дополнительно сохраняет в `temp_log_path` текущий рабочий каталог
+    /// (`CD`/`pwd`) и переменные временного каталога (`TEMP`/`TMP` на Windows, `TMPDIR` на Unix).
+    SuccessAndInspectTempEnv {
+        /// Путь к файлу, куда stub сохраняет рабочий каталог и переменные временного каталога.
+        temp_log_path: PathBuf,
+        /// Путь к эталонному `.obj`, копируемому на место выходного файла `%2`/`$2`.
+        fixture_obj_path: PathBuf,
+    },
     /// Завершается с заданным ненулевым кодом возврата.
     FailExit(u8),
     /// Бесконечно зависает (без дочерних процессов на Windows / `exec sleep 5` на Unix)
@@ -499,6 +548,22 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
                 "exit /b 0".to_string(),
             ]
         }
+        StubMode::SuccessAndInspectTempEnv {
+            temp_log_path,
+            fixture_obj_path,
+        } => {
+            let temp_log = format_cmd_path(temp_log_path)?;
+            let fixture = format_cmd_path(fixture_obj_path)?;
+            vec![
+                "@echo off".to_string(),
+                "if not exist \"%~1\" exit /b 99".to_string(),
+                format!("> \"{temp_log}\" echo.CWD=%CD%"),
+                format!(">> \"{temp_log}\" echo.TEMP=%TEMP%"),
+                format!(">> \"{temp_log}\" echo.TMP=%TMP%"),
+                format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "exit /b 0".to_string(),
+            ]
+        }
         StubMode::FailExit(code) => vec!["@echo off".to_string(), format!("exit /b {code}")],
         // Чистый бесконечный цикл внутри самого `cmd.exe` без дочерних процессов (иначе осиротевший
         // потомок вроде `ping.exe` удерживает handle `current_dir` и мешает `TempWorkDir::drop`).
@@ -566,6 +631,16 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             let fixture = format_sh_single_quoted(fixture_obj_path)?;
             format!(
                 "#!/bin/sh\n[ -f \"$1\" ] || exit 99\nprintf '%s\\n' \"$@\" > '{log}'\nif [ -n \"${{{blocked_env_key}:-}}\" ]; then\n  printf 'BLOCKED_SET=1\\n' > '{env_log}'\nelse\n  printf 'BLOCKED_SET=0\\n' > '{env_log}'\nfi\nif [ -n \"${{PATH:-}}\" ]; then\n  printf 'PATH_SET=1\\n' >> '{env_log}'\nelse\n  printf 'PATH_SET=0\\n' >> '{env_log}'\nfi\ncp '{fixture}' \"$2\"\nexit 0\n"
+            )
+        }
+        StubMode::SuccessAndInspectTempEnv {
+            temp_log_path,
+            fixture_obj_path,
+        } => {
+            let temp_log = format_sh_single_quoted(temp_log_path)?;
+            let fixture = format_sh_single_quoted(fixture_obj_path)?;
+            format!(
+                "#!/bin/sh\n[ -f \"$1\" ] || exit 99\nprintf 'CWD=%s\\nTMPDIR=%s\\n' \"$(pwd)\" \"${{TMPDIR:-}}\" > '{temp_log}'\ncp '{fixture}' \"$2\"\nexit 0\n"
             )
         }
         StubMode::FailExit(code) => format!("#!/bin/sh\nexit {code}\n"),
@@ -2110,8 +2185,196 @@ fn ifcconvert_fallback_handles_dash_prefixed_cache_dir_and_clears_env() -> TestR
     assert_dir_empty(&cache_dir, "очистка -dash-cache после успешного вызова")
 }
 
-/// Проверяет кламп `--mesher-linear-deflection` в `[1e-5, 0.01]` и нормализацию `-0.0`
-/// и суб-микрометровых значений `±1e-9` в `--model-offset=0.000000;0.000000;0.000000` (без `-0.000000`).
+/// Проверяет, что `IfcConvertFallback` перенаправляет временные переменные окружения
+/// (`TEMP` и `TMP` на Windows, `TMPDIR` на Unix) строго в приватный `work_dir` внутри `cache_dir`
+/// (равны текущему рабочему каталогу stub-процесса `CD`/`pwd`), а не наследует системные `%TEMP%`/`/tmp`.
+#[test]
+fn ifcconvert_fallback_redirects_temp_env_to_work_dir() -> TestResult {
+    let temp = TempTestDir::new("temp_env_redirect")?;
+    let raw_cache_dir = temp.path().join("isolated_cache");
+    fs::create_dir_all(&raw_cache_dir)?;
+    let cache_dir = canonical_dir_for_cli(&raw_cache_dir)?;
+    let temp_log_path = temp.path().join("temp_env.log");
+    let fixture_obj_path = temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_temp_env",
+        &StubMode::SuccessAndInspectTempEnv {
+            temp_log_path: temp_log_path.clone(),
+            fixture_obj_path,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let req = BrepRefineRequest {
+        step_id: 9_003,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 1e-4,
+        minimal_ifc_bytes: Arc::from(
+            b"ISO-10303-21;\n#1=IFCPROJECT('temp_env');\nEND-ISO-10303-21;\n".as_slice(),
+        ),
+    };
+
+    let part = fallback.refine_to_mesh(&req)?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &12_usize,
+        "число треугольников куба при проверке изоляции TEMP/TMP/TMPDIR",
+    )?;
+
+    let raw_log = fs::read_to_string(&temp_log_path)?;
+    let log_lines: Vec<&str> = raw_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let cwd_raw = extract_log_field(&log_lines, "CWD")?;
+    ensure(
+        !cwd_raw.is_empty(),
+        "текущий рабочий каталог (CWD) stub-процесса не должен быть пуст",
+    )?;
+    let cwd_path = Path::new(cwd_raw);
+    let cwd_parent = cwd_path
+        .parent()
+        .ok_or("у рабочего каталога stub-процесса отсутствует родительский каталог")?;
+    ensure(
+        cwd_path.starts_with(&cache_dir) && same_path_platform(cwd_parent, &cache_dir),
+        format!(
+            "рабочий каталог stub-процесса ({}) обязан быть непосредственным подкаталогом cache_dir ({})",
+            cwd_path.display(),
+            cache_dir.display()
+        ),
+    )?;
+    let work_dir_name = cwd_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("не удалось извлечь имя временного каталога work_dir")?;
+    ensure(
+        work_dir_name.starts_with("nc_tier_c_"),
+        format!("имя work_dir ({work_dir_name}) должно начинаться с префикса 'nc_tier_c_'"),
+    )?;
+
+    // Проверяем перенаправление `TEMP`/`TMP` (Windows) и `TMPDIR` (Unix) строго в `work_dir`.
+    #[cfg(windows)]
+    {
+        for var_name in ["TEMP", "TMP"] {
+            let val_raw = extract_log_field(&log_lines, var_name)?;
+            ensure(
+                !val_raw.is_empty(),
+                format!("переменная {var_name} в дочернем процессе не должна быть пуста"),
+            )?;
+            let val_path = Path::new(val_raw);
+            ensure(
+                same_path_platform(val_path, cwd_path),
+                format!(
+                    "{var_name} дочернего процесса ({}) обязан совпадать с work_dir ({})",
+                    val_path.display(),
+                    cwd_path.display()
+                ),
+            )?;
+            ensure(
+                val_path.starts_with(&cache_dir),
+                format!(
+                    "{var_name} ({}) обязан начинаться с cache_dir ({})",
+                    val_path.display(),
+                    cache_dir.display()
+                ),
+            )?;
+            for parent_key in ["TEMP", "TMP"] {
+                if let Some(parent_val) = std::env::var_os(parent_key) {
+                    let parent_raw = PathBuf::from(parent_val);
+                    let parent_path = match canonical_dir_for_cli(&parent_raw) {
+                        Ok(canon) => canon,
+                        Err(_) => parent_raw,
+                    };
+                    ensure(
+                        !same_path_platform(val_path, &parent_path),
+                        format!(
+                            "{var_name} дочернего процесса не должен наследоваться из родительской переменной {parent_key} ({})",
+                            parent_path.display()
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let tmpdir_raw = extract_log_field(&log_lines, "TMPDIR")?;
+        ensure(
+            !tmpdir_raw.is_empty(),
+            "переменная TMPDIR в дочернем процессе не должна быть пуста",
+        )?;
+        let tmpdir_path = Path::new(tmpdir_raw);
+
+        ensure(
+            same_path_platform(tmpdir_path, cwd_path),
+            format!(
+                "TMPDIR дочернего процесса ({}) обязан совпадать с work_dir ({})",
+                tmpdir_path.display(),
+                cwd_path.display()
+            ),
+        )?;
+        ensure(
+            tmpdir_path.starts_with(&cache_dir),
+            format!(
+                "TMPDIR ({}) обязан начинаться с cache_dir ({})",
+                tmpdir_path.display(),
+                cache_dir.display()
+            ),
+        )?;
+        if let Some(parent_val) = std::env::var_os("TMPDIR") {
+            let parent_raw = PathBuf::from(parent_val);
+            let parent_path = match canonical_dir_for_cli(&parent_raw) {
+                Ok(canon) => canon,
+                Err(_) => parent_raw,
+            };
+            ensure(
+                !same_path_platform(tmpdir_path, &parent_path),
+                format!(
+                    "TMPDIR дочернего процесса не должен наследоваться из родительского TMPDIR ({})",
+                    parent_path.display()
+                ),
+            )?;
+        }
+        ensure(
+            !same_path_platform(tmpdir_path, Path::new("/tmp")),
+            "TMPDIR дочернего процесса не должен указывать на системный /tmp",
+        )?;
+    }
+
+    let sys_temp_raw = std::env::temp_dir();
+    let sys_temp = match canonical_dir_for_cli(&sys_temp_raw) {
+        Ok(canon) => canon,
+        Err(_) => sys_temp_raw,
+    };
+    ensure(
+        !same_path_platform(cwd_path, &sys_temp),
+        format!(
+            "work_dir ({}) не должен совпадать с системным временным каталогом ({})",
+            cwd_path.display(),
+            sys_temp.display()
+        ),
+    )?;
+    ensure(
+        !cwd_path.exists(),
+        format!(
+            "приватный work_dir ({}) обязан быть удалён RAII-стражем после завершения вызова",
+            cwd_path.display()
+        ),
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "очистка cache_dir после проверки перенаправления TEMP/TMP/TMPDIR",
+    )
+}
+
+/// Проверяет кламп `--mesher-linear-deflection` в `[1e-5, 0.01]`, нормализацию `-0.0`
+/// и суб-микрометровых значений `±1e-9` в `--model-offset=0.000000;0.000000;0.000000` (без `-0.000000`),
+/// а также честный учёт погрешности квантования `--model-offset` в `chord_error_m()`.
 #[test]
 fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -> TestResult {
     let temp = TempTestDir::new("clamp_zero")?;
@@ -2161,18 +2424,20 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после нижнего клампа")?;
 
-    // Верхний кламп `0.25 -> 0.010000` и нормализация `DVec3::new(1e-9, -1e-9, 0.0)` без `-0.000000`.
+    // Верхний кламп `0.25 -> 0.010000`, нормализация `DVec3::new(1e-9, -1e-9, 0.0)` без `-0.000000`
+    // и честный учёт погрешности квантования `--model-offset` в итоговой `chord_error_m()`.
+    let tiny_rtc = DVec3::new(1e-9, -1e-9, 0.0);
     let high_part = fallback.refine_to_mesh(&BrepRefineRequest {
         step_id: 2,
-        model_offset_rtc: DVec3::new(1e-9, -1e-9, 0.0),
+        model_offset_rtc: tiny_rtc,
         linear_deflection_m: 0.25,
-        minimal_ifc_bytes: payload,
+        minimal_ifc_bytes: Arc::clone(&payload),
     })?;
     assert_near(
         high_part.mesh.chord_error_m(),
-        0.01,
+        0.01 + tiny_rtc.length(),
         1e-12,
-        "верхний кламп deflection",
+        "верхний кламп deflection с учётом погрешности квантования --model-offset",
     )?;
     let high_log = fs::read_to_string(&log_path)?;
     let high_args: Vec<&str> = high_log
@@ -2191,7 +2456,44 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         "--model-offset=0.000000;0.000000;0.000000",
         "нормализация (1e-9, -1e-9, 0.0) в --model-offset без -0.000000",
     )?;
-    assert_dir_empty(&cache_dir, "очистка cache_dir после верхнего клампа")
+    assert_dir_empty(&cache_dir, "очистка cache_dir после верхнего клампа")?;
+
+    // Дробный `model_offset_rtc = (0.1234564, 0.0, 0.0)` при `def = 1e-5`:
+    // квантование до 6 знаков (`-0.123456`) даёт погрешность `4e-7`, прибавляемую к `chord_error_m()`.
+    let frac_part = fallback.refine_to_mesh(&BrepRefineRequest {
+        step_id: 3,
+        model_offset_rtc: DVec3::new(0.123_456_4, 0.0, 0.0),
+        linear_deflection_m: 1e-5,
+        minimal_ifc_bytes: payload,
+    })?;
+    assert_near(
+        frac_part.mesh.chord_error_m(),
+        1e-5 + 4e-7,
+        1e-12,
+        "chord_error_m при квантовании дробного model_offset_rtc (0.1234564, 0.0, 0.0)",
+    )?;
+    let frac_log = fs::read_to_string(&log_path)?;
+    let frac_args: Vec<&str> = frac_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [_, _, _, _, _, frac_deflection, frac_offset] = frac_args.as_slice() else {
+        return Err(
+            format!("ожидалось 7 аргументов (дробный offset), получено {frac_args:?}").into(),
+        );
+    };
+    assert_eq_val(
+        *frac_deflection,
+        "0.000010",
+        "deflection при дробном model_offset_rtc",
+    )?;
+    assert_eq_val(
+        *frac_offset,
+        "--model-offset=-0.123456;0.000000;0.000000",
+        "квантование дробного model_offset_rtc до 6 знаков в --model-offset",
+    )?;
+    assert_dir_empty(&cache_dir, "очистка cache_dir после дробного offset")
 }
 
 /// Проверяет срабатывание таймаута (`200 ms`): процесс принудительно завершается быстрее `3 s`,

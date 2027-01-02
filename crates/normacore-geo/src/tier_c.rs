@@ -30,20 +30,17 @@ const MIN_OPEN: u32 = 4; // Минимум сегментов открытой �
 const MIN_ARC: u32 = 8; // Минимум сегментов направляющей дуги `SweptArc`.
 const MAX_GRID_CELLS: u64 = 131_072; // Лимит `n_arc * n_tube` (защита от OOM).
 const GRID_DENOM: u64 = 1_024; // Знаменатель масштабирования сетки `SweptArc`.
-// Минимальный белый список переменных окружения для изолированного CLI `IfcConvert`.
+// Минимальный белый список наследуемых переменных окружения для `IfcConvert` (`TMP*` задаётся отдельно).
 #[cfg(windows)]
-const CLI_ENV_WHITELIST: &[&str] = &["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"];
+const CLI_ENV_WHITELIST: &[&str] = &["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC"];
 #[cfg(unix)]
-const CLI_ENV_WHITELIST: &[&str] = &["PATH", "LD_LIBRARY_PATH", "TMPDIR"];
+const CLI_ENV_WHITELIST: &[&str] = &["PATH", "LD_LIBRARY_PATH"];
 #[cfg(not(any(windows, unix)))]
 const CLI_ENV_WHITELIST: &[&str] = &["PATH"];
 static NEXT_WORK_DIR_ID: AtomicU64 = AtomicU64::new(0); // Счётчик каталогов `TempWorkDir`.
-/// Короткий псевдоним результата для приватных вспомогательных функций модуля.
-type GeoRes<T> = Result<T, GeoError>;
-/// Единая точка входа локальной перетесселяции Tier C до целевой ошибки хорды `target_chord_error_m`.
-///
-/// Поле `mesh.chord_error_m()` хранит фактическую достигнутую ошибку хорды
-/// (честный `Fail-Closed` даже при упоре в `MAX_REFINE_SEGMENTS` или бюджет сетки).
+type GeoRes<T> = Result<T, GeoError>; // Псевдоним результата для вспомогательных функций модуля.
+/// Единая точка входа перетесселяции Tier C до `target_chord_error_m` (`mesh.chord_error_m()`
+/// хранит фактическую ошибку: честный `Fail-Closed` при упоре в `MAX_REFINE_SEGMENTS`/бюджет).
 pub fn refine_analytic_source(
     source: &AnalyticRefineSource,
     target_chord_error_m: f64,
@@ -196,9 +193,8 @@ fn build_swept(dr: f64, tr: f64, arc: (f64, f64), pose: DPose3, err: f64) -> Geo
         return Err(InvalidGeometry("невалидные параметры SweptArc"));
     }
     let (theta0, sweep_pos, is_full) = canonical_arc(arc.0, arc.1)?;
-    let half_err = 0.5 * err;
-    let (raw_arc, _) = segments_for_chord_error(outer_r, half_err, sweep_pos, MIN_ARC);
-    let (raw_tube, _) = segments_for_chord_error(tr, half_err, TAU, MIN_CIRC);
+    let (raw_arc, _) = segments_for_chord_error(outer_r, 0.5 * err, sweep_pos, MIN_ARC);
+    let (raw_tube, _) = segments_for_chord_error(tr, 0.5 * err, TAU, MIN_CIRC);
     let (n_arc, n_tube) = clamp_swept_grid(raw_arc, raw_tube);
     // Суммируем ошибки хорды дуги и поперечного сечения для честной верхней оценки (`Fail-Closed`).
     let actual_err = chord_error_for_segments(outer_r, sweep_pos, n_arc)
@@ -307,10 +303,9 @@ fn parse_obj_vertex(parts: &mut std::str::SplitWhitespace<'_>) -> GeoRes<DVec3> 
     };
     // Деление конечного вектора на `±0.0` всегда даёт `NaN`/`±Inf`, отсекаемые `is_finite()`.
     let pt = DVec3::new(x, y, z) / w;
-    if !pt.is_finite() {
-        return Err(InvalidGeometry("неконечная вершина или w=0 в .obj"));
-    }
-    Ok(pt)
+    pt.is_finite()
+        .then_some(pt)
+        .ok_or(InvalidGeometry("неконечная вершина или w=0 в .obj"))
 }
 /// Преобразует 1-based положительный или отрицательный индекс вершины `.obj` в `u32`.
 fn resolve_obj_index(raw: i64, len: usize) -> GeoRes<u32> {
@@ -348,8 +343,7 @@ impl TempWorkDir {
             let rs = std::collections::hash_map::RandomState::new();
             let mut h = XxHash3_64::new();
             (pid, seq, dt, rs.build_hasher().finish()).hash(&mut h);
-            let rnd = h.finish();
-            let dir = cache_dir.join(format!("nc_tier_c_{pid}_{seq}_{rnd:016x}"));
+            let dir = cache_dir.join(format!("nc_tier_c_{pid}_{seq}_{:016x}", h.finish()));
             match create_private_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -364,27 +358,38 @@ impl Drop for TempWorkDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-/// Ждёт завершения `IfcConvert` в пределах `dur` и лимита `max_obj`, иначе убивает процесс.
+/// Суммирует размеры обычных файлов верхнего уровня в `dir` без перехода по симлинкам.
+fn work_dir_bytes(dir: &Path) -> u64 {
+    let sz = |e: fs::DirEntry| {
+        let m = fs::symlink_metadata(e.path()).ok()?;
+        m.file_type().is_file().then_some(m.len())
+    };
+    fs::read_dir(dir).map_or(0, |r| {
+        r.flatten().filter_map(sz).fold(0, u64::saturating_add)
+    })
+}
+/// Ждёт завершения `IfcConvert` в пределах `dur` и лимитов `out_path`/`work_dir`, иначе убивает.
 fn wait_child(c: &mut Child, dur: Duration, id: u32, out_path: &Path, max_obj: u64) -> GeoRes<()> {
-    let started = Instant::now();
+    let (t0, max_dir, dir) = (Instant::now(), max_obj.saturating_mul(2), out_path.parent());
     let status = loop {
-        match c.try_wait() {
+        let err = match c.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if fs::symlink_metadata(out_path).is_ok_and(|m| m.len() > max_obj) => {
-                let _ = c.kill();
-                let _ = c.wait();
-                return Err(BudgetExceeded("выходной .obj превышает 32 МБ"));
+                BudgetExceeded("выходной .obj превышает 32 МБ")
             }
-            Ok(None) if started.elapsed() < dur => thread::sleep(Duration::from_millis(10)),
-            res => {
-                let _ = c.kill();
-                let _ = c.wait();
-                return Err(ExternalFallback(match res {
-                    Err(e) => format!("ошибка ожидания IfcConvert: {e}"),
-                    Ok(_) => "превышен таймаут внешнего процесса IfcConvert".into(),
-                }));
+            Ok(None) if dir.is_some_and(|d| work_dir_bytes(d) > max_dir) => {
+                BudgetExceeded("каталог IfcConvert превышает лимит размера")
             }
-        }
+            Ok(None) if t0.elapsed() < dur => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => ExternalFallback(format!("ошибка ожидания IfcConvert: {e}")),
+            Ok(None) => ExternalFallback("превышен таймаут внешнего процесса IfcConvert".into()),
+        };
+        let _ = c.kill();
+        let _ = c.wait();
+        return Err(err);
     };
     if !status.success() {
         return Err(ExternalFallback(format!("IfcConvert #{id}: {status}")));
@@ -393,17 +398,13 @@ fn wait_child(c: &mut Child, dur: Duration, id: u32, out_path: &Path, max_obj: u
 }
 /// Изолированный CLI-адаптер перетесселяции `NURBS`/`IfcAdvancedBrep` через внешний `IfcConvert`.
 ///
-/// При `unsafe_code = "forbid"` адаптер ограничивает таймаут и размер входа/выхода; в продакшене
-/// обязан запускаться в изолированном sidecar/cgroup без сети с жёсткими
-/// `mem_limit`/`RLIMIT_AS`/`RLIMIT_FSIZE` (или через `prlimit`-обёртку).
+/// Изолирует `TMPDIR`/`TEMP`/`TMP` в приватном `work_dir`, ограничивает таймаут и объём
+/// входа/выхода/каталога; в продакшене запускается в sidecar/cgroup с `mem_limit`/`RLIMIT_AS`/`RLIMIT_FSIZE`.
 #[derive(Debug, Clone)]
 pub struct IfcConvertFallback {
-    /// Путь к исполняемому файлу `IfcConvert` (запуск строго через `Command::new` без shell).
-    executable: PathBuf,
-    /// Корневой каталог кэша для временных поддиректорий одного вызова.
-    cache_dir: PathBuf,
-    /// Предельное время выполнения процесса до принудительного завершения.
-    timeout: Duration,
+    executable: PathBuf, // Путь к `IfcConvert` (строго через `Command::new` без shell).
+    cache_dir: PathBuf,  // Корневой каталог кэша для временных поддиректорий одного вызова.
+    timeout: Duration,   // Предельное время выполнения процесса до принудительного завершения.
 }
 impl IfcConvertFallback {
     /// Валидирует параметры и создаёт CLI-адаптер `IfcConvertFallback`.
@@ -450,17 +451,20 @@ impl ExternalBrepFallback for IfcConvertFallback {
         let off_arg = format!("--model-offset={ox:.6};{oy:.6};{oz:.6}");
         let env_kv = |&k| std::env::var_os(k).map(|v| (k, v));
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(&work_dir.0)
-            .env_clear()
+        cmd.current_dir(&work_dir.0).env_clear();
+        // Изолируем каталог временных файлов дочернего процесса в приватном `work_dir`.
+        #[cfg(unix)]
+        cmd.env("TMPDIR", &work_dir.0);
+        #[cfg(windows)]
+        cmd.env("TEMP", &work_dir.0).env("TMP", &work_dir.0);
+        cmd.envs(CLI_ENV_WHITELIST.iter().filter_map(env_kv))
             .args(["input.ifc", "output.obj", "--kernel", "opencascade"])
-            .args(["--mesher-linear-deflection", &def_arg, &off_arg])
-            .envs(CLI_ENV_WHITELIST.iter().filter_map(env_kv))
-            .stdin(Stdio::null())
+            .args(["--mesher-linear-deflection", &def_arg, &off_arg]);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ExternalFallback(format!("сбой запуска IfcConvert: {e}")))?;
+        let map_e = |e| ExternalFallback(format!("сбой запуска IfcConvert: {e}"));
+        let mut child = cmd.spawn().map_err(map_e)?;
         let max_obj = u64::try_from(MAX_OBJ_BYTES).unwrap_or(u64::MAX);
         wait_child(&mut child, self.timeout, req.step_id, &out_path, max_obj)?;
         let meta = fs::symlink_metadata(&out_path)
@@ -472,8 +476,7 @@ impl ExternalBrepFallback for IfcConvertFallback {
             return Err(BudgetExceeded("выходной .obj превышает 32 МБ"));
         }
         let file = fs::File::open(&out_path)?;
-        // Проверка `fstat` открытого дескриптора отсекает подмену на FIFO/каталог/устройство;
-        // защиту от symlink-swap обеспечивают права `0o700` на `work_dir` и завершение `child` в `wait_child`.
+        // `fstat` дескриптора отсекает FIFO/устройство; `0o700` + `wait_child` защищают от symlink-swap.
         if !file.metadata()?.file_type().is_file() {
             return Err(ExternalFallback("выходной .obj не обычный файл".into()));
         }
@@ -482,8 +485,10 @@ impl ExternalBrepFallback for IfcConvertFallback {
         if obj.len() > MAX_OBJ_BYTES {
             return Err(BudgetExceeded("выходной .obj превысил 32 МБ"));
         }
-        // `--model-offset` уже перевёл `.obj` в локальную систему федерации.
-        let (mesh, world_pose) = (parse_obj_to_blas_mesh(&obj, def)?, DPose3::IDENTITY);
+        // `--model-offset` уже перевёл `.obj` в локальную систему федерации; учитываем квантование.
+        let q6 = |v: f64| (v * 1e6).round() * 1e-6;
+        let qe = DVec3::new(q6(ox) - off.x, q6(oy) - off.y, q6(oz) - off.z).length();
+        let (mesh, world_pose) = (parse_obj_to_blas_mesh(&obj, def + qe)?, DPose3::IDENTITY);
         Ok(RefinedPart { mesh, world_pose })
     }
 }

@@ -40,7 +40,7 @@ pub use gwn::{
 };
 pub use ifc_analytic::{
     AnalyticExtractContext, AnalyticExtractResult, COMPLEX_CURVE_CHORD_ERROR_M,
-    MAX_ANALYTIC_WALK_NODES, MAX_MAPPED_ITEM_DEPTH, circle_chord_error,
+    MAX_ANALYTIC_WALK_NODES, MAX_MAPPED_ITEM_DEPTH, MAX_REPS_PER_PRODUCT, circle_chord_error,
     try_extract_tier_a_and_meta,
 };
 pub use ifc_ingest::ingest_ifc_shard;

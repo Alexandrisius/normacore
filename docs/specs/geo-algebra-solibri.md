@@ -4,7 +4,7 @@
 
 ## 0. Архитектура мега-BIM и реальных IFC (Revit/Renga/Archicad)
 
-- **Федерация (`ModelFederation` + `ModelShard`):** 15–30 IFC-файлов (АР/КР/ОВ/ВК/ЭОМ) индексируются пошардово (`ifc-lite-core`/`ifc-lite-geometry` 41.0, `decode_at_uncached`, `process_element_with_voids_parts` для элементов с `IfcRelVoidsElement` и `process_element_parts` без проёмов, сложение `Mesh::origin (f64) + positions (f32)` к `federation_origin: DVec3`, настройка `kernel::budget::set_cap`/`set_element_cap` и дренаж диагностик роутера `take_csg_failures()` / `finish_product_failures()` / `take_budget_refusal_report()` / `take_host_opening_diagnostics()` → `GeometryQuality::Failed`).
+- **Федерация (`ModelFederation` + `ModelShard`):** 15–30 IFC-файлов (АР/КР/ОВ/ВК/ЭОМ) индексируются пошардово (`ifc-lite-core`/`ifc-lite-geometry` 41.1, `decode_at_uncached`, `process_element_with_voids_parts` для элементов с `IfcRelVoidsElement` и `process_element_parts` без проёмов, сложение `Mesh::origin (f64) + positions (f32)` к `federation_origin: DVec3`, настройка `kernel::budget::set_cap`/`set_element_cap` и дренаж диагностик роутера `take_csg_failures()` / `finish_product_failures()` / `take_budget_refusal_report()` / `take_host_opening_report()` / `take_unchecked_opening_volumes()` / `take_unsupported_items()` / `take_content_hash_oversized_ref_drops()` → `GeometryQuality::Failed`).
 - **Реальные грязные IFC:**
   - полноценный разбор **`IfcRelAggregates`** (агрегация геометрии частей `IfcStairFlight`/`IfcMember` к контейнеру и свойств родителя к частям);
   - **гибридный топологический фильтр стыков:** `IfcRelConnectsPorts` (IFC2x3 `IfcRelConnectsPortToElement`, IFC4 `IfcRelNests`) + геометрический fallback по совпадению торцов/осей одной инженерной системы;
