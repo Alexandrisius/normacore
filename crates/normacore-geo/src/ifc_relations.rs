@@ -2,19 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityScanner};
+use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityScanner, IfcType};
 
 pub use crate::ifc_step_subgraph::extract_minimal_step_subgraph;
 use crate::types::{GeoElementKind, GeoError, SystemId};
 
 /// Максимально допустимая глубина дерева агрегации `IfcRelAggregates` (защита от `DoS`).
 pub const MAX_AGGREGATE_DEPTH: usize = 64;
-/// Дополнительные точные имена строительных/инженерных продуктов `IFC`, индексируемых в `TLAS`.
-const EXTRA_PRODUCTS: &str = "IFCRAILING|IFCROOF|IFCFOOTING|IFCPILE|IFCRAMP|IFCRAMPFLIGHT|IFCCOVERING|IFCFURNISHINGELEMENT|IFCFURNITURE|IFCBUILDINGELEMENTPROXY|IFCFLOWSEGMENT|IFCFLOWFITTING|IFCFLOWCONTROLLER|IFCFLOWMOVINGDEVICE|IFCFLOWSTORAGEDEVICE|IFCFLOWTREATMENTDEVICE|IFCENERGYCONVERSIONDEVICE";
 /// Имена реляционных сущностей и этажей, декодируемых на проходе сканера.
 const DECODED_RELS: &str = "IFCBUILDINGSTOREY|IFCRELVOIDSELEMENT|IFCRELAGGREGATES|IFCRELCONTAINEDINSPATIALSTRUCTURE|IFCRELFILLSELEMENT|IFCRELASSIGNSTOGROUP|IFCRELASSIGNSTOGROUPBYFACTOR|IFCRELCONNECTSPORTS|IFCRELCONNECTSPORTTOELEMENT|IFCRELNESTS|IFCRELCONNECTSELEMENTS|IFCRELCONNECTSPATHELEMENTS|IFCRELCONNECTSWITHREALIZINGELEMENTS";
-/// Точные имена терминальных устройств (`GeoElementKind::Terminal`).
-const TERMINAL_TYPES: &str = "IFCFLOWTERMINAL|IFCSPACEHEATER|IFCAIRTERMINAL|IFCSANITARYTERMINAL|IFCDISTRIBUTIONCONTROLELEMENT";
 
 /// Копирует ASCII-имя типа `IFC` в верхнем регистре в стековый буфер без heap-аллокаций.
 fn upper_ascii<'a>(name: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
@@ -27,55 +23,79 @@ fn upper_ascii<'a>(name: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..n]).ok()
 }
 
-/// Классифицирует имя типа `IFC` без учёта регистра в один из 19 вариантов `GeoElementKind`.
-#[must_use]
-pub fn classify_geo_kind(type_name: &str) -> GeoElementKind {
+/// Классифицирует разобранный `IfcType` по иерархии схемы `IFC` в один из 19 вариантов `GeoElementKind`.
+fn classify_ifc_type(ty: &IfcType) -> GeoElementKind {
     use GeoElementKind as K;
-    let mut buf = [0u8; 64];
-    let Some(up) = upper_ascii(type_name, &mut buf) else {
-        return K::Other;
-    };
-    match up {
-        s if s.starts_with("IFCWALL") => K::Wall,
-        s if s.starts_with("IFCSLAB") => K::Slab,
-        s if s.starts_with("IFCCOLUMN") => K::Column,
-        s if s.starts_with("IFCBEAM") => K::Beam,
-        s if s.starts_with("IFCDOOR") => K::Door,
-        s if s.starts_with("IFCWINDOW") => K::Window,
-        s if s.starts_with("IFCMEMBER") || s.starts_with("IFCPLATE") => K::Member,
-        s if s.starts_with("IFCOPENINGELEMENT") || s == "IFCOPENINGSTANDARDCASE" => K::Opening,
-        "IFCSPACE" => K::Space,
-        "IFCPIPESEGMENT" | "IFCPIPEFITTING" => K::Pipe,
-        "IFCDUCTSEGMENT" | "IFCDUCTFITTING" => K::Duct,
-        "IFCCABLECARRIERSEGMENT" | "IFCCABLECARRIERFITTING" | "IFCCABLESEGMENT" => K::CableTray,
-        "IFCDAMPER" | "IFCFIRESUPPRESSIONTERMINAL" => K::FireSeal,
-        "IFCSTAIR" => K::Stair,
-        "IFCSTAIRFLIGHT" => K::StairFlight,
-        "IFCCURTAINWALL" => K::CurtainWall,
-        "IFCSITE" => K::Site,
-        s if TERMINAL_TYPES.split('|').any(|t| t == s) => K::Terminal,
+    match ty {
+        IfcType::IfcSpace => K::Space,
+        IfcType::IfcPipeSegment | IfcType::IfcPipeFitting => K::Pipe,
+        IfcType::IfcDuctSegment | IfcType::IfcDuctFitting => K::Duct,
+        IfcType::IfcCableCarrierSegment
+        | IfcType::IfcCableCarrierFitting
+        | IfcType::IfcCableSegment
+        | IfcType::IfcCableFitting => K::CableTray,
+        IfcType::IfcDamper | IfcType::IfcFireSuppressionTerminal => K::FireSeal,
+        IfcType::IfcStair => K::Stair,
+        IfcType::IfcStairFlight => K::StairFlight,
+        IfcType::IfcCurtainWall => K::CurtainWall,
+        IfcType::IfcSite => K::Site,
+        t if t.is_subtype_of(IfcType::IfcWall) => K::Wall,
+        t if t.is_subtype_of(IfcType::IfcSlab) => K::Slab,
+        t if t.is_subtype_of(IfcType::IfcColumn) => K::Column,
+        t if t.is_subtype_of(IfcType::IfcBeam) => K::Beam,
+        t if t.is_subtype_of(IfcType::IfcDoor) => K::Door,
+        t if t.is_subtype_of(IfcType::IfcWindow) => K::Window,
+        t if t.is_subtype_of(IfcType::IfcMember) || t.is_subtype_of(IfcType::IfcPlate) => K::Member,
+        t if t.is_subtype_of(IfcType::IfcOpeningElement) => K::Opening,
+        // Инженерные приборы, арматура, контроллеры и оборудование схемы `IFC`
+        // (в 19-вариантном `GeoElementKind` относятся к `Terminal`; противопожарные
+        // клапаны `IfcDamper` и спринклеры `IfcFireSuppressionTerminal` перехвачены выше).
+        t if t.is_subtype_of(IfcType::IfcFlowTerminal)
+            || t.is_subtype_of(IfcType::IfcDistributionControlElement)
+            || t.is_subtype_of(IfcType::IfcFlowController)
+            || t.is_subtype_of(IfcType::IfcFlowMovingDevice)
+            || t.is_subtype_of(IfcType::IfcFlowStorageDevice)
+            || t.is_subtype_of(IfcType::IfcFlowTreatmentDevice)
+            || t.is_subtype_of(IfcType::IfcEnergyConversionDevice) =>
+        {
+            K::Terminal
+        }
         _ => K::Other,
     }
 }
 
-/// Возвращает `true`, если тип `IFC` является строительным или инженерным продуктом,
-/// подлежащим индексации в `TLAS` (типовые записи `*Type`/`*Style`/`*Properties` исключаются).
+/// Классифицирует имя типа `IFC` без учёта регистра в один из 19 вариантов `GeoElementKind`.
+#[must_use]
+pub fn classify_geo_kind(type_name: &str) -> GeoElementKind {
+    let mut buf = [0u8; 64];
+    let Some(up) = upper_ascii(type_name, &mut buf) else {
+        return GeoElementKind::Other;
+    };
+    let ty = IfcType::from_str(up);
+    classify_ifc_type(&ty)
+}
+
+/// Проверяет по официальной таксономии `IfcType`, подлежит ли сущность индексации в `TLAS`.
+fn is_ingestible_ifc_type(ty: &IfcType) -> bool {
+    *ty == IfcType::IfcSpace
+        || (ty.is_subtype_of(IfcType::IfcElement)
+            && !ty.is_subtype_of(IfcType::IfcPort)
+            && *ty != IfcType::IfcVirtualElement
+            && (!ty.is_subtype_of(IfcType::IfcFeatureElement)
+                || ty.is_subtype_of(IfcType::IfcOpeningElement)))
+}
+
+/// Возвращает `true`, если тип `IFC` является индексируемым продуктом в `TLAS`
+/// (`IfcSpace` либо подтип `IfcElement`, кроме `IfcPort`, `IfcVirtualElement` и
+/// `IfcFeatureElement`, отличных от `IfcOpeningElement`).
 #[must_use]
 pub fn is_ingestible_product(type_name: &str) -> bool {
     let mut buf = [0u8; 64];
     let Some(up) = upper_ascii(type_name, &mut buf) else {
         return false;
     };
-    if up.ends_with("TYPE") || up.ends_with("STYLE") || up.ends_with("PROPERTIES") {
-        return false;
-    }
-    !matches!(
-        classify_geo_kind(up),
-        GeoElementKind::Site | GeoElementKind::Other
-    ) || up.starts_with("IFCPIPE")
-        || up.starts_with("IFCDUCT")
-        || up.starts_with("IFCCABLE")
-        || EXTRA_PRODUCTS.split('|').any(|name| name == up)
+    let ty = IfcType::from_str(up);
+    is_ingestible_ifc_type(&ty)
 }
 
 /// Индекс структурных, пространственных и инженерных связей одного `IFC`-шарда.
@@ -153,8 +173,9 @@ pub fn scan_ifc_relations(
         let Some(up) = upper_ascii(kw, &mut kw_buf) else {
             continue;
         };
-        if is_ingestible_product(up) {
-            index.product_ids.push((id, classify_geo_kind(up)));
+        let ty = IfcType::from_str(up);
+        if is_ingestible_ifc_type(&ty) {
+            index.product_ids.push((id, classify_ifc_type(&ty)));
         }
         if up == "IFCPROJECT" && index.project_id.is_none() {
             index.project_id = Some(id);

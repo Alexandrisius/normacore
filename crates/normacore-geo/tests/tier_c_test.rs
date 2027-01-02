@@ -426,6 +426,12 @@ enum StubMode {
     Timeout,
     /// Создаёт каталог вместо обычного файла по пути выходного `.obj` (`symlink_metadata().is_file()`).
     DirectoryAsOut,
+    /// Копирует заранее подготовленный файл размером `> MAX_OBJ_BYTES` в выходной `.obj` и зависает,
+    /// проверяя раннее убийство процесса в `wait_child` до истечения таймаута.
+    OversizedAndHang {
+        /// Путь к заранее созданному файлу-источнику размером `> MAX_OBJ_BYTES`.
+        big_file_path: PathBuf,
+    },
 }
 
 /// Преобразует путь в безопасную строку для вставки внутрь двойных кавычек Windows `.cmd`.
@@ -506,6 +512,17 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             "mkdir \"%~2\"".to_string(),
             "exit /b 0".to_string(),
         ],
+        // Копируем встроенной командой `cmd.exe` и уходим в бесконечный цикл без дочерних процессов,
+        // чтобы при убийстве процесса не возникала гонка удержания `current_dir` осиротевшим потомком.
+        StubMode::OversizedAndHang { big_file_path } => {
+            let big = format_cmd_path(big_file_path)?;
+            vec![
+                "@echo off".to_string(),
+                format!("copy /y \"{big}\" \"%~2\" >nul"),
+                ":spin".to_string(),
+                "goto spin".to_string(),
+            ]
+        }
     };
     let body = format!("{}\r\n", lines.join("\r\n"));
     fs::write(&script_path, body)?;
@@ -554,6 +571,10 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
         StubMode::FailExit(code) => format!("#!/bin/sh\nexit {code}\n"),
         StubMode::Timeout => "#!/bin/sh\nexec sleep 5\n".to_string(),
         StubMode::DirectoryAsOut => "#!/bin/sh\nmkdir -p \"$2\"\nexit 0\n".to_string(),
+        StubMode::OversizedAndHang { big_file_path } => {
+            let big = format_sh_single_quoted(big_file_path)?;
+            format!("#!/bin/sh\ncp '{big}' \"$2\"\nexec sleep 10\n")
+        }
     };
     fs::write(&script_path, body)?;
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
@@ -2285,4 +2306,50 @@ fn ifcconvert_fallback_rejects_non_regular_output_and_oversized_step_subgraph() 
         "NaN model_offset_rtc в IfcConvertFallback",
     )?;
     assert_dir_empty(&cache_dir, "cache_dir после InvalidGeometry")
+}
+
+/// Регрессионный тест: при записи выходного `.obj` сверх лимита `MAX_OBJ_BYTES` (32 МБ)
+/// зависший процесс принудительно завершается внутри `wait_child` задолго до таймаута (`5 s`),
+/// возвращается строго `Err(GeoError::BudgetExceeded(_))` и `cache_dir` полностью очищается.
+#[test]
+fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> TestResult {
+    let temp = TempTestDir::new("oversized_hang")?;
+    let cache_dir = temp.path().join("cache");
+    let big_src = temp.path().join("oversized_source.obj");
+    // Однократно подготавливаем файл-источник размером `32 МБ + 1 КБ` для копирования stub-скриптом.
+    fs::write(&big_src, vec![b'#'; MAX_OBJ_BYTES + 1024])?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_oversized_hang",
+        &StubMode::OversizedAndHang {
+            big_file_path: big_src,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let req = BrepRefineRequest {
+        step_id: 509,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+
+    let started = Instant::now();
+    let outcome = fallback.refine_to_mesh(&req);
+    let elapsed = started.elapsed();
+
+    assert_budget_exceeded(
+        outcome,
+        "прерывание процесса при превышении лимита output.obj во время wait_child",
+    )?;
+    ensure(
+        elapsed < Duration::from_secs(3),
+        format!(
+            "процесс должен быть убит по превышению размера output.obj задолго до 5s-таймаута (< 3s), фактически прошло {elapsed:?}"
+        ),
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "очистка cache_dir после убийства процесса за превышение размера output.obj",
+    )
 }

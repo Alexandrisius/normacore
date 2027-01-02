@@ -22,8 +22,8 @@ use normacore_geo::{
     COMPLEX_CURVE_CHORD_ERROR_M, GeoElementKind, GeoError, GwnClass, IngestConfig,
     MAX_AGGREGATE_DEPTH, MAX_STOREYS, MacroEdge, MacroTopologyGraph, MemoryBudget, PortTopology,
     ShardCoordMode, ShardIngestOutput, ShardMeta, SpatialIndex, StoreyId, StoreyTable, SystemId,
-    TileCoord, TlasEntry, TlasPartKind, TlasTable, classify_geo_kind, classify_gwn,
-    extract_minimal_step_subgraph, generate_clean_office_floor_ifc,
+    TileCoord, TlasEntry, TlasPartKind, TlasTable, circle_chord_error, classify_geo_kind,
+    classify_gwn, extract_minimal_step_subgraph, generate_clean_office_floor_ifc,
     generate_dirty_revit_aggregates_ifc, generate_mega_bim_federation, ingest_ifc_shard,
     is_ingestible_product, refine_analytic_source, scan_ifc_relations, try_extract_tier_a_and_meta,
     winding_number_eval, winding_number_point,
@@ -2397,7 +2397,35 @@ fn aggregate_propagates_failed_quality_upward_from_broken_child() -> TestResult 
     assert_eq!(broken_flight.quality, GeometryQuality::Failed);
     assert_eq!(broken_flight.part_count, 0);
     assert_eq!(sub_stair.quality, GeometryQuality::Failed);
+    assert_eq!(sub_stair.part_count, 0);
+    assert_eq!(bundle.tlas.parts_of(sub_stair), []);
     assert_eq!(root_stair.quality, GeometryQuality::Failed);
+    assert_eq!(root_stair.part_count, 0);
+    assert_eq!(bundle.tlas.parts_of(root_stair), []);
+    assert!(
+        sub_stair.aabb.extents().min_element() > 0.0,
+        "aabb промежуточного агрегата sub_stair обязан оставаться невырожденным: {:?}",
+        sub_stair.aabb
+    );
+    assert_aabb_near(
+        &sub_stair.aabb,
+        good_flight.aabb.min(),
+        good_flight.aabb.max(),
+        1e-6,
+        "охватывающий aabb промежуточного агрегата sub_stair",
+    );
+    assert!(
+        root_stair.aabb.extents().min_element() > 0.0,
+        "aabb корневого агрегата root_stair обязан оставаться невырожденным: {:?}",
+        root_stair.aabb
+    );
+    assert_aabb_near(
+        &root_stair.aabb,
+        good_flight.aabb.min(),
+        good_flight.aabb.max(),
+        1e-6,
+        "охватывающий aabb корневого агрегата root_stair",
+    );
     assert!(bundle.output.diagnostics.failed_count >= 1);
     assert!(bundle.output.diagnostics.aggregates_resolved >= 2);
     Ok(())
@@ -2821,15 +2849,23 @@ fn multistorey_inheritance_space_aggregates_opening_and_z_fallback() -> TestResu
         stair.storey, upper_storey,
         "IfcStair обязан быть на Этаже 2"
     );
-    assert_eq!(stair.system_id, Some(SystemId(90)));
+    assert_eq!(
+        stair.system_id,
+        Some(SystemId(1)),
+        "первая система #90 в шарде 0 обязана получить федеративный SystemId(1)"
+    );
     assert_eq!(
         flight.storey, upper_storey,
         "дочерний IfcStairFlight обязан унаследовать Этаж 2 от IfcStair"
     );
     assert_eq!(
         flight.system_id,
-        Some(SystemId(90)),
-        "дочерний IfcStairFlight обязан унаследовать system_id родителя IfcStair"
+        Some(SystemId(1)),
+        "дочерний IfcStairFlight обязан унаследовать федеративный SystemId(1) родителя IfcStair"
+    );
+    assert_eq!(
+        flight.system_id, stair.system_id,
+        "system_id дочернего марша обязан совпадать с system_id родителя IfcStair"
     );
     assert_eq!(
         terminal.storey, upper_storey,
@@ -3552,5 +3588,980 @@ fn ingest_config_validation_rejects_zero_or_invalid_limits() -> TestResult {
             "при отказе валидации {label} федерация не должна мутировать"
         );
     }
+    Ok(())
+}
+
+// ============================================================================
+// Группа 9: Регрессионные тесты по замечаниям Волны 2 (10 тестов)
+// ============================================================================
+
+/// Проверяет, что общий `IfcRepresentationMap` с 1 валидным блоком и 1 дефектным/неподдерживаемым
+/// подэлементом (`IfcExtrudedAreaSolid` с висячим профилем `#999` и `IfcPolyline` в `Body`)
+/// даёт Fail-Closed (`Failed`, `part_count == 0`) для ОБОИХ экземпляров `IfcWall` без ложного `Exact` из кэша.
+#[test]
+fn shared_mapped_item_with_defective_subitem_fails_closed_for_all_instances() -> TestResult {
+    for (case_label, bad_item_decl) in [
+        (
+            "висячий профиль IfcExtrudedAreaSolid(#999)",
+            "#36=IFCEXTRUDEDAREASOLID(#999,$,#7,3.);\n",
+        ),
+        (
+            "неподдерживаемый IfcPolyline в Body",
+            "#32=IFCCARTESIANPOINT((1.,0.,0.));\n#36=IFCPOLYLINE((#4,#32));\n",
+        ),
+    ] {
+        let ifc_text = build_minimal_ifc(
+            DEFAULT_METRE_UNITS,
+            &format!(
+                "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,0.3);\n\
+                 #31=IFCEXTRUDEDAREASOLID(#30,$,#7,3.);\n\
+                 {bad_item_decl}\
+                 #37=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31,#36));\n\
+                 #38=IFCREPRESENTATIONMAP(#5,#37);\n\
+                 #39=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#4,1.,$);\n\
+                 #40=IFCMAPPEDITEM(#38,#39);\n\
+                 #41=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#40));\n\
+                 #42=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));\n\
+                 #43=IFCCARTESIANPOINT((0.,0.,0.));\n\
+                 #44=IFCAXIS2PLACEMENT3D(#43,$,$);\n\
+                 #45=IFCLOCALPLACEMENT(#15,#44);\n\
+                 #46=IFCWALL('0NormaCoreShm0000046',$,'Стена-Mapped-1',$,$,#45,#42,$,.NOTDEFINED.);\n\
+                 #50=IFCMAPPEDITEM(#38,#39);\n\
+                 #51=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#50));\n\
+                 #52=IFCPRODUCTDEFINITIONSHAPE($,$,(#51));\n\
+                 #53=IFCCARTESIANPOINT((5.,0.,0.));\n\
+                 #54=IFCAXIS2PLACEMENT3D(#53,$,$);\n\
+                 #55=IFCLOCALPLACEMENT(#15,#54);\n\
+                 #56=IFCWALL('0NormaCoreShm0000056',$,'Стена-Mapped-2',$,$,#55,#52,$,.NOTDEFINED.);\n\
+                 #60=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreShm0000060',$,$,$,(#46,#56),#16);\n"
+            ),
+        );
+        let meta = make_shard_meta(
+            "AR_SharedDefectiveMap",
+            FederationDiscipline::Architecture,
+            ShardCoordMode::GeoreferencedWorld,
+            DVec3::ZERO,
+        );
+        let bundle = ingest_single_bundle(
+            ifc_text.as_bytes(),
+            DVec3::ZERO,
+            &meta,
+            &IngestConfig::default(),
+        )?;
+
+        let first_wall = find_entry_by_step(&bundle.tlas, 46)?;
+        let second_wall = find_entry_by_step(&bundle.tlas, 56)?;
+        assert_eq!(
+            first_wall.quality,
+            GeometryQuality::Failed,
+            "[{case_label}] 1-й экземпляр с дефектным подэлементом в IfcRepresentationMap обязан стать Failed"
+        );
+        assert_eq!(first_wall.part_count, 0);
+        assert_eq!(
+            second_wall.quality,
+            GeometryQuality::Failed,
+            "[{case_label}] 2-й экземпляр того же IfcRepresentationMap обязан стать Failed, а не получить тихий Exact из кэша"
+        );
+        assert_eq!(second_wall.part_count, 0);
+        assert_eq!(bundle.output.diagnostics.failed_count, 2);
+        assert_eq!(bundle.output.diagnostics.tier_a_count, 0);
+        assert_eq!(bundle.output.diagnostics.tier_b_count, 0);
+    }
+    Ok(())
+}
+
+/// Проверяет, что прямоугольная стена `IfcWall` с круглым проёмом `IfcOpeningElement` (`r = 0.25 м`)
+/// получает `GeometryQuality::Approximate` и `chord_error_m >= circle_chord_error(0.25, 36) - 1e-12`.
+#[test]
+fn wall_with_circular_opening_is_approximate_with_positive_chord_error() -> TestResult {
+    // Стена `6.0 × 0.2 × 3.0 м` в `(5.0, 4.0, 0.0)`, круглый проём радиусом `0.25 м`
+    // пробивает её насквозь вдоль оси Y на высоте `z = 1.5 м`.
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((5.,4.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,0.2);\n\
+         #34=IFCEXTRUDEDAREASOLID(#33,$,#7,3.);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34));\n\
+         #36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n\
+         #37=IFCWALL('0NormaCoreCop0000037',$,'Стена-КруглыйПроём',$,$,#32,#36,$,.NOTDEFINED.);\n\
+         #40=IFCCARTESIANPOINT((0.,-0.3,1.5));\n\
+         #41=IFCDIRECTION((0.,1.,0.));\n\
+         #42=IFCDIRECTION((1.,0.,0.));\n\
+         #43=IFCAXIS2PLACEMENT3D(#40,#41,#42);\n\
+         #44=IFCLOCALPLACEMENT(#32,#43);\n\
+         #45=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.25);\n\
+         #46=IFCEXTRUDEDAREASOLID(#45,$,#7,0.6);\n\
+         #47=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#46));\n\
+         #48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));\n\
+         #49=IFCOPENINGELEMENT('0NormaCoreCop0000049',$,'Проём-Круглый',$,$,#44,#48,$,.NOTDEFINED.);\n\
+         #50=IFCRELVOIDSELEMENT('0NormaCoreCop0000050',$,$,$,#37,#49);\n\
+         #51=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreCop0000051',$,$,$,(#37),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "AR_CircVoid",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.failed_opening_events, 0);
+
+    let wall = find_entry_by_step(&bundle.tlas, 37)?;
+    assert_eq!(
+        wall.quality,
+        GeometryQuality::Approximate,
+        "стена с круглым проёмом обязана иметь GeometryQuality::Approximate, а не Exact"
+    );
+    let parts = bundle.tlas.parts_of(wall);
+    assert_eq!(parts.len(), 1);
+    let TlasPartKind::Mesh {
+        blas_id,
+        chord_error_m,
+    } = parts[0].kind
+    else {
+        return Err(fail("стена с круглым проёмом обязана быть Tier B (Mesh)"));
+    };
+    let expected_min = circle_chord_error(0.25, 36);
+    assert!(
+        chord_error_m >= expected_min - 1e-12,
+        "chord_error_m стены ({chord_error_m}) обязана покрывать круглый проём >= {expected_min}"
+    );
+    assert!(
+        bundle.blas_store.get(blas_id)?.chord_error_m() >= expected_min - 1e-12,
+        "chord_error_m в BlasMesh обязан совпадать с оценкой части"
+    );
+
+    let (_, hole_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        wall,
+        DVec3::new(5.0, 4.0, 1.5),
+    )?;
+    assert_eq!(
+        hole_class,
+        GwnClass::Outside,
+        "центр круглого проёма обязан быть вырезан"
+    );
+    Ok(())
+}
+
+/// Вычисляет максимальное отклонение середин рёбер боковой поверхности полой трубы вдоль X
+/// (`x ∈ [0, len_m]`, внешний радиус `r_outer`) от точной цилиндрической поверхности.
+fn max_cylinder_outer_edge_sagitta(
+    tlas: &TlasTable,
+    blas_store: &BlasStore,
+    entry: &TlasEntry,
+    r_outer: f64,
+    len_m: f64,
+) -> TestResult<(f64, usize)> {
+    let parts = tlas.parts_of(entry);
+    assert_eq!(parts.len(), 1, "ожидалась одна меш-часть для трубы");
+    let TlasPartKind::Mesh { blas_id, .. } = parts[0].kind else {
+        return Err(fail("труба обязана быть Tier B (Mesh)"));
+    };
+    let mesh = blas_store.get(blas_id)?;
+    let world_verts: Vec<DVec3> = mesh
+        .vertices()
+        .iter()
+        .map(|&v| parts[0].world_pose.transform_point(v))
+        .collect();
+    let radial = |p: DVec3| p.y.hypot(p.z);
+    let mut max_dev = 0.0_f64;
+    let mut checked_edges = 0usize;
+    for &[i0, i1, i2] in mesh.indices() {
+        let tri = [
+            world_verts[usize::try_from(i0)?],
+            world_verts[usize::try_from(i1)?],
+            world_verts[usize::try_from(i2)?],
+        ];
+        // Пропускаем плоские торцевые крышки при `x = 0` и `x = len_m`.
+        let on_start_cap = tri.iter().all(|p| p.x.abs() <= 1e-3);
+        let on_end_cap = tri.iter().all(|p| (p.x - len_m).abs() <= 1e-3);
+        if on_start_cap || on_end_cap {
+            continue;
+        }
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let on_outer =
+                (radial(a) - r_outer).abs() <= 1e-3 && (radial(b) - r_outer).abs() <= 1e-3;
+            if on_outer {
+                let mid = (a + b) * 0.5;
+                let dev = (radial(mid) - r_outer).abs();
+                max_dev = max_dev.max(dev);
+                checked_edges += 1;
+            }
+        }
+    }
+    Ok((max_dev, checked_edges))
+}
+
+/// Вычисляет максимальное отклонение середин рёбер боковой поверхности 90°-отвода в плоскости XY
+/// (радиус оси `r_dir`, радиус сечения `r_tube`) от точной тороидальной поверхности.
+fn max_torus_elbow_edge_sagitta(
+    tlas: &TlasTable,
+    blas_store: &BlasStore,
+    entry: &TlasEntry,
+    r_dir: f64,
+    r_tube: f64,
+) -> TestResult<(f64, usize)> {
+    let parts = tlas.parts_of(entry);
+    assert_eq!(parts.len(), 1, "ожидалась одна меш-часть для отвода");
+    let TlasPartKind::Mesh { blas_id, .. } = parts[0].kind else {
+        return Err(fail("90-градусный отвод обязан быть Tier B (Mesh)"));
+    };
+    let mesh = blas_store.get(blas_id)?;
+    let world_verts: Vec<DVec3> = mesh
+        .vertices()
+        .iter()
+        .map(|&v| parts[0].world_pose.transform_point(v))
+        .collect();
+    let dist_to_ring = |p: DVec3| (p.x.hypot(p.y) - r_dir).hypot(p.z);
+    let mut max_dev = 0.0_f64;
+    let mut checked_edges = 0usize;
+    for &[i0, i1, i2] in mesh.indices() {
+        let tri = [
+            world_verts[usize::try_from(i0)?],
+            world_verts[usize::try_from(i1)?],
+            world_verts[usize::try_from(i2)?],
+        ];
+        // Пропускаем плоские торцы дуги `0°..90°` (`y = 0` и `x = 0`).
+        let on_start_cap = tri.iter().all(|p| p.y.abs() <= 1e-3);
+        let on_end_cap = tri.iter().all(|p| p.x.abs() <= 1e-3);
+        if on_start_cap || on_end_cap {
+            continue;
+        }
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let on_torus = (dist_to_ring(a) - r_tube).abs() <= 1e-3
+                && (dist_to_ring(b) - r_tube).abs() <= 1e-3;
+            if on_torus {
+                let mid = (a + b) * 0.5;
+                let dev = (dist_to_ring(mid) - r_tube).abs();
+                max_dev = max_dev.max(dev);
+                checked_edges += 1;
+            }
+        }
+    }
+    Ok((max_dev, checked_edges))
+}
+
+/// Верифицирует, что верхняя граница `chord_error_m` реально покрывает фактический прогиб хорд
+/// меша `ifc-lite-geometry 41.1` на полой трубе и 90°-отводе, и не занижается при `chord_segments_default: 128`.
+#[test]
+fn chord_error_upper_bound_covers_actual_ifc_lite_mesh_deviation() -> TestResult {
+    // 1. Полая труба `IfcSweptDiskSolid`: `R_outer = 0.20 м`, `R_inner = 0.10 м`, длина `2.0 м`.
+    let hollow_pipe_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCCARTESIANPOINT((2.,0.,0.));\n\
+         #34=IFCPOLYLINE((#4,#33));\n\
+         #35=IFCSWEPTDISKSOLID(#34,0.20,0.10,$,$);\n\
+         #36=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#35));\n\
+         #37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));\n\
+         #38=IFCPIPESEGMENT('0NormaCoreChd0000038',$,'Полая-Труба-Сагитта',$,$,#32,#37,$,.NOTDEFINED.);\n",
+    );
+    // 2. 90°-отвод `IfcSweptDiskSolid`: `R = 0.50 м`, `r = 0.10 м`.
+    let elbow_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCCIRCLE(#5,0.50);\n\
+         #34=IFCTRIMMEDCURVE(#33,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.T.,.PARAMETER.);\n\
+         #35=IFCSWEPTDISKSOLID(#34,0.10,$,$,$);\n\
+         #36=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#35));\n\
+         #37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));\n\
+         #38=IFCPIPEFITTING('0NormaCoreElb0000038',$,'Отвод-90-Сагитта',$,$,#32,#37,$,.BEND.);\n",
+    );
+
+    let default_cfg = IngestConfig::default();
+    let overstated_cfg = IngestConfig {
+        chord_segments_default: 128,
+        ..IngestConfig::default()
+    };
+    let meta = make_shard_meta(
+        "MEP_ChordVerify",
+        FederationDiscipline::Plumbing,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+
+    // Проверка полой трубы для стандартного и завышенного `chord_segments_default = 128`.
+    let pipe_bundle_def =
+        ingest_single_bundle(hollow_pipe_ifc.as_bytes(), DVec3::ZERO, &meta, &default_cfg)?;
+    let pipe_bundle_128 = ingest_single_bundle(
+        hollow_pipe_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &overstated_cfg,
+    )?;
+    let pipe_entry_def = find_entry_by_step(&pipe_bundle_def.tlas, 38)?;
+    let pipe_entry_128 = find_entry_by_step(&pipe_bundle_128.tlas, 38)?;
+    let TlasPartKind::Mesh {
+        chord_error_m: pipe_err_def,
+        ..
+    } = pipe_bundle_def.tlas.parts_of(pipe_entry_def)[0].kind
+    else {
+        return Err(fail("полая труба обязана быть Tier B (Mesh)"));
+    };
+    let TlasPartKind::Mesh {
+        chord_error_m: pipe_err_128,
+        ..
+    } = pipe_bundle_128.tlas.parts_of(pipe_entry_128)[0].kind
+    else {
+        return Err(fail("полая труба (128) обязана быть Tier B (Mesh)"));
+    };
+    let (pipe_max_dev, pipe_edges) = max_cylinder_outer_edge_sagitta(
+        &pipe_bundle_def.tlas,
+        &pipe_bundle_def.blas_store,
+        pipe_entry_def,
+        0.20,
+        2.0,
+    )?;
+    assert!(
+        pipe_edges >= 24 && pipe_max_dev > 1e-4,
+        "на внешней стенке трубы ожидались поперечные хорды с ненулевым прогибом: edges={pipe_edges}, dev={pipe_max_dev}"
+    );
+    assert!(pipe_err_def > 0.0);
+    assert!(
+        pipe_max_dev <= pipe_err_def + 1e-9,
+        "фактический прогиб трубы ({pipe_max_dev}) превышает оценку chord_error_m ({pipe_err_def})"
+    );
+    assert_near(
+        pipe_err_128,
+        pipe_err_def,
+        1e-12,
+        "завышенный chord_segments_default=128 не должен занижать оценку ниже капа 24 сегментов",
+    );
+    assert!(pipe_max_dev <= pipe_err_128 + 1e-9);
+
+    // Проверка 90°-отвода для стандартного и завышенного `chord_segments_default = 128`.
+    let elbow_bundle_def =
+        ingest_single_bundle(elbow_ifc.as_bytes(), DVec3::ZERO, &meta, &default_cfg)?;
+    let elbow_bundle_128 =
+        ingest_single_bundle(elbow_ifc.as_bytes(), DVec3::ZERO, &meta, &overstated_cfg)?;
+    let elbow_entry_def = find_entry_by_step(&elbow_bundle_def.tlas, 38)?;
+    let elbow_entry_128 = find_entry_by_step(&elbow_bundle_128.tlas, 38)?;
+    let TlasPartKind::Mesh {
+        chord_error_m: elbow_err_def,
+        ..
+    } = elbow_bundle_def.tlas.parts_of(elbow_entry_def)[0].kind
+    else {
+        return Err(fail("90°-отвод обязан быть Tier B (Mesh)"));
+    };
+    let TlasPartKind::Mesh {
+        chord_error_m: elbow_err_128,
+        ..
+    } = elbow_bundle_128.tlas.parts_of(elbow_entry_128)[0].kind
+    else {
+        return Err(fail("90°-отвод (128) обязан быть Tier B (Mesh)"));
+    };
+    let (elbow_max_dev, elbow_edges) = max_torus_elbow_edge_sagitta(
+        &elbow_bundle_def.tlas,
+        &elbow_bundle_def.blas_store,
+        elbow_entry_def,
+        0.50,
+        0.10,
+    )?;
+    assert!(
+        elbow_edges >= 24 && elbow_max_dev > 1e-4,
+        "на боковой поверхности отвода ожидались хорды с ненулевым прогибом: edges={elbow_edges}, dev={elbow_max_dev}"
+    );
+    assert!(elbow_err_def > 0.0);
+    assert!(
+        elbow_max_dev <= elbow_err_def + 1e-9,
+        "фактический прогиб отвода ({elbow_max_dev}) превышает оценку chord_error_m ({elbow_err_def})"
+    );
+    assert_near(
+        elbow_err_128,
+        elbow_err_def,
+        1e-12,
+        "завышенный chord_segments_default=128 не должен занижать оценку отвода ниже капа 24/32 сегментов",
+    );
+    assert!(elbow_max_dev <= elbow_err_128 + 1e-9);
+    Ok(())
+}
+
+/// Проверяет консервативную Fail-Closed оценку `chord_error_m` для `IfcIShapeProfileDef` со скруглениями,
+/// `IfcFaceBasedSurfaceModel` и представления `Body-FallBack` (без `Body`) на криволинейной экструзии.
+#[test]
+fn fail_closed_chord_error_for_non_planar_and_non_body_representations() -> TestResult {
+    // 1. Балка `#38` с `IfcIShapeProfileDef` со скруглением `FilletRadius = 0.015`.
+    // 2. Элемент `#70` с `IfcFaceBasedSurfaceModel` (замкнутая поверхность параллелепипеда).
+    // 3. Колонна `#90` с представлением `Body-FallBack` (без `Body`) на наклонной круговой экструзии.
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCISHAPEPROFILEDEF(.AREA.,'I400',$,0.2,0.4,0.01,0.02,0.015,$,$);\n\
+         #34=IFCEXTRUDEDAREASOLID(#33,$,#7,4.);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34));\n\
+         #36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n\
+         #38=IFCBEAM('0NormaCoreNpn0000038',$,'Двутавр-Со-Скруглением',$,$,#32,#36,$,.BEAM.);\n\
+         #40=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #41=IFCCARTESIANPOINT((1.,0.,0.));\n\
+         #42=IFCCARTESIANPOINT((1.,1.,0.));\n\
+         #43=IFCCARTESIANPOINT((0.,1.,0.));\n\
+         #44=IFCCARTESIANPOINT((0.,0.,1.));\n\
+         #45=IFCCARTESIANPOINT((1.,0.,1.));\n\
+         #46=IFCCARTESIANPOINT((1.,1.,1.));\n\
+         #47=IFCCARTESIANPOINT((0.,1.,1.));\n\
+         #48=IFCPOLYLOOP((#40,#43,#42,#41));\n\
+         #49=IFCPOLYLOOP((#44,#45,#46,#47));\n\
+         #50=IFCPOLYLOOP((#40,#41,#45,#44));\n\
+         #51=IFCPOLYLOOP((#41,#42,#46,#45));\n\
+         #52=IFCPOLYLOOP((#42,#43,#47,#46));\n\
+         #53=IFCPOLYLOOP((#43,#40,#44,#47));\n\
+         #54=IFCFACEOUTERBOUND(#48,.T.);\n\
+         #55=IFCFACEOUTERBOUND(#49,.T.);\n\
+         #56=IFCFACEOUTERBOUND(#50,.T.);\n\
+         #57=IFCFACEOUTERBOUND(#51,.T.);\n\
+         #58=IFCFACEOUTERBOUND(#52,.T.);\n\
+         #59=IFCFACEOUTERBOUND(#53,.T.);\n\
+         #60=IFCFACE((#54));\n\
+         #61=IFCFACE((#55));\n\
+         #62=IFCFACE((#56));\n\
+         #63=IFCFACE((#57));\n\
+         #64=IFCFACE((#58));\n\
+         #65=IFCFACE((#59));\n\
+         #66=IFCCONNECTEDFACESET((#60,#61,#62,#63,#64,#65));\n\
+         #67=IFCFACEBASEDSURFACEMODEL((#66));\n\
+         #68=IFCSHAPEREPRESENTATION(#6,'Body','SurfaceModel',(#67));\n\
+         #69=IFCPRODUCTDEFINITIONSHAPE($,$,(#68));\n\
+         #70=IFCBUILDINGELEMENTPROXY('0NormaCoreNpn0000070',$,'Поверхностная-Модель',$,$,#32,#69,$,.ELEMENT.);\n\
+         #80=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.25);\n\
+         #81=IFCDIRECTION((0.2,0.,0.98));\n\
+         #82=IFCEXTRUDEDAREASOLID(#80,$,#81,3.);\n\
+         #83=IFCSHAPEREPRESENTATION(#6,'Body-FallBack','SweptSolid',(#82));\n\
+         #84=IFCPRODUCTDEFINITIONSHAPE($,$,(#83));\n\
+         #90=IFCCOLUMN('0NormaCoreNpn0000090',$,'Колонна-Body-FallBack',$,$,#32,#84,$,.COLUMN.);\n\
+         #91=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreNpn0000091',$,$,$,(#38,#70,#90),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "KR_NonPlanarAndFallback",
+        FederationDiscipline::Structure,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+
+    // Проверка 1: `IfcIShapeProfileDef` со скруглениями.
+    let i_beam = find_entry_by_step(&bundle.tlas, 38)?;
+    assert_eq!(i_beam.quality, GeometryQuality::Approximate);
+    let TlasPartKind::Mesh {
+        chord_error_m: i_beam_err,
+        ..
+    } = bundle.tlas.parts_of(i_beam)[0].kind
+    else {
+        return Err(fail(
+            "двутавр IfcIShapeProfileDef обязан быть Tier B (Mesh)",
+        ));
+    };
+    assert!(
+        i_beam_err >= COMPLEX_CURVE_CHORD_ERROR_M,
+        "IfcIShapeProfileDef со скруглениями обязан иметь chord_error_m >= {COMPLEX_CURVE_CHORD_ERROR_M}, получено {i_beam_err}"
+    );
+
+    // Проверка 2: `IfcFaceBasedSurfaceModel`.
+    let surface_elem = find_entry_by_step(&bundle.tlas, 70)?;
+    assert_eq!(surface_elem.quality, GeometryQuality::Approximate);
+    let TlasPartKind::Mesh {
+        chord_error_m: surf_err,
+        ..
+    } = bundle.tlas.parts_of(surface_elem)[0].kind
+    else {
+        return Err(fail("IfcFaceBasedSurfaceModel обязан быть Tier B (Mesh)"));
+    };
+    assert!(
+        surf_err >= COMPLEX_CURVE_CHORD_ERROR_M,
+        "IfcFaceBasedSurfaceModel обязан иметь chord_error_m >= {COMPLEX_CURVE_CHORD_ERROR_M}, получено {surf_err}"
+    );
+
+    // Проверка 3: представление `Body-FallBack` без `Body` на `IfcCircleProfileDef`.
+    let fallback_col = find_entry_by_step(&bundle.tlas, 90)?;
+    assert_eq!(fallback_col.quality, GeometryQuality::Approximate);
+    let TlasPartKind::Mesh {
+        chord_error_m: fb_err,
+        ..
+    } = bundle.tlas.parts_of(fallback_col)[0].kind
+    else {
+        return Err(fail(
+            "наклонная колонна в Body-FallBack обязана быть Tier B (Mesh)",
+        ));
+    };
+    let expected_circle_err = circle_chord_error(0.25, 36);
+    assert!(
+        fb_err > 0.0 && fb_err >= expected_circle_err - 1e-12,
+        "Body-FallBack на IfcCircleProfileDef обязан иметь chord_error_m >= {expected_circle_err}, получено {fb_err}"
+    );
+    Ok(())
+}
+
+/// Проверяет, что два шарда (`VK` и `OV`) с одинаковым `STEP #122` для `IfcSystem` получают
+/// непересекающиеся федеративные `SystemId`, и стыкующиеся в одной точке трубы НЕ соединяются.
+#[test]
+fn multishard_federation_assigns_disjoint_system_ids_for_same_step_id() -> TestResult {
+    let build_pipe_shard = |x0: f64, x1: f64, tag: &str| -> String {
+        build_minimal_ifc(
+            DEFAULT_METRE_UNITS,
+            &format!(
+                "#30=IFCCARTESIANPOINT((0.,0.,1.));\n\
+                 #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+                 #32=IFCLOCALPLACEMENT(#15,#31);\n\
+                 #33=IFCCARTESIANPOINT(({x0:.3},0.,0.));\n\
+                 #34=IFCCARTESIANPOINT(({x1:.3},0.,0.));\n\
+                 #35=IFCPOLYLINE((#33,#34));\n\
+                 #36=IFCSWEPTDISKSOLID(#35,0.05,$,$,$);\n\
+                 #37=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#36));\n\
+                 #38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));\n\
+                 #39=IFCPIPESEGMENT('0NormaCore{tag}0000039',$,'Труба-{tag}',$,$,#32,#38,$,.NOTDEFINED.);\n\
+                 #122=IFCSYSTEM('0NormaCore{tag}0000122',$,'Система-{tag}',$,$);\n\
+                 #123=IFCRELASSIGNSTOGROUP('0NormaCore{tag}0000123',$,$,$,(#39),$,#122);\n\
+                 #124=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCore{tag}0000124',$,$,$,(#39),#16);\n"
+            ),
+        )
+    };
+    let vk_ifc = build_pipe_shard(0.0, 2.0, "VK01");
+    let ov_ifc = build_pipe_shard(2.0, 4.0, "OV01");
+
+    let mut federation = ModelFederation::new("vk-ov-disjoint", DVec3::ZERO)?;
+    let mut blas_store = BlasStore::in_memory(MemoryBudget::default_workstation());
+    let cfg = IngestConfig::default();
+
+    let vk_meta = make_shard_meta(
+        "VK",
+        FederationDiscipline::Plumbing,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let ov_meta = make_shard_meta(
+        "OV",
+        FederationDiscipline::Hvac,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let vk_out = run_ingest_shared(
+        vk_ifc.as_bytes(),
+        &vk_meta,
+        &mut federation,
+        &mut blas_store,
+        &cfg,
+    )?;
+    let ov_out = run_ingest_shared(
+        ov_ifc.as_bytes(),
+        &ov_meta,
+        &mut federation,
+        &mut blas_store,
+        &cfg,
+    )?;
+    assert_eq!(vk_out.port_endpoints.len(), 2);
+    assert_eq!(ov_out.port_endpoints.len(), 2);
+
+    // Проверяем точный мировой контакт торцов в точке `(2.0, 0.0, 1.0)`.
+    let contact_pt = DVec3::new(2.0, 0.0, 1.0);
+    assert!(
+        vk_out
+            .port_endpoints
+            .iter()
+            .any(|ep| (ep.position - contact_pt).length() <= 1e-6),
+        "труба VK обязана иметь торец в точке контакта (2, 0, 1)"
+    );
+    assert!(
+        ov_out
+            .port_endpoints
+            .iter()
+            .any(|ep| (ep.position - contact_pt).length() <= 1e-6),
+        "труба OV обязана иметь торец в точке контакта (2, 0, 1)"
+    );
+
+    let mut port_topo = PortTopology::default();
+    port_topo.push_shard_topology(
+        &vk_out.port_edges,
+        &vk_out.aggregate_pairs,
+        vk_out.port_endpoints.clone(),
+    )?;
+    port_topo.push_shard_topology(
+        &ov_out.port_edges,
+        &ov_out.aggregate_pairs,
+        ov_out.port_endpoints.clone(),
+    )?;
+    port_topo.finalize_endpoint_index();
+
+    let tlas = TlasTable::from_shards(vec![vk_out, ov_out])?;
+    let vk_pipe = tlas
+        .entry(EntityId(0))
+        .ok_or_else(|| fail("не найдена труба VK"))?;
+    let ov_pipe = tlas
+        .entry(EntityId(1))
+        .ok_or_else(|| fail("не найдена труба OV"))?;
+
+    assert!(vk_pipe.system_id.is_some());
+    assert!(ov_pipe.system_id.is_some());
+    assert_ne!(
+        vk_pipe.system_id, ov_pipe.system_id,
+        "системы с одинаковым STEP #122 в разных шардах обязаны иметь разные федеративные SystemId"
+    );
+    assert_eq!(vk_pipe.system_id, Some(SystemId(1)));
+    assert_eq!(ov_pipe.system_id, Some(SystemId((1 << 16) | 1)));
+
+    let mut ov_targets = RoaringBitmap::new();
+    ov_targets.insert(ov_pipe.entity_id.0);
+    let mut vk_targets = RoaringBitmap::new();
+    vk_targets.insert(vk_pipe.entity_id.0);
+    assert!(!port_topo.are_connected(vk_pipe.entity_id, ov_pipe.entity_id));
+    assert!(
+        !port_topo.is_connected_to_any(vk_pipe.entity_id, &ov_targets, 4),
+        "трубы из разных систем VK и OV не должны соединяться даже при точном контакте торцов"
+    );
+    assert!(!port_topo.is_connected_to_any(ov_pipe.entity_id, &vk_targets, 4));
+    Ok(())
+}
+
+/// Проверяет, что два прямоугольных `IfcDuctSegment` (`0.4 × 0.2 м`, длина `2.0 м`) встык попадают
+/// в Tier A `Cuboid`, генерируют по 2 `PortEndpoint` вдоль продольной оси и соединяются в `PortTopology`.
+#[test]
+fn rectangular_tier_a_duct_generates_port_endpoints_for_geometric_fallback() -> TestResult {
+    // Воздуховоды экструдированы вдоль локальной оси Z, повёрнутой в мировую ось +X (`Axis=(1,0,0)`):
+    // 1-й сегмент: `x ∈ [0, 2]`, 2-й сегмент: `x ∈ [2, 4]`, `y = 0`, `z = 2.5`.
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCDIRECTION((1.,0.,0.));\n\
+         #31=IFCDIRECTION((0.,0.,1.));\n\
+         #32=IFCCARTESIANPOINT((0.,0.,2.5));\n\
+         #33=IFCAXIS2PLACEMENT3D(#32,#30,#31);\n\
+         #34=IFCLOCALPLACEMENT(#15,#33);\n\
+         #35=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.2);\n\
+         #36=IFCEXTRUDEDAREASOLID(#35,$,#7,2.0);\n\
+         #37=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#36));\n\
+         #38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));\n\
+         #39=IFCDUCTSEGMENT('0NormaCoreDct0000039',$,'Воздуховод-1',$,$,#34,#38,$,.RIGIDSEGMENT.);\n\
+         #42=IFCCARTESIANPOINT((2.,0.,2.5));\n\
+         #43=IFCAXIS2PLACEMENT3D(#42,#30,#31);\n\
+         #44=IFCLOCALPLACEMENT(#15,#43);\n\
+         #45=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.2);\n\
+         #46=IFCEXTRUDEDAREASOLID(#45,$,#7,2.0);\n\
+         #47=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#46));\n\
+         #48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));\n\
+         #49=IFCDUCTSEGMENT('0NormaCoreDct0000049',$,'Воздуховод-2',$,$,#44,#48,$,.RIGIDSEGMENT.);\n\
+         #50=IFCSYSTEM('0NormaCoreDct0000050',$,'Приток-П1',$,$);\n\
+         #51=IFCRELASSIGNSTOGROUP('0NormaCoreDct0000051',$,$,$,(#39,#49),$,#50);\n\
+         #52=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreDct0000052',$,$,$,(#39,#49),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "OV_RectDucts",
+        FederationDiscipline::Hvac,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.tier_a_count, 2);
+    assert_eq!(bundle.output.diagnostics.tier_b_count, 0);
+    assert_eq!(bundle.output.port_edges, Vec::<(EntityId, EntityId)>::new());
+
+    let duct1 = find_entry_by_step(&bundle.tlas, 39)?;
+    let duct2 = find_entry_by_step(&bundle.tlas, 49)?;
+    for (label, duct) in [("Воздуховод-1", duct1), ("Воздуховод-2", duct2)] {
+        assert_eq!(duct.kind, GeoElementKind::Duct);
+        assert_eq!(duct.quality, GeometryQuality::Exact);
+        let parts = bundle.tlas.parts_of(duct);
+        assert_eq!(parts.len(), 1);
+        let TlasPartKind::Analytic(prim) = parts[0].kind else {
+            return Err(fail(format!("{label} обязан быть Tier A")));
+        };
+        assert!(
+            prim.as_cuboid().is_some(),
+            "{label} обязан классифицироваться как AnalyticPrimitive::Cuboid"
+        );
+        let eps: Vec<_> = bundle
+            .output
+            .port_endpoints
+            .iter()
+            .filter(|ep| ep.entity_id == duct.entity_id)
+            .collect();
+        assert_eq!(
+            eps.len(),
+            2,
+            "{label} обязан сгенерировать ровно 2 PortEndpoint"
+        );
+        for ep in eps {
+            let ax = ep
+                .axis
+                .ok_or_else(|| fail(format!("у торца {label} отсутствует ось")))?;
+            assert!(
+                ax.x.abs() > 0.999,
+                "ось торца {label} обязана быть направлена вдоль продольной оси X, получено {ax:?}"
+            );
+        }
+    }
+
+    let mut topo = PortTopology::default();
+    topo.ingest_shard_topology(
+        &bundle.output.port_edges,
+        &bundle.output.aggregate_pairs,
+        bundle.output.port_endpoints,
+    )?;
+    assert!(
+        topo.are_connected(duct1.entity_id, duct2.entity_id),
+        "прямоугольные воздуховоды Tier A встык обязаны соединиться геометрическим fallback"
+    );
+    assert!(topo.are_connected(duct2.entity_id, duct1.entity_id));
+    Ok(())
+}
+
+/// Проверяет таксономию `is_ingestible_product` и `classify_geo_kind` (плюс сквозной инжест)
+/// для арматуры/оборудования, сборочных элементов и отсеиваемых типов `IFC`.
+#[test]
+fn valve_and_building_element_part_ingested_via_ifc_taxonomy() -> TestResult {
+    let terminal_types = [
+        "IfcValve",
+        "IfcElectricDistributionBoard",
+        "IfcPump",
+        "IfcFan",
+    ];
+    for name in terminal_types {
+        assert!(
+            is_ingestible_product(name),
+            "{name} обязан приниматься is_ingestible_product"
+        );
+        assert_eq!(
+            classify_geo_kind(name),
+            GeoElementKind::Terminal,
+            "{name} обязан классифицироваться как GeoElementKind::Terminal"
+        );
+    }
+    for name in ["IfcBuildingElementPart", "IfcElementAssembly"] {
+        assert!(
+            is_ingestible_product(name),
+            "{name} обязан приниматься is_ingestible_product"
+        );
+        assert_eq!(classify_geo_kind(name), GeoElementKind::Other);
+    }
+    for rejected in [
+        "IfcWallType",
+        "IfcDistributionPort",
+        "IfcVirtualElement",
+        "IfcProjectionElement",
+    ] {
+        assert!(
+            !is_ingestible_product(rejected),
+            "{rejected} обязан отклоняться is_ingestible_product"
+        );
+    }
+
+    // Короткий сквозной инжест со всеми 6 принимаемыми и 2 отсеиваемыми элементами.
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,0.4);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n\
+         #33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));\n\
+         #40=IFCVALVE('0NormaCoreTax0000040',$,'Клапан',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #41=IFCELECTRICDISTRIBUTIONBOARD('0NormaCoreTax0000041',$,'Электрощит',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #42=IFCPUMP('0NormaCoreTax0000042',$,'Насос',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #43=IFCFAN('0NormaCoreTax0000043',$,'Вентилятор',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #44=IFCBUILDINGELEMENTPART('0NormaCoreTax0000044',$,'Деталь',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #45=IFCELEMENTASSEMBLY('0NormaCoreTax0000045',$,'Сборка',$,$,#15,#33,$,.NOTDEFINED.,.NOTDEFINED.);\n\
+         #46=IFCVIRTUALELEMENT('0NormaCoreTax0000046',$,'Виртуальный',$,$,#15,#33,$);\n\
+         #47=IFCPROJECTIONELEMENT('0NormaCoreTax0000047',$,'Выступ',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #48=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreTax0000048',$,$,$,(#40,#41,#42,#43,#44,#45,#46,#47),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "MEP_Taxonomy",
+        FederationDiscipline::Plumbing,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(
+        bundle.tlas.len(),
+        6,
+        "в TLAS обязаны попасть ровно 6 принимаемых продуктов, без IfcVirtualElement и IfcProjectionElement"
+    );
+    for step_id in [40u32, 41, 42, 43] {
+        assert_eq!(
+            find_entry_by_step(&bundle.tlas, step_id)?.kind,
+            GeoElementKind::Terminal
+        );
+    }
+    for step_id in [44u32, 45] {
+        assert_eq!(
+            find_entry_by_step(&bundle.tlas, step_id)?.kind,
+            GeoElementKind::Other
+        );
+    }
+    assert!(find_entry_by_step(&bundle.tlas, 46).is_err());
+    assert!(find_entry_by_step(&bundle.tlas, 47).is_err());
+    Ok(())
+}
+
+/// Проверяет, что превышение `IngestConfig::max_shard_parts` возвращает `GeoError::BudgetExceeded`
+/// и оставляет `ModelFederation` полностью неизменной (`shards().is_empty()`).
+#[test]
+fn max_shard_parts_exceeded_returns_budget_exceeded_without_mutating_federation() -> TestResult {
+    let raw_bytes = fs::read(fixture_path("clean-office-floor.ifc"))?;
+    let mut federation = ModelFederation::new("max-parts-budget", DVec3::ZERO)?;
+    let mut blas_store = BlasStore::in_memory(MemoryBudget::default_workstation());
+    let meta = make_shard_meta(
+        "AR_PartsLimit",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let cfg = IngestConfig {
+        max_shard_parts: 1,
+        ..IngestConfig::default()
+    };
+
+    let res = run_ingest_shared(&raw_bytes, &meta, &mut federation, &mut blas_store, &cfg);
+    assert!(
+        matches!(res, Err(GeoError::BudgetExceeded(_))),
+        "превышение max_shard_parts обязано вернуть Err(GeoError::BudgetExceeded(_)), получено {res:?}"
+    );
+    assert!(
+        federation.shards().is_empty(),
+        "после BudgetExceeded по max_shard_parts федерация не должна регистрировать шард"
+    );
+    assert_eq!(federation.total_entities(), 0);
+    Ok(())
+}
+
+/// Проверяет защиту от CPU-DoS в `capture_brep`: на 11-уровневом ветвящемся DAG `IfcMappedItem`
+/// на `IfcAdvancedBrep` при `max_brep_bytes_remaining = 64` вызов `try_extract_tier_a_and_meta`
+/// завершается мгновенно, возвращает `refine_source: None` и списывает `brep_bytes_used == 64`.
+#[test]
+fn capture_brep_cpu_dos_budget_depletes_and_attempts_once_per_product() -> TestResult {
+    let mut dag_body = String::from(
+        "#41=IFCCARTESIANPOINT((0.,0.,1.));\n\
+         #42=IFCCARTESIANPOINT((4.,0.,1.));\n\
+         #43=IFCCARTESIANPOINT((4.,4.,1.));\n\
+         #44=IFCCARTESIANPOINT((0.,4.,1.));\n\
+         #45=IFCAXIS2PLACEMENT3D(#41,$,$);\n\
+         #46=IFCPLANE(#45);\n\
+         #47=IFCPOLYLOOP((#41,#42,#43,#44));\n\
+         #48=IFCFACEOUTERBOUND(#47,.T.);\n\
+         #49=IFCADVANCEDFACE((#48),#46,.T.);\n\
+         #50=IFCCLOSEDSHELL((#49));\n\
+         #51=IFCADVANCEDBREP(#50);\n\
+         #52=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedBrep',(#51));\n\
+         #53=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#4,1.,$);\n",
+    );
+    let mut prev_rep = 52u32;
+    for level in 0u32..11 {
+        let base = 100 + level * 10;
+        let map_id = base;
+        let item_a = base + 1;
+        let item_b = base + 2;
+        let rep_id = base + 3;
+        let _ = write!(
+            dag_body,
+            "#{map_id}=IFCREPRESENTATIONMAP(#5,#{prev_rep});\n\
+             #{item_a}=IFCMAPPEDITEM(#{map_id},#53);\n\
+             #{item_b}=IFCMAPPEDITEM(#{map_id},#53);\n\
+             #{rep_id}=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#{item_a},#{item_b}));\n"
+        );
+        prev_rep = rep_id;
+    }
+    let _ = write!(
+        dag_body,
+        "#900=IFCPRODUCTDEFINITIONSHAPE($,$,(#{prev_rep}));\n\
+         #901=IFCSLAB('0NormaCoreBds0000901',$,'Brep-DAG-11-Уровней',$,$,#15,#900,$,.NOTDEFINED.);\n"
+    );
+    let dag_ifc = build_minimal_ifc(DEFAULT_METRE_UNITS, &dag_body);
+
+    let res = run_analytic_extract_for_step(dag_ifc.as_bytes(), 901, false, true, 64)?;
+    assert!(
+        res.refine_source.is_none(),
+        "при бюджете 64 байта RawBrepStep не может быть захвачен"
+    );
+    assert_eq!(
+        res.brep_bytes_used, 64,
+        "при BudgetExceeded внутри extract_minimal_step_subgraph обязан списываться весь доступный бюджет 64 байта"
+    );
+    assert!(res.chord_error_m >= COMPLEX_CURVE_CHORD_ERROR_M);
+    Ok(())
+}
+
+/// Проверяет, что агрегат-родитель (`IfcStair` без геометрии, без `IfcRelContainedInSpatialStructure`
+/// и без `ObjectPlacement`) на двухэтажном здании пересчитывает `storey` на Этаж 2 по Z-центру марша.
+#[test]
+fn aggregate_parent_z_fallback_updates_storey() -> TestResult {
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#25=IFCBUILDINGSTOREY('0NormaCoreZfb0000025',$,'Этаж 2',$,$,$,$,$,.ELEMENT.,6.);\n\
+         #26=IFCRELAGGREGATES('0NormaCoreZfb0000026',$,$,$,#14,(#25));\n\
+         #40=IFCSTAIR('0NormaCoreZfb0000040',$,'Лестница-БезРазмещения',$,$,$,$,$,.NOTDEFINED.);\n\
+         #41=IFCCARTESIANPOINT((2.,2.,6.5));\n\
+         #42=IFCAXIS2PLACEMENT3D(#41,$,$);\n\
+         #43=IFCLOCALPLACEMENT(#15,#42);\n\
+         #44=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.4,1.2);\n\
+         #45=IFCEXTRUDEDAREASOLID(#44,$,#7,0.2);\n\
+         #46=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#45));\n\
+         #47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));\n\
+         #48=IFCSTAIRFLIGHT('0NormaCoreZfb0000048',$,'Марш-На-6.5м',$,$,#43,#47,$,10,9,0.15,0.3,.STRAIGHT.);\n\
+         #49=IFCRELAGGREGATES('0NormaCoreZfb0000049',$,$,$,#40,(#48));\n",
+    );
+    let meta = make_shard_meta(
+        "AR_AggZFallback",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    let storeys = bundle.tlas.storeys().storeys();
+    assert_eq!(storeys.len(), 2);
+    let lower_storey = storeys[0].id;
+    let upper_storey = storeys[1].id;
+    assert_ne!(lower_storey, upper_storey);
+
+    let stair = find_entry_by_step(&bundle.tlas, 40)?;
+    let flight = find_entry_by_step(&bundle.tlas, 48)?;
+    assert_eq!(stair.quality, GeometryQuality::Exact);
+    assert_eq!(stair.part_count, 1);
+    assert_eq!(
+        flight.storey, upper_storey,
+        "марш на z = 6.5 м обязан попасть на Этаж 2"
+    );
+    assert_eq!(
+        stair.storey, upper_storey,
+        "после resolve_aggregates_bottom_up родитель IfcStair обязан пересчитать storey на Этаж 2, а не StoreyId(0)"
+    );
+    assert_ne!(stair.storey, StoreyId(0));
     Ok(())
 }
