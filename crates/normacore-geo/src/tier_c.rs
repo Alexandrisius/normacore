@@ -29,7 +29,13 @@ const MIN_OPEN: u32 = 4; // Минимум сегментов открытой �
 const MIN_ARC: u32 = 8; // Минимум сегментов направляющей дуги `SweptArc`.
 const MAX_GRID_CELLS: u64 = 131_072; // Лимит `n_arc * n_tube` (защита от OOM).
 const GRID_DENOM: u64 = 1_024; // Знаменатель масштабирования сетки `SweptArc`.
-const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits(); // Биты `-0.0` для нормализации CLI.
+// Минимальный белый список переменных окружения для изолированного CLI `IfcConvert`.
+#[cfg(windows)]
+const CLI_ENV_WHITELIST: &[&str] = &["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"];
+#[cfg(unix)]
+const CLI_ENV_WHITELIST: &[&str] = &["PATH", "LD_LIBRARY_PATH", "TMPDIR"];
+#[cfg(not(any(windows, unix)))]
+const CLI_ENV_WHITELIST: &[&str] = &["PATH"];
 static NEXT_WORK_DIR_ID: AtomicU64 = AtomicU64::new(0); // Счётчик каталогов `TempWorkDir`.
 /// Короткий псевдоним результата для приватных вспомогательных функций модуля.
 type GeoRes<T> = Result<T, GeoError>;
@@ -197,12 +203,13 @@ fn build_swept(dr: f64, tr: f64, arc: (f64, f64), pose: DPose3, err: f64) -> Geo
         return Err(InvalidGeometry("невалидные параметры SweptArc"));
     }
     let (theta0, sweep_pos, is_full) = canonical_arc(arc.0, arc.1)?;
-    let (raw_arc, _) = segments_for_chord_error(outer_r, err, sweep_pos, MIN_ARC);
-    let (raw_tube, _) = segments_for_chord_error(tr, err, TAU, MIN_CIRC);
+    let half_err = 0.5 * err;
+    let (raw_arc, _) = segments_for_chord_error(outer_r, half_err, sweep_pos, MIN_ARC);
+    let (raw_tube, _) = segments_for_chord_error(tr, half_err, TAU, MIN_CIRC);
     let (n_arc, n_tube) = clamp_swept_grid(raw_arc, raw_tube);
-    // Пересчитываем фактическую ошибку хорды по реально построенной сетке (`Fail-Closed`).
+    // Суммируем ошибки хорды дуги и поперечного сечения для честной верхней оценки (`Fail-Closed`).
     let actual_err = chord_error_for_segments(outer_r, sweep_pos, n_arc)
-        .max(chord_error_for_segments(tr, TAU, n_tube));
+        + chord_error_for_segments(tr, TAU, n_tube);
     let rings = if is_full { n_arc } else { n_arc + 1 };
     let nt_u = usize::try_from(n_tube).map_err(|_| BudgetExceeded("SweptArc"))?;
     let r_u = usize::try_from(rings).map_err(|_| BudgetExceeded("SweptArc"))?;
@@ -275,6 +282,8 @@ pub fn parse_obj_to_blas_mesh(obj_bytes: &[u8], chord_error_m: f64) -> Result<Bl
                     let s = tok.split('/').next().unwrap_or("");
                     let raw = s.parse::<i64>().map_err(|_| InvalidGeometry("индекс f"))?;
                     face.push(resolve_obj_index(raw, verts.len())?);
+                    let est_tris = tris.len().saturating_add(face.len().saturating_sub(2));
+                    ensure_blas_budget(verts.len(), est_tris)?;
                 }
                 let Some((&v0, rest)) = face.split_first().filter(|(_, r)| r.len() >= 2) else {
                     return Err(InvalidGeometry("грань f содержит < 3 вершин"));
@@ -328,6 +337,17 @@ fn resolve_obj_index(raw: i64, len: usize) -> GeoRes<u32> {
         .ok_or(InvalidGeometry("индекс .obj вне границ"))?;
     u32::try_from(k).map_err(|_| BudgetExceeded("индекс .obj > u32"))
 }
+/// Создаёт временный подкаталог с правами `0o700` на Unix для изоляции от других пользователей.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+/// Создаёт временный подкаталог на не-Unix платформах.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir(dir)
+}
 /// RAII-страж уникального временного каталога одного запуска `IfcConvertFallback`.
 struct TempWorkDir(PathBuf);
 impl TempWorkDir {
@@ -338,7 +358,7 @@ impl TempWorkDir {
         for _ in 0..16_u8 {
             let seq = NEXT_WORK_DIR_ID.fetch_add(1, Ordering::Relaxed);
             let dir = cache_dir.join(format!("nc_tier_c_{pid}_{seq}"));
-            match fs::create_dir(&dir) {
+            match create_private_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(GeoError::Io(e)),
@@ -362,10 +382,9 @@ fn wait_child(child: &mut Child, timeout: Duration, step_id: u32) -> GeoRes<()> 
             res => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let msg = if let Err(e) = res {
-                    format!("ошибка ожидания IfcConvert: {e}")
-                } else {
-                    "превышен таймаут внешнего процесса IfcConvert".into()
+                let msg = match res {
+                    Err(e) => format!("ошибка ожидания IfcConvert: {e}"),
+                    Ok(_) => "превышен таймаут внешнего процесса IfcConvert".into(),
                 };
                 return Err(ExternalFallback(msg));
             }
@@ -415,21 +434,34 @@ impl ExternalBrepFallback for IfcConvertFallback {
             return Err(InvalidGeometry("невалидные параметры BrepRefineRequest"));
         }
         let work_dir = TempWorkDir::create_in(&self.cache_dir)?;
-        let (in_path, out_path) = (work_dir.0.join("input.ifc"), work_dir.0.join("output.obj"));
-        fs::write(&in_path, &req.minimal_ifc_bytes)?;
+        let out_path = work_dir.0.join("output.obj");
+        fs::write(work_dir.0.join("input.ifc"), &req.minimal_ifc_bytes)?;
+        // Абсолютизируем относительный путь с разделителями до смены `current_dir`.
+        let exe = if self.executable.components().count() > 1 && self.executable.is_relative() {
+            std::env::current_dir()?.join(&self.executable)
+        } else {
+            self.executable.clone()
+        };
         let def = def_in.clamp(1e-5, 0.01);
         let (def_arg, off) = (format!("{def:.6}"), -rtc);
-        let nz = |v: f64| if v.to_bits() == NEG_ZERO_BITS { 0.0 } else { v };
-        let (ox, oy, oz) = (nz(off.x), nz(off.y), nz(off.z));
+        let norm = |v: f64| if v.abs() < 0.5e-6 { 0.0 } else { v };
+        let (ox, oy, oz) = (norm(off.x), norm(off.y), norm(off.z));
         // Единый аргумент `--model-offset=...` со знаком минус против `boost::program_options`.
         let off_arg = format!("--model-offset={ox:.6};{oy:.6};{oz:.6}");
-        let mut child = Command::new(&self.executable)
-            .args([in_path.as_os_str(), out_path.as_os_str()])
-            .args(["--kernel", "opencascade", "--mesher-linear-deflection"])
-            .args([def_arg.as_str(), off_arg.as_str()])
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&work_dir.0)
+            .env_clear()
+            .args(["input.ifc", "output.obj", "--kernel", "opencascade"])
+            .args(["--mesher-linear-deflection", &def_arg, &off_arg])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for &key in CLI_ENV_WHITELIST {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| ExternalFallback(format!("сбой запуска IfcConvert: {e}")))?;
         wait_child(&mut child, self.timeout, req.step_id)?;
@@ -442,8 +474,15 @@ impl ExternalBrepFallback for IfcConvertFallback {
         if meta.len() > max_obj {
             return Err(BudgetExceeded("выходной .obj превышает 32 МБ"));
         }
+        let file = fs::File::open(&out_path)?;
+        // Повторная проверка дескриптора закрывает TOCTOU-окно между `symlink_metadata` и `open`.
+        if !file.metadata()?.file_type().is_file() {
+            return Err(ExternalFallback(
+                "выходной .obj не является обычным файлом".into(),
+            ));
+        }
         let (mut obj, lim) = (Vec::new(), max_obj.saturating_add(1));
-        fs::File::open(&out_path)?.take(lim).read_to_end(&mut obj)?;
+        file.take(lim).read_to_end(&mut obj)?;
         if obj.len() > MAX_OBJ_BYTES {
             return Err(BudgetExceeded("выходной .obj превысил 32 МБ"));
         }

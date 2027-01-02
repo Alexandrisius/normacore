@@ -1,20 +1,14 @@
-//! Сканер реляционных связей `IFC`, классификатор `GeoElementKind` и извлечение
-//! минимального `STEP`-подграфа для внешнего перетесселятора Tier C.
+//! Сканер реляционных связей `IFC` и классификатор `GeoElementKind`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityScanner};
-use rustc_hash::FxHashMap;
 
+pub use crate::ifc_step_subgraph::extract_minimal_step_subgraph;
 use crate::types::{GeoElementKind, GeoError, SystemId};
 
 /// Максимально допустимая глубина дерева агрегации `IfcRelAggregates` (защита от `DoS`).
 pub const MAX_AGGREGATE_DEPTH: usize = 64;
-/// Заголовок минимального самодостаточного `ISO-10303-21` файла для Tier C.
-const STEP_HEADER: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('NormaCore Tier C subgraph'),'2;1');\nFILE_NAME('subgraph.ifc','2026-01-01T00:00:00',(''),(''),'NormaCore','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n";
-/// Завершающая секция минимального `ISO-10303-21` файла.
-const STEP_FOOTER: &[u8] = b"ENDSEC;\nEND-ISO-10303-21;\n";
 /// Дополнительные точные имена строительных/инженерных продуктов `IFC`, индексируемых в `TLAS`.
 const EXTRA_PRODUCTS: &str = "IFCRAILING|IFCROOF|IFCFOOTING|IFCPILE|IFCRAMP|IFCRAMPFLIGHT|IFCCOVERING|IFCFURNISHINGELEMENT|IFCFURNITURE|IFCBUILDINGELEMENTPROXY|IFCFLOWSEGMENT|IFCFLOWFITTING|IFCFLOWCONTROLLER|IFCFLOWMOVINGDEVICE|IFCFLOWSTORAGEDEVICE|IFCFLOWTREATMENTDEVICE|IFCENERGYCONVERSIONDEVICE";
 /// Имена реляционных сущностей и этажей, декодируемых на проходе сканера.
@@ -93,11 +87,11 @@ pub struct IfcRelationsIndex {
     pub product_ids: Vec<(u32, GeoElementKind)>,
     /// Этажи здания `(step_id, name, raw_elevation_in_file_units)`.
     pub storeys: Vec<(u32, String, f64)>,
-    /// Проёмы по хозяевам (`host_id -> opening_ids`, `FxHashMap` под API `ifc-lite-geometry`).
-    pub voids_by_host: FxHashMap<u32, Vec<u32>>,
+    /// Проёмы по хозяевам (`host_id -> opening_ids` из `IfcRelVoidsElement`).
+    pub voids_by_host: HashMap<u32, Vec<u32>>,
     /// Декомпозиция агрегатов (`parent_id -> child_ids` из `IfcRelAggregates`).
     pub aggregates: HashMap<u32, Vec<u32>>,
-    /// Все пары `(parent_id, child_id)` из `IfcRelAggregates`.
+    /// Все пары `(parent_id, child_id)` из дедуплицированного `IfcRelAggregates`.
     pub aggregate_pairs: Vec<(u32, u32)>,
     /// Родительские агрегаты в пост-порядке `DFS` снизу вверх (без циклов, `<= MAX_AGGREGATE_DEPTH`).
     pub aggregate_parents_bottom_up: Vec<u32>,
@@ -118,14 +112,12 @@ pub struct IfcRelationsIndex {
 /// Промежуточные буферы однопроходного сканирования для разрешения отложенных ссылок.
 #[derive(Default)]
 struct ScanScratch {
-    /// Идентификаторы `IfcBuildingStorey`.
-    storey_ids: HashSet<u32>,
     /// Идентификаторы `IfcSystem` / `IfcDistributionSystem` / `IfcBuildingSystem`.
     system_ids: HashSet<u32>,
     /// Обратная карта `opening_id -> host_id`.
     opening_to_host: HashMap<u32, u32>,
-    /// Отложенные `IfcRelContainedInSpatialStructure` `(structure_id, elements)`.
-    spatial_containments: Vec<(u32, Vec<u32>)>,
+    /// Отложенные пары `(elem_id, spatial_id)` из `IfcRelContainedInSpatialStructure`.
+    spatial_containments: Vec<(u32, u32)>,
     /// Отложенные `IfcRelFillsElement` `(filling_id, opening_id)`.
     raw_fillings: Vec<(u32, u32)>,
     /// Отложенные `IfcRelAssignsToGroup` `(group_id, objects)`.
@@ -155,7 +147,9 @@ pub fn scan_ifc_relations(
     let (mut index, mut scratch) = (IfcRelationsIndex::default(), ScanScratch::default());
     let (mut scanner, mut kw_buf) = (EntityScanner::new(content), [0u8; 64]);
     while let Some((id, kw, start, end)) = scanner.next_entity() {
-        index.entity_spans.insert(id, (start, end));
+        if index.entity_spans.insert(id, (start, end)).is_some() {
+            return Err(GeoError::InvalidGeometry("дублирующийся STEP #id в IFC"));
+        }
         let Some(up) = upper_ascii(kw, &mut kw_buf) else {
             continue;
         };
@@ -197,31 +191,32 @@ fn record_relation(
 ) {
     let pair = |a, b| ent.get_ref(a).zip(ent.get_ref(b));
     match up {
-        // `IfcBuildingStorey`: `Name` = attr 2, `Elevation` = attr 9.
+        // `IfcBuildingStorey`: `Name` = attr 2 (уже декодировано из STEP `\X2\...\X0\` в UTF-8
+        // внутри `ifc_lite_core::AttributeValue::from_token_noting`), `Elevation` = attr 9.
         "IFCBUILDINGSTOREY" => {
             let name = ent
                 .get_string(2)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| format!("Storey #{id}"), str::to_owned);
             let elev = ent.get_float(9).filter(|v| v.is_finite()).unwrap_or(0.0);
-            sc.storey_ids.insert(id);
             idx.storeys.push((id, name, elev));
         }
         "IFCRELVOIDSELEMENT" => {
-            if let Some((h, o)) = pair(4, 5) {
-                idx.voids_by_host.entry(h).or_default().push(o);
-                sc.opening_to_host.insert(o, h);
+            if let Some((host, opening)) = pair(4, 5) {
+                idx.voids_by_host.entry(host).or_default().push(opening);
+                sc.opening_to_host.insert(opening, host);
             }
         }
         "IFCRELAGGREGATES" => {
-            if let Some((p, cs)) = ent.get_ref(4).zip(ent.get_refs(5)) {
-                idx.aggregate_pairs.extend(cs.iter().map(|&c| (p, c)));
-                idx.aggregates.entry(p).or_default().extend(cs);
+            if let Some((parent, children)) = ent.get_ref(4).zip(ent.get_refs(5)) {
+                idx.aggregates.entry(parent).or_default().extend(children);
             }
         }
         "IFCRELCONTAINEDINSPATIALSTRUCTURE" => {
-            sc.spatial_containments
-                .extend(ent.get_ref(5).zip(ent.get_refs(4)));
+            if let Some((spatial_id, elems)) = ent.get_ref(5).zip(ent.get_refs(4)) {
+                sc.spatial_containments
+                    .extend(elems.into_iter().map(|elem| (elem, spatial_id)));
+            }
         }
         "IFCRELFILLSELEMENT" => sc.raw_fillings.extend(pair(4, 5).map(|(o, f)| (f, o))),
         s if s.starts_with("IFCRELSPACEBOUNDARY") => {
@@ -244,8 +239,8 @@ fn record_relation(
         "IFCRELCONNECTSPORTS" => sc.raw_port_links.extend(pair(4, 5)),
         "IFCRELCONNECTSPORTTOELEMENT" => sc.port_to_elem.extend(pair(4, 5)),
         "IFCRELNESTS" => {
-            if let Some((e, ps)) = ent.get_ref(4).zip(ent.get_refs(5)) {
-                sc.port_to_elem.extend(ps.into_iter().map(|p| (p, e)));
+            if let Some((elem, ports)) = ent.get_ref(4).zip(ent.get_refs(5)) {
+                sc.port_to_elem.extend(ports.into_iter().map(|p| (p, elem)));
             }
         }
         "IFCRELCONNECTSELEMENTS"
@@ -258,21 +253,11 @@ fn record_relation(
     }
 }
 
-/// Разрешает отложенные ссылки, канонизирует проёмы и валидирует дерево `IfcRelAggregates`.
+/// Разрешает отложенные ссылки, валидирует дерево `IfcRelAggregates` и наследует этажи/системы.
 fn finalize_relations(index: &mut IfcRelationsIndex, sc: ScanScratch) -> Result<(), GeoError> {
     for openings in index.voids_by_host.values_mut() {
         openings.sort_unstable();
         openings.dedup();
-    }
-    for (st_id, elems) in sc.spatial_containments {
-        let is_storey = sc.storey_ids.contains(&st_id);
-        for elem in elems {
-            if is_storey {
-                index.storey_of_product.insert(elem, st_id);
-            } else {
-                index.storey_of_product.entry(elem).or_insert(st_id);
-            }
-        }
     }
     index.door_fillings.extend(
         sc.raw_fillings
@@ -286,7 +271,7 @@ fn finalize_relations(index: &mut IfcRelationsIndex, sc: ScanScratch) -> Result<
                 .extend(objs.into_iter().map(|o| (o, SystemId(gid))));
         }
     }
-    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
     let resolved = sc.raw_port_links.into_iter().filter_map(|(pa, pb)| {
         sc.port_to_elem
             .get(&pa)
@@ -294,13 +279,12 @@ fn finalize_relations(index: &mut IfcRelationsIndex, sc: ScanScratch) -> Result<
             .zip(sc.port_to_elem.get(&pb).copied())
     });
     for (ea, eb) in resolved.chain(sc.direct_elem_edges) {
-        if ea != eb && seen.insert((ea.min(eb), ea.max(eb))) {
+        if ea != eb && seen_edges.insert((ea.min(eb), ea.max(eb))) {
             index.port_edges.push((ea, eb));
         }
     }
+    let parents = canonicalize_aggregates(index)?;
     // Детерминированный пост-порядок `DFS` снизу вверх для `IfcRelAggregates`.
-    let mut parents: Vec<u32> = index.aggregates.keys().copied().collect();
-    parents.sort_unstable();
     let mut states: HashMap<u32, VisitState> = HashMap::with_capacity(parents.len());
     let mut order = Vec::with_capacity(parents.len());
     for root in parents {
@@ -309,7 +293,95 @@ fn finalize_relations(index: &mut IfcRelationsIndex, sc: ScanScratch) -> Result<
         }
     }
     index.aggregate_parents_bottom_up = order;
+    propagate_storeys_and_systems(index, &sc.spatial_containments);
     Ok(())
+}
+
+/// Дедуплицирует детей в `IfcRelAggregates`, проверяет отсутствие мульти-родительства
+/// и перестраивает `aggregate_pairs` в детерминированном порядке родителей.
+fn canonicalize_aggregates(index: &mut IfcRelationsIndex) -> Result<Vec<u32>, GeoError> {
+    let mut parents: Vec<u32> = index.aggregates.keys().copied().collect();
+    parents.sort_unstable();
+    let mut seen_children: HashSet<u32> = HashSet::new();
+    index.aggregate_pairs.clear();
+    for &parent in &parents {
+        let Some(children) = index.aggregates.get_mut(&parent) else {
+            continue;
+        };
+        let mut parent_seen: HashSet<u32> = HashSet::with_capacity(children.len());
+        children.retain(|&child| parent_seen.insert(child));
+        for &child in &*children {
+            if !seen_children.insert(child) {
+                return Err(GeoError::InvalidGeometry(
+                    "мульти-родительство в IfcRelAggregates запрещено схемой IFC",
+                ));
+            }
+            index.aggregate_pairs.push((parent, child));
+        }
+    }
+    Ok(parents)
+}
+
+/// Наследует привязку к `IfcBuildingStorey` и `IfcSystem` сверху вниз по дереву агрегаций,
+/// через `IfcRelContainedInSpatialStructure` (включая `IfcSpace`) и на проёмы `IfcRelVoidsElement`.
+fn propagate_storeys_and_systems(
+    index: &mut IfcRelationsIndex,
+    spatial_containments: &[(u32, u32)],
+) {
+    let storey_ids: HashSet<u32> = index.storeys.iter().map(|&(id, _, _)| id).collect();
+    // Проход 1 сверху вниз: этажи -> `IfcSpace` и поддеревья агрегаций + наследование `IfcSystem`.
+    for &parent in index.aggregate_parents_bottom_up.iter().rev() {
+        let parent_storey = if storey_ids.contains(&parent) {
+            Some(parent)
+        } else {
+            index.storey_of_product.get(&parent).copied()
+        };
+        let parent_system = index.system_of_product.get(&parent).copied();
+        let Some(children) = index.aggregates.get(&parent) else {
+            continue;
+        };
+        if let Some(storey_id) = parent_storey {
+            for &child in children {
+                index.storey_of_product.entry(child).or_insert(storey_id);
+            }
+        }
+        if let Some(sys_id) = parent_system {
+            for &child in children {
+                index.system_of_product.entry(child).or_insert(sys_id);
+            }
+        }
+    }
+    // Проход 2: разрешение `IfcRelContainedInSpatialStructure` (напрямую на этаж или через `IfcSpace`).
+    for &(elem, spatial_id) in spatial_containments {
+        if storey_ids.contains(&spatial_id) {
+            index.storey_of_product.entry(elem).or_insert(spatial_id);
+        } else if let Some(&storey_id) = index.storey_of_product.get(&spatial_id) {
+            index.storey_of_product.entry(elem).or_insert(storey_id);
+        }
+    }
+    // Проход 3 сверху вниз: дочерние части агрегатов (`IfcStairFlight`/`IfcMember`) наследуют
+    // этаж родителя, полученный через `IfcRelContainedInSpatialStructure`.
+    for &parent in index.aggregate_parents_bottom_up.iter().rev() {
+        if let Some(&storey_id) = index.storey_of_product.get(&parent)
+            && let Some(children) = index.aggregates.get(&parent)
+        {
+            for &child in children {
+                index.storey_of_product.entry(child).or_insert(storey_id);
+            }
+        }
+    }
+    // Проход 4: проёмы (`IfcOpeningElement`) наследуют этаж своего хозяина детерминированно.
+    let mut void_hosts: Vec<u32> = index.voids_by_host.keys().copied().collect();
+    void_hosts.sort_unstable();
+    for host in void_hosts {
+        if let Some(&storey_id) = index.storey_of_product.get(&host)
+            && let Some(openings) = index.voids_by_host.get(&host)
+        {
+            for &opening in openings {
+                index.storey_of_product.entry(opening).or_insert(storey_id);
+            }
+        }
+    }
 }
 
 /// Рекурсивный `DFS` графа агрегаций с отслеживанием циклов и максимальной высоты.
@@ -346,118 +418,4 @@ fn dfs_aggregate(
     }
     states.insert(node, VisitState::Visited(max_h));
     Ok(max_h)
-}
-
-/// Посещает все `#digits`-ссылки внутри сырой `STEP`-записи, пропуская `'...'` и `/* ... */`.
-fn visit_step_refs(
-    rec: &[u8],
-    mut on_ref: impl FnMut(u32) -> Result<(), GeoError>,
-) -> Result<(), GeoError> {
-    let (mut pos, len) = (0usize, rec.len());
-    while pos < len {
-        match rec[pos] {
-            b'\'' => {
-                pos += 1;
-                while pos < len {
-                    let quote = rec[pos] == b'\'';
-                    pos += 1;
-                    if quote && rec.get(pos) != Some(&b'\'') {
-                        break;
-                    }
-                    pos += usize::from(quote);
-                }
-            }
-            b'/' if rec.get(pos + 1) == Some(&b'*') => {
-                pos += 2;
-                while pos + 1 < len && !(rec[pos] == b'*' && rec[pos + 1] == b'/') {
-                    pos += 1;
-                }
-                pos = (pos + 2).min(len);
-            }
-            b'#' => {
-                let start = pos + 1;
-                pos = start;
-                while pos < len && rec[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                if let Ok(s) = std::str::from_utf8(&rec[start..pos])
-                    && let Ok(ref_id) = s.parse::<u32>()
-                    && ref_id > 0
-                {
-                    on_ref(ref_id)?;
-                }
-            }
-            _ => pos += 1,
-        }
-    }
-    Ok(())
-}
-
-/// Извлекает минимальный валидный `ISO-10303-21` `STEP`-подграф для продукта `root_product_id`
-/// и контекста `project_id` с жёстким контролем бюджета `max_bytes`.
-pub fn extract_minimal_step_subgraph<S: std::hash::BuildHasher>(
-    content: &[u8],
-    root_product_id: u32,
-    project_id: Option<u32>,
-    spans: &HashMap<u32, (usize, usize), S>,
-    max_bytes: usize,
-) -> Result<Arc<[u8]>, GeoError> {
-    if !spans.contains_key(&root_product_id) {
-        return Err(GeoError::InvalidGeometry(
-            "root_product_id отсутствует в spans",
-        ));
-    }
-    let mut est_bytes = STEP_HEADER.len().saturating_add(STEP_FOOTER.len());
-    if est_bytes > max_bytes {
-        return Err(GeoError::BudgetExceeded(
-            "лимит max_bytes меньше заголовка STEP",
-        ));
-    }
-    let (mut visited, mut queue) = (HashSet::new(), VecDeque::new());
-    let enqueue = |step_id: u32,
-                   vis: &mut HashSet<u32>,
-                   q: &mut VecDeque<u32>,
-                   est: &mut usize|
-     -> Result<(), GeoError> {
-        let Some(&(start, end)) = spans.get(&step_id) else {
-            return Ok(());
-        };
-        if start > end || end > content.len() {
-            return Err(GeoError::InvalidGeometry("некорректный срез STEP-записи"));
-        }
-        if !vis.insert(step_id) {
-            return Ok(());
-        }
-        *est = est.saturating_add(content[start..end].trim_ascii_end().len() + 1);
-        if *est > max_bytes {
-            return Err(GeoError::BudgetExceeded("STEP-подграф превышает max_bytes"));
-        }
-        q.push_back(step_id);
-        Ok(())
-    };
-    for seed in [Some(root_product_id), project_id].into_iter().flatten() {
-        enqueue(seed, &mut visited, &mut queue, &mut est_bytes)?;
-    }
-    while let Some(cur_id) = queue.pop_front() {
-        if let Some(&(start, end)) = spans.get(&cur_id) {
-            visit_step_refs(&content[start..end], |r| {
-                enqueue(r, &mut visited, &mut queue, &mut est_bytes)
-            })?;
-        }
-    }
-    let mut ids: Vec<u32> = visited.into_iter().collect();
-    ids.sort_unstable();
-    let mut out = Vec::with_capacity(est_bytes);
-    out.extend_from_slice(STEP_HEADER);
-    for id in ids {
-        if let Some(&(start, end)) = spans.get(&id) {
-            out.extend_from_slice(content[start..end].trim_ascii_end());
-            out.push(b'\n');
-        }
-    }
-    out.extend_from_slice(STEP_FOOTER);
-    if out.len() > max_bytes {
-        return Err(GeoError::BudgetExceeded("STEP-подграф превышает max_bytes"));
-    }
-    Ok(Arc::from(out))
 }

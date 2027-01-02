@@ -65,6 +65,38 @@ impl fmt::Display for StepReal {
     }
 }
 
+/// Форматирует строку в 7-bit ASCII литерал `STEP` (`ISO-10303-21:2002 '2;1'`, `\X2\...\X0\`).
+struct StepStr<'a>(&'a str);
+impl fmt::Display for StepStr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('\'')?;
+        let (mut in_x2, mut u16_buf) = (false, [0u16; 2]);
+        for ch in self.0.chars() {
+            if matches!(ch, ' '..='~') {
+                if std::mem::take(&mut in_x2) {
+                    f.write_str("\\X0\\")?;
+                }
+                match ch {
+                    '\'' => f.write_str("''")?,
+                    '\\' => f.write_str("\\\\")?,
+                    _ => f.write_char(ch)?,
+                }
+            } else {
+                if !std::mem::replace(&mut in_x2, true) {
+                    f.write_str("\\X2\\")?;
+                }
+                for unit in ch.encode_utf16(&mut u16_buf) {
+                    write!(f, "{unit:04X}")?;
+                }
+            }
+        }
+        if in_x2 {
+            f.write_str("\\X0\\")?;
+        }
+        f.write_char('\'')
+    }
+}
+
 /// Построитель валидного `STEP`-файла `IFC4` с последовательными `#id` без висячих ссылок.
 struct IfcWriter {
     /// Буфер текста (`LF`), следующий `#id` (после скелета `#1..#23`) и 6-симв. тег `GlobalId`.
@@ -80,22 +112,24 @@ impl IfcWriter {
         let [file, tag, title, pref] = if mm { DIRTY_HDR } else { CLEAN_HDR };
         let mut out = String::with_capacity(8_192);
         let (ox, oy, oz) = (StepReal(orig[0]), StepReal(orig[1]), StepReal(orig[2]));
-        let rz2 = StepReal(z2);
+        let (rz2, sf, st) = (StepReal(z2), StepStr(file), StepStr(title));
+        let (s_site, s_bldg) = (StepStr("Участок"), StepStr("Корпус 1"));
+        let (s_st1, s_st2) = (StepStr("Этаж 1"), StepStr("Этаж 2"));
         let _ = write!(
             out,
             "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
-             FILE_NAME('{file}','2026-01-01T00:00:00',('NormaCore'),('NormaCore'),\
+             FILE_NAME({sf},'2026-01-01T00:00:00',('NormaCore'),('NormaCore'),\
              'normacore-geo::synthetic','NormaCore','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n\
              #1=IFCSIUNIT(*,.LENGTHUNIT.,{pref},.METRE.);\n#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n\
              #3=IFCUNITASSIGNMENT((#1,#2));\n#4=IFCCARTESIANPOINT((0.,0.,0.));\n#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n\
              #6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n#7=IFCDIRECTION((0.,0.,1.));\n\
-             #8=IFCPROJECT('0NormaCore{tag}000008',$,'{title}',$,$,$,$,(#6),#3);\n\
+             #8=IFCPROJECT('0NormaCore{tag}000008',$,{st},$,$,$,$,(#6),#3);\n\
              #9=IFCCARTESIANPOINT(({ox},{oy},{oz}));\n#10=IFCAXIS2PLACEMENT3D(#9,$,$);\n#11=IFCLOCALPLACEMENT($,#10);\n\
-             #12=IFCSITE('0NormaCore{tag}000012',$,'Участок',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);\n\
-             #13=IFCLOCALPLACEMENT(#11,#5);\n#14=IFCBUILDING('0NormaCore{tag}000014',$,'Корпус 1',$,$,#13,$,$,.ELEMENT.,$,$,$);\n\
-             #15=IFCLOCALPLACEMENT(#13,#5);\n#16=IFCBUILDINGSTOREY('0NormaCore{tag}000016',$,'Этаж 1',$,$,#15,$,$,.ELEMENT.,0.);\n\
+             #12=IFCSITE('0NormaCore{tag}000012',$,{s_site},$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);\n\
+             #13=IFCLOCALPLACEMENT(#11,#5);\n#14=IFCBUILDING('0NormaCore{tag}000014',$,{s_bldg},$,$,#13,$,$,.ELEMENT.,$,$,$);\n\
+             #15=IFCLOCALPLACEMENT(#13,#5);\n#16=IFCBUILDINGSTOREY('0NormaCore{tag}000016',$,{s_st1},$,$,#15,$,$,.ELEMENT.,0.);\n\
              #17=IFCCARTESIANPOINT((0.,0.,{rz2}));\n#18=IFCAXIS2PLACEMENT3D(#17,$,$);\n#19=IFCLOCALPLACEMENT(#13,#18);\n\
-             #20=IFCBUILDINGSTOREY('0NormaCore{tag}000020',$,'Этаж 2',$,$,#19,$,$,.ELEMENT.,{rz2});\n\
+             #20=IFCBUILDINGSTOREY('0NormaCore{tag}000020',$,{s_st2},$,$,#19,$,$,.ELEMENT.,{rz2});\n\
              #21=IFCRELAGGREGATES('0NormaCore{tag}000021',$,$,$,#8,(#12));\n#22=IFCRELAGGREGATES('0NormaCore{tag}000022',$,$,$,#12,(#14));\n\
              #23=IFCRELAGGREGATES('0NormaCore{tag}000023',$,$,$,#14,(#16,#20));\n"
         );
@@ -126,7 +160,7 @@ impl IfcWriter {
     }
     /// Оборачивает `solid` в `IFCSHAPEREPRESENTATION(#6,'Body',ty)` и `IFCPRODUCTDEFINITIONSHAPE`.
     fn body(&mut self, ty: &str, s: u32) -> u32 {
-        let rep = format!("IFCSHAPEREPRESENTATION(#6,'Body','{ty}',(#{s}))");
+        let rep = format!("IFCSHAPEREPRESENTATION(#6,'Body',{},(#{s}))", StepStr(ty));
         let r = self.add(format_args!("{rep}"));
         self.add(format_args!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{r}))"))
     }
@@ -140,7 +174,8 @@ impl IfcWriter {
     /// Записывает 9-атрибутный продукт `IFC4` (с геометрией или `Representation = $`).
     fn prod(&mut self, kind: &str, nm: &str, pl: u32, sh: Option<u32>) -> u32 {
         let rep = sh.map_or_else(|| "$".to_owned(), |r| format!("#{r}"));
-        self.root(kind, format_args!("'{nm}',$,$,#{pl},{rep},$,.NOTDEFINED."))
+        let s_nm = StepStr(nm);
+        self.root(kind, format_args!("{s_nm},$,$,#{pl},{rep},$,.NOTDEFINED."))
     }
     /// Создаёт 9-атрибутный продукт с прямоугольной экструзией (`p = [x,y,z,dx,dy,h]`).
     fn bx(&mut self, rel: u32, p: [f64; 6], k: &str, nm: &str) -> (u32, u32) {
@@ -191,13 +226,14 @@ pub fn generate_clean_office_floor_ifc(origin: DVec3) -> Result<String, GeoError
     w.root("IFCRELVOIDSELEMENT", format_args!("$,$,#{w1_id},#{op_id}"));
     let (dpl, dsh) = (w.pl(op, [0.0; 3]), w.rect([0.9, 0.06, 2.1]));
     let dt = "$,2.1,0.9,.DOOR.,.SINGLE_SWING_LEFT.,$";
-    let door = w.root("IFCDOOR", format_args!("'Дверь-Д1',$,$,#{dpl},#{dsh},{dt}"));
+    let d_nm = StepStr("Дверь-Д1");
+    let door = w.root("IFCDOOR", format_args!("{d_nm},$,$,#{dpl},#{dsh},{dt}"));
     w.root("IFCRELFILLSELEMENT", format_args!("$,$,#{op_id},#{door}"));
-    // Глухая стена #2 (`Cuboid`), круглая колонна (`Cylinder`) и прямоугольная балка (`Cuboid`).
+    // Глухая стена #2 (`Cuboid`), круглая колонна (`Cylinder`, `Z ∈ [0.0, 2.9]` под балкой) и балка.
     let (w2_id, _) = w.bx(15, [5.0, 0.0, 0.0, 10.0, 0.3, 3.3], "IFCWALL", "Стена-2");
     let col_pl = w.pl(15, [2.0, 2.0, 0.0]);
     let col_prof = w.add(format_args!("IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.25)"));
-    let col_sol = w.add(format_args!("IFCEXTRUDEDAREASOLID(#{col_prof},$,#7,3.3)"));
+    let col_sol = w.add(format_args!("IFCEXTRUDEDAREASOLID(#{col_prof},$,#7,2.9)"));
     let col_sh = w.body("SweptSolid", col_sol);
     let col = w.prod("IFCCOLUMN", "Колонна-К1", col_pl, Some(col_sh));
     let (beam, _) = w.bx(15, [5.0, 2.0, 2.9, 6.0, 0.3, 0.4], "IFCBEAM", "Балка-Б1");
@@ -208,9 +244,9 @@ pub fn generate_clean_office_floor_ifc(origin: DVec3) -> Result<String, GeoError
         ("Коридор", [5.0, 5.05, 0.0], [9.6, 1.9, 3.3]),
     ];
     for (idx, (nm, loc, dim)) in sp_defs.into_iter().enumerate() {
-        let (pl, sh) = (w.pl(15, loc), w.rect(dim));
+        let (pl, sh, s_nm) = (w.pl(15, loc), w.rect(dim), StepStr(nm));
         let st = ".ELEMENT.,.INTERNAL.,0.";
-        sp[idx] = w.root("IFCSPACE", format_args!("'{nm}',$,$,#{pl},#{sh},$,{st}"));
+        sp[idx] = w.root("IFCSPACE", format_args!("{s_nm},$,$,#{pl},#{sh},$,{st}"));
     }
     w.rel("IFCRELAGGREGATES", &sp, 16, true, "");
     let bnds = [
@@ -235,7 +271,7 @@ pub fn generate_clean_office_floor_ifc(origin: DVec3) -> Result<String, GeoError
     let elb_sh = w.body("AdvancedSweptSolid", elb_sol);
     let pipe2 = w.prod("IFCPIPESEGMENT", "Отвод-В1-2", elb_pl, Some(elb_sh));
     // Инженерная система `'В1'` и явная стыковка портов через `IFCRELNESTS` + `IFCRELCONNECTSPORTS`.
-    let sys_v1 = w.root("IFCSYSTEM", format_args!("'В1',$,$"));
+    let sys_v1 = w.root("IFCSYSTEM", format_args!("{},$,$", StepStr("В1")));
     w.rel("IFCRELASSIGNSTOGROUP", &[pipe1, pipe2], sys_v1, false, ",$");
     let mut pts = [0u32; 2];
     let port_defs = [
@@ -243,16 +279,15 @@ pub fn generate_clean_office_floor_ifc(origin: DVec3) -> Result<String, GeoError
         (pipe2, elb_pl, [0.0, -0.5, 0.0], "Порт-2", "SINK"),
     ];
     for (idx, (own, rel, loc, nm, fl)) in port_defs.into_iter().enumerate() {
-        let (pl, pt) = (w.pl(rel, loc), format!(".{fl}.,.NOTDEFINED.,.WATER."));
-        let body = format!("'{nm}',$,$,#{pl},$,{pt}");
+        let (pl, s_nm) = (w.pl(rel, loc), StepStr(nm));
+        let body = format!("{s_nm},$,$,#{pl},$,.{fl}.,.PIPE.,.DOMESTICCOLDWATER.");
         let port = w.root("IFCDISTRIBUTIONPORT", format_args!("{body}"));
         w.root("IFCRELNESTS", format_args!("$,$,#{own},(#{port})"));
         pts[idx] = port;
     }
-    let (port0, port1) = (pts[0], pts[1]);
     w.root(
         "IFCRELCONNECTSPORTS",
-        format_args!("$,$,#{port0},#{port1},$"),
+        format_args!("$,$,#{},#{},$", pts[0], pts[1]),
     );
     let all = [slab, w1_id, w2_id, door, col, beam, pipe1, pipe2];
     w.rel("IFCRELCONTAINEDINSPATIALSTRUCTURE", &all, 16, false, "");
@@ -273,7 +308,8 @@ pub fn generate_dirty_revit_aggregates_ifc() -> Result<String, GeoError> {
     ];
     for (idx, (nm, loc)) in f_defs.into_iter().enumerate() {
         let (pl, sh) = (w.pl(st_pl, loc), w.rect([2_400.0, 1_200.0, 200.0]));
-        let body = format!("'{nm}',$,$,#{pl},#{sh},$,10,9,150.,300.,.STRAIGHT.");
+        let (s_nm, tail) = (StepStr(nm), "10,9,150.,300.,.STRAIGHT.");
+        let body = format!("{s_nm},$,$,#{pl},#{sh},$,{tail}");
         fls[idx] = w.root("IFCSTAIRFLIGHT", format_args!("{body}"));
     }
     w.rel("IFCRELAGGREGATES", &fls, stair, true, "");
@@ -294,7 +330,7 @@ pub fn generate_dirty_revit_aggregates_ifc() -> Result<String, GeoError> {
     // Две прямых трубы одной системы `'Т1'` без портов, торцы разнесены на `5 мм` (`0.005 м`).
     let (p1, _) = w.pipe(15, [500.0, 2_000.0, 2_500.0], 2_000.0, 50.0, "Труба-Т1-1");
     let (p2, _) = w.pipe(15, [2_505.0, 2_000.0, 2_500.0], 2_000.0, 50.0, "Труба-Т1-2");
-    let sys_t1 = w.root("IFCSYSTEM", format_args!("'Т1',$,$"));
+    let sys_t1 = w.root("IFCSYSTEM", format_args!("{},$,$", StepStr("Т1")));
     w.rel("IFCRELASSIGNSTOGROUP", &[p1, p2], sys_t1, false, ",$");
     let cont = [stair, cw, wall, p1, p2];
     w.rel("IFCRELCONTAINEDINSPATIALSTRUCTURE", &cont, 16, false, "");
@@ -345,13 +381,12 @@ fn push_mega_elem(
         let axis = Some(DVec3::Z);
         for zv in [z0, z0 + STOREY_H_M] {
             let position = DVec3::new(pos.x, pos.y, zv);
-            let ep = PortEndpoint {
+            endpoints.push(PortEndpoint {
                 entity_id,
                 position,
                 axis,
                 system_id,
-            };
-            endpoints.push(ep);
+            });
         }
         let (pk, aabb) = (TlasPartKind::Analytic(prim), prim.world_aabb(&pose)?);
         (K::Pipe, Q::Exact, system_id, pk, pose, aabb)

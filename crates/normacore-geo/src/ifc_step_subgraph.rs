@@ -1,0 +1,181 @@
+//! Извлечение минимального самодостаточного `STEP`-подграфа для внешнего перетесселятора Tier C.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
+use std::sync::Arc;
+
+use ifc_lite_core::declared_schema_bounded;
+use ifc_lite_core::step_encoding::step_string_literal_end;
+
+use crate::types::GeoError;
+
+/// Верхняя граница сканирования секции `HEADER` при определении `FILE_SCHEMA` (8 КБ).
+const MAX_HEADER_SCAN_BYTES: usize = 8 * 1024;
+/// Белый список допустимых канонических имён схем `IFC` для заголовка `FILE_SCHEMA`.
+const ALLOWED_SCHEMAS: [&str; 7] = [
+    "IFC2X3",
+    "IFC4X3_ADD2",
+    "IFC4X3_ADD1",
+    "IFC4X3",
+    "IFC4X2",
+    "IFC4X1",
+    "IFC4",
+];
+/// Префикс заголовка минимального `ISO-10303-21` файла до имени схемы в `FILE_SCHEMA`.
+const STEP_HEADER_PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('NormaCore Tier C subgraph'),'2;1');\nFILE_NAME('subgraph.ifc','2026-01-01T00:00:00',(''),(''),'NormaCore','','');\nFILE_SCHEMA(('";
+/// Суффикс заголовка минимального `ISO-10303-21` файла после имени схемы в `FILE_SCHEMA`.
+const STEP_HEADER_SUFFIX: &[u8] = b"'));\nENDSEC;\nDATA;\n";
+/// Завершающая секция минимального `ISO-10303-21` файла.
+const STEP_FOOTER: &[u8] = b"ENDSEC;\nEND-ISO-10303-21;\n";
+
+/// Состояние `BFS`-обхода при сборке минимального `STEP`-подграфа с контролем бюджета.
+struct SubgraphBfs<'a, S> {
+    /// Исходные байты `IFC`-файла.
+    content: &'a [u8],
+    /// Карта байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
+    spans: &'a HashMap<u32, (usize, usize), S>,
+    /// Множество уже включённых в подграф `STEP`-идентификаторов.
+    visited: HashSet<u32>,
+    /// Очередь обхода транзитивных `#id`-ссылок.
+    queue: VecDeque<u32>,
+    /// Накопленная оценка размера итогового буфера в байтах.
+    est_bytes: usize,
+    /// Жёсткий лимит размера итогового `STEP`-подграфа в байтах.
+    max_bytes: usize,
+}
+
+impl<S: BuildHasher> SubgraphBfs<'_, S> {
+    /// Добавляет `STEP`-сущность в очередь `BFS` с проверкой границ среза и лимита `max_bytes`.
+    fn push_step_ref(&mut self, step_id: u32) -> Result<(), GeoError> {
+        let Some(&(start, end)) = self.spans.get(&step_id) else {
+            return Ok(());
+        };
+        if start > end || end > self.content.len() {
+            return Err(GeoError::InvalidGeometry("некорректный срез STEP-записи"));
+        }
+        if !self.visited.insert(step_id) {
+            return Ok(());
+        }
+        let record_len = self.content[start..end].trim_ascii_end().len();
+        self.est_bytes = self.est_bytes.saturating_add(record_len.saturating_add(1));
+        if self.est_bytes > self.max_bytes {
+            return Err(GeoError::BudgetExceeded("STEP-подграф превышает max_bytes"));
+        }
+        self.queue.push_back(step_id);
+        Ok(())
+    }
+}
+
+/// Определяет каноническую схему `IFC` из секции `HEADER` (до `ENDSEC;` или первых 8 КБ)
+/// по строгому белому списку; при отсутствии или неизвестном значении возвращает `"IFC4"`.
+#[must_use]
+pub(crate) fn detect_file_schema(content: &[u8]) -> &'static str {
+    let header_window = &content[..content.len().min(MAX_HEADER_SCAN_BYTES)];
+    let Some(raw_schema) = declared_schema_bounded(header_window) else {
+        return "IFC4";
+    };
+    let trimmed = raw_schema.trim();
+    for canonical in ALLOWED_SCHEMAS {
+        if trimmed.eq_ignore_ascii_case(canonical) {
+            return canonical;
+        }
+    }
+    "IFC4"
+}
+
+/// Посещает все `#digits`-ссылки внутри сырой `STEP`-записи, пропуская `'...'` и `/* ... */`.
+fn visit_step_refs(
+    rec: &[u8],
+    mut on_ref: impl FnMut(u32) -> Result<(), GeoError>,
+) -> Result<(), GeoError> {
+    let (mut pos, len) = (0usize, rec.len());
+    while pos < len {
+        match rec[pos] {
+            b'\'' => {
+                pos = step_string_literal_end(rec, pos).unwrap_or(len);
+            }
+            b'/' if rec.get(pos + 1) == Some(&b'*') => {
+                pos += 2;
+                while pos + 1 < len && !(rec[pos] == b'*' && rec[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(len);
+            }
+            b'#' => {
+                let start = pos + 1;
+                pos = start;
+                while pos < len && rec[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if let Ok(digits) = std::str::from_utf8(&rec[start..pos])
+                    && let Ok(ref_id) = digits.parse::<u32>()
+                    && ref_id > 0
+                {
+                    on_ref(ref_id)?;
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Извлекает минимальный валидный `ISO-10303-21` `STEP`-подграф для продукта `root_product_id`
+/// и контекста `project_id` с жёстким контролем бюджета `max_bytes`.
+pub fn extract_minimal_step_subgraph<S: BuildHasher>(
+    content: &[u8],
+    root_product_id: u32,
+    project_id: Option<u32>,
+    spans: &HashMap<u32, (usize, usize), S>,
+    max_bytes: usize,
+) -> Result<Arc<[u8]>, GeoError> {
+    if !spans.contains_key(&root_product_id) {
+        return Err(GeoError::InvalidGeometry(
+            "root_product_id отсутствует в spans",
+        ));
+    }
+    let schema = detect_file_schema(content);
+    let header_len = STEP_HEADER_PREFIX
+        .len()
+        .saturating_add(schema.len())
+        .saturating_add(STEP_HEADER_SUFFIX.len());
+    let base_bytes = header_len.saturating_add(STEP_FOOTER.len());
+    if base_bytes > max_bytes {
+        return Err(GeoError::BudgetExceeded(
+            "лимит max_bytes меньше заголовка STEP",
+        ));
+    }
+    let mut bfs = SubgraphBfs {
+        content,
+        spans,
+        visited: HashSet::new(),
+        queue: VecDeque::new(),
+        est_bytes: base_bytes,
+        max_bytes,
+    };
+    for seed in [Some(root_product_id), project_id].into_iter().flatten() {
+        bfs.push_step_ref(seed)?;
+    }
+    while let Some(cur_id) = bfs.queue.pop_front() {
+        if let Some(&(start, end)) = spans.get(&cur_id) {
+            visit_step_refs(&content[start..end], |ref_id| bfs.push_step_ref(ref_id))?;
+        }
+    }
+    let mut ids: Vec<u32> = bfs.visited.into_iter().collect();
+    ids.sort_unstable();
+    let mut out = Vec::with_capacity(bfs.est_bytes);
+    out.extend_from_slice(STEP_HEADER_PREFIX);
+    out.extend_from_slice(schema.as_bytes());
+    out.extend_from_slice(STEP_HEADER_SUFFIX);
+    for id in ids {
+        if let Some(&(start, end)) = spans.get(&id) {
+            out.extend_from_slice(content[start..end].trim_ascii_end());
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(STEP_FOOTER);
+    if out.len() > max_bytes {
+        return Err(GeoError::BudgetExceeded("STEP-подграф превышает max_bytes"));
+    }
+    Ok(Arc::from(out))
+}

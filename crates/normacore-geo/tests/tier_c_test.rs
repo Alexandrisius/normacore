@@ -15,8 +15,9 @@ use glam::{DQuat, DVec3, EulerRot};
 use glamx::DPose3;
 use normacore_geo::{
     Aabb3, AnalyticRefineSource, BlasMesh, BrepRefineRequest, ExternalBrepFallback, GeoError,
-    IfcConvertFallback, MAX_OBJ_BYTES, MAX_REFINE_SEGMENTS, MAX_STEP_SUBGRAPH_BYTES, RefinedPart,
-    parse_obj_to_blas_mesh, refine_analytic_source, winding_number_point,
+    IfcConvertFallback, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_OBJ_BYTES, MAX_REFINE_SEGMENTS,
+    MAX_STEP_SUBGRAPH_BYTES, RefinedPart, parse_obj_to_blas_mesh, refine_analytic_source,
+    winding_number_point,
 };
 
 /// Тип результата интеграционных тестов без `unwrap`/`expect`/`panic!`.
@@ -181,6 +182,88 @@ fn analytic_chord_error(radius: f64, sweep_abs: f64, segments: u32) -> f64 {
     2.0 * radius * sin_quarter * sin_quarter
 }
 
+/// Подбирает минимальное число сегментов в `[min_seg, MAX_REFINE_SEGMENTS]`,
+/// при котором ошибка хорды не превышает `target`.
+fn expected_segments_for_chord_error(
+    radius: f64,
+    target: f64,
+    sweep_abs: f64,
+    min_seg: u32,
+) -> Result<u32, Box<dyn Error>> {
+    let max_seg = u32::try_from(MAX_REFINE_SEGMENTS)?;
+    let (mut lo, mut hi) = (min_seg.min(max_seg), max_seg);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if analytic_chord_error(radius, sweep_abs, mid) <= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
+/// Вычисляет относительный путь с разделителями от каталога `from` до файла `to`
+/// (возвращает `None`, если корни или буквы дисков не совпадают).
+fn relative_path_from_dir(from: &Path, to: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let canon_from = fs::canonicalize(from)?;
+    let canon_to = fs::canonicalize(to)?;
+    let from_comps: Vec<_> = canon_from.components().collect();
+    let to_comps: Vec<_> = canon_to.components().collect();
+    if from_comps.first() != to_comps.first() {
+        return Ok(None);
+    }
+    let common = from_comps
+        .iter()
+        .zip(&to_comps)
+        .take_while(|(lhs, rhs)| lhs == rhs)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for comp in to_comps.iter().skip(common) {
+        rel.push(comp.as_os_str());
+    }
+    if rel.is_relative() && rel.components().count() > 1 {
+        Ok(Some(rel))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Находит реально присутствующую в процессе не-whitelist переменную окружения (без `unsafe set_var`).
+fn find_non_whitelist_env_var() -> Result<String, Box<dyn Error>> {
+    // Белый список всех платформ, чтобы гарантированно выбрать очищаемую переменную.
+    const ENV_WHITELIST: &[&str] = &[
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "LD_LIBRARY_PATH",
+        "TMPDIR",
+    ];
+    if std::env::var("CARGO_PKG_NAME").is_ok_and(|val| !val.is_empty()) {
+        return Ok("CARGO_PKG_NAME".to_string());
+    }
+    for (key, val) in std::env::vars() {
+        let valid_first = key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        let valid_rest = key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let in_whitelist = ENV_WHITELIST
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&key));
+        if !val.is_empty() && valid_first && valid_rest && !in_whitelist {
+            return Ok(key);
+        }
+    }
+    Err("в окружении процесса не найдена не-whitelist переменная для проверки env_clear".into())
+}
+
 /// Вычисляет знаковый объём замкнутого меша (`> 0` при внешней `CCW`-ориентации нормалей).
 fn mesh_signed_volume(vertices: &[DVec3], indices: &[[u32; 3]]) -> Result<f64, Box<dyn Error>> {
     let mut six_volume = 0.0_f64;
@@ -290,10 +373,15 @@ struct TempTestDir {
 impl TempTestDir {
     /// Создаёт новый уникальный каталог в `std::env::temp_dir()` (`PID` + счётчик).
     fn new(label: &str) -> Result<Self, std::io::Error> {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    /// Создаёт новый уникальный каталог внутри указанной базовой директории `base_dir`.
+    fn new_in(base_dir: &Path, label: &str) -> Result<Self, std::io::Error> {
         let pid = std::process::id();
         let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir_name = format!("normacore_geo_tier_c_{pid}_{seq}_{label}");
-        let path = std::env::temp_dir().join(dir_name);
+        let path = base_dir.join(dir_name);
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -319,9 +407,22 @@ enum StubMode {
         /// Путь к эталонному `.obj`, копируемому на место выходного файла `%2`/`$2`.
         fixture_obj_path: PathBuf,
     },
+    /// Как `Success`, но дополнительно сохраняет в `env_log_path` состояние запрещённой
+    /// переменной `blocked_env_key` и `PATH` внутри дочернего процесса.
+    SuccessAndInspectEnv {
+        /// Путь к файлу, куда stub сохраняет переданные аргументы командной строки.
+        log_path: PathBuf,
+        /// Путь к файлу, куда stub сохраняет статус переменных окружения.
+        env_log_path: PathBuf,
+        /// Имя не-whitelist переменной окружения, которая обязана быть пуста (`env_clear`).
+        blocked_env_key: String,
+        /// Путь к эталонному `.obj`, копируемому на место выходного файла `%2`/`$2`.
+        fixture_obj_path: PathBuf,
+    },
     /// Завершается с заданным ненулевым кодом возврата.
     FailExit(u8),
-    /// Зависает на 5 секунд для проверки срабатывания таймаута и убийства процесса.
+    /// Бесконечно зависает (без дочерних процессов на Windows / `exec sleep 5` на Unix)
+    /// для проверки срабатывания таймаута, убийства процесса и немедленной очистки каталога.
     Timeout,
     /// Создаёт каталог вместо обычного файла по пути выходного `.obj` (`symlink_metadata().is_file()`).
     DirectoryAsOut,
@@ -362,11 +463,43 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
                 "exit /b 0".to_string(),
             ]
         }
+        StubMode::SuccessAndInspectEnv {
+            log_path,
+            env_log_path,
+            blocked_env_key,
+            fixture_obj_path,
+        } => {
+            let log = format_cmd_path(log_path)?;
+            let env_log = format_cmd_path(env_log_path)?;
+            let fixture = format_cmd_path(fixture_obj_path)?;
+            vec![
+                "@echo off".to_string(),
+                "if not exist \"%~1\" exit /b 99".to_string(),
+                format!("> \"{log}\" echo.%~1"),
+                format!(">> \"{log}\" echo.%~2"),
+                format!(">> \"{log}\" echo.%~3"),
+                format!(">> \"{log}\" echo.%~4"),
+                format!(">> \"{log}\" echo.%~5"),
+                format!(">> \"{log}\" echo.%~6"),
+                format!(">> \"{log}\" echo.%~7"),
+                format!("if not \"%~8\"==\"\" >> \"{log}\" echo.%~8"),
+                "set \"_NC_BLK=0\"".to_string(),
+                format!("if defined {blocked_env_key} set \"_NC_BLK=1\""),
+                "set \"_NC_PATH=0\"".to_string(),
+                "if defined PATH set \"_NC_PATH=1\"".to_string(),
+                format!("> \"{env_log}\" echo.BLOCKED_SET=%_NC_BLK%"),
+                format!(">> \"{env_log}\" echo.PATH_SET=%_NC_PATH%"),
+                format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "exit /b 0".to_string(),
+            ]
+        }
         StubMode::FailExit(code) => vec!["@echo off".to_string(), format!("exit /b {code}")],
+        // Чистый бесконечный цикл внутри самого `cmd.exe` без дочерних процессов (иначе осиротевший
+        // потомок вроде `ping.exe` удерживает handle `current_dir` и мешает `TempWorkDir::drop`).
         StubMode::Timeout => vec![
             "@echo off".to_string(),
-            "ping -n 6 127.0.0.1 >nul".to_string(),
-            "exit /b 0".to_string(),
+            ":spin".to_string(),
+            "goto spin".to_string(),
         ],
         StubMode::DirectoryAsOut => vec![
             "@echo off".to_string(),
@@ -403,6 +536,19 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             let fixture = format_sh_single_quoted(fixture_obj_path)?;
             format!(
                 "#!/bin/sh\n[ -f \"$1\" ] || exit 99\nprintf '%s\\n' \"$@\" > '{log}'\ncp '{fixture}' \"$2\"\nexit 0\n"
+            )
+        }
+        StubMode::SuccessAndInspectEnv {
+            log_path,
+            env_log_path,
+            blocked_env_key,
+            fixture_obj_path,
+        } => {
+            let log = format_sh_single_quoted(log_path)?;
+            let env_log = format_sh_single_quoted(env_log_path)?;
+            let fixture = format_sh_single_quoted(fixture_obj_path)?;
+            format!(
+                "#!/bin/sh\n[ -f \"$1\" ] || exit 99\nprintf '%s\\n' \"$@\" > '{log}'\nif [ -n \"${{{blocked_env_key}:-}}\" ]; then\n  printf 'BLOCKED_SET=1\\n' > '{env_log}'\nelse\n  printf 'BLOCKED_SET=0\\n' > '{env_log}'\nfi\nif [ -n \"${{PATH:-}}\" ]; then\n  printf 'PATH_SET=1\\n' >> '{env_log}'\nelse\n  printf 'PATH_SET=0\\n' >> '{env_log}'\nfi\ncp '{fixture}' \"$2\"\nexit 0\n"
             )
         }
         StubMode::FailExit(code) => format!("#!/bin/sh\nexit {code}\n"),
@@ -1062,9 +1208,12 @@ fn swept_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> TestResult 
     )?;
 
     let max_seg_u32 = u32::try_from(MAX_REFINE_SEGMENTS)?;
-    let unclamped_err = analytic_chord_error(outer_radius, TAU, max_seg_u32);
+    let unclamped_err = analytic_chord_error(outer_radius, TAU, max_seg_u32)
+        + analytic_chord_error(tube, TAU, max_seg_u32);
     // При симметричном сжатии `1024 × 1024 -> 362 × 362` (`362^2 = 131_044 <= 131_072`).
-    let expected_clamped_err = analytic_chord_error(outer_radius, TAU, 362);
+    // На внешнем экваторе тора прогибы хорды по направляющей `R + r` и по сечению `r` складываются.
+    let expected_clamped_err =
+        analytic_chord_error(outer_radius, TAU, 362) + analytic_chord_error(tube, TAU, 362);
     ensure(
         part.mesh.chord_error_m() > target && part.mesh.chord_error_m() > unclamped_err,
         format!(
@@ -1076,12 +1225,12 @@ fn swept_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> TestResult 
         part.mesh.chord_error_m(),
         expected_clamped_err,
         1e-9,
-        "фактическая ошибка хорды после сжатия сетки SweptArc",
+        "фактическая суммарная ошибка хорды после сжатия сетки SweptArc",
     )
 }
 
 /// Проверяет сжатие сетки `OOM`-лимитом для открытой дуги с торцевыми крышками (`sweep = PI / 2`)
-/// и честный пересчёт фактической `chord_error_m()` по внешнему радиусу и сечению трубы.
+/// и честный пересчёт суммарной `chord_error_m() = err_arc + err_tube` после сжатия.
 #[test]
 fn swept_arc_open_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> TestResult {
     let directrix = 50.0;
@@ -1106,8 +1255,9 @@ fn swept_arc_open_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> Te
             part.mesh.vertices().len()
         ),
     )?;
-    let expected_err = analytic_chord_error(outer_radius, FRAC_PI_2, 362)
-        .max(analytic_chord_error(tube, TAU, 362));
+    // На внешнем экваторе тора прогибы хорды по направляющей `R + r` и по сечению `r` складываются.
+    let expected_err =
+        analytic_chord_error(outer_radius, FRAC_PI_2, 362) + analytic_chord_error(tube, TAU, 362);
     ensure(
         part.mesh.chord_error_m() > target,
         "ошибка хорды сжатой открытой дуги обязана превышать target",
@@ -1116,7 +1266,76 @@ fn swept_arc_open_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> Te
         part.mesh.chord_error_m(),
         expected_err,
         1e-9,
-        "фактическая ошибка хорды сжатой открытой дуги SweptArc",
+        "фактическая суммарная ошибка хорды сжатой открытой дуги SweptArc",
+    )
+}
+
+/// Регрессионный тест: на 90°-отводе без клампа сетки `chord_error_m()` строго укладывается
+/// в целевой `target` и в точности равна сумме `err_arc + err_tube`, а не `max(err_arc, err_tube)`.
+#[test]
+fn swept_arc_unclamped_chord_error_is_sum_and_within_target() -> TestResult {
+    let directrix = 0.5;
+    let tube = 0.05;
+    let outer_radius = directrix + tube;
+    let target = 0.0002;
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    // Каждая из двух кривизн подбирается под половину бюджета `0.5 * target`.
+    let n_arc = expected_segments_for_chord_error(outer_radius, 0.5 * target, FRAC_PI_2, 8)?;
+    let n_tube = expected_segments_for_chord_error(tube, 0.5 * target, TAU, 12)?;
+    let n_arc_u = usize::try_from(n_arc)?;
+    let n_tube_u = usize::try_from(n_tube)?;
+    ensure(
+        n_arc_u < MAX_REFINE_SEGMENTS
+            && n_tube_u < MAX_REFINE_SEGMENTS
+            && n_arc_u.saturating_mul(n_tube_u) <= MAX_SWEPT_GRID_CELLS,
+        "тест проверяет режим без клампа сегментов и ячеек сетки",
+    )?;
+    // Сверяем фактическое число вершин и треугольников с рассчитанной сеткой `(n_arc, n_tube)`.
+    let expected_verts = (n_arc_u + 1) * n_tube_u + 2;
+    let expected_tris = 2 * (n_arc_u + 1) * n_tube_u;
+    assert_eq_val(
+        &part.mesh.vertices().len(),
+        &expected_verts,
+        "число вершин несжатого 90°-отвода",
+    )?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &expected_tris,
+        "число треугольников несжатого 90°-отвода",
+    )?;
+
+    let err_arc = analytic_chord_error(outer_radius, FRAC_PI_2, n_arc);
+    let err_tube = analytic_chord_error(tube, TAU, n_tube);
+    let err_sum = err_arc + err_tube;
+    let err_max = err_arc.max(err_tube);
+
+    ensure(
+        part.mesh.chord_error_m() <= target,
+        format!(
+            "фактическая ошибка хорды {} обязана быть <= target={target}",
+            part.mesh.chord_error_m()
+        ),
+    )?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        err_sum,
+        1e-12,
+        "суммарная ошибка хорды err_arc + err_tube несжатого 90°-отвода",
+    )?;
+    ensure(
+        part.mesh.chord_error_m() > err_max + 1e-6,
+        format!(
+            "ошибка хорды {} обязана строго превышать max(err_arc, err_tube)={err_max}",
+            part.mesh.chord_error_m()
+        ),
     )
 }
 
@@ -1538,6 +1757,46 @@ fn parse_obj_rejects_oversized_input_budget_exceeded() -> TestResult {
     )
 }
 
+/// Проверяет ранний отказ `parse_obj_to_blas_mesh` (`BudgetExceeded`) на одном полигоне `f`,
+/// число треугольников которого превышает лимит `MAX_BLAS_UNCOMPRESSED_BYTES`,
+/// при том что общий размер входного `.obj` строго укладывается в `MAX_OBJ_BYTES`.
+#[test]
+fn parse_obj_rejects_oversized_single_face_early() -> TestResult {
+    // 3 вершины занимают `3 * 24 = 72` байта; остаток бюджета `64 МБ` вмещает `max_tris` треугольников.
+    let max_tris_per_mesh = (MAX_BLAS_UNCOMPRESSED_BYTES - 3 * 24) / 12;
+    // Для превышения лимита в одной строке `f` достаточно `max_tris + 3` вершин (добавляем небольшой запас).
+    let target_tokens = max_tris_per_mesh + 15;
+    let triples = target_tokens.div_ceil(3);
+    let header = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf";
+    let mut obj = Vec::with_capacity(header.len() + triples * 6 + 1);
+    obj.extend_from_slice(header);
+    for _ in 0..triples {
+        obj.extend_from_slice(b" 1 2 3");
+    }
+    obj.push(b'\n');
+
+    ensure(
+        obj.len() <= MAX_OBJ_BYTES,
+        format!(
+            "тестовый .obj ({} байт) обязан укладываться в MAX_OBJ_BYTES ({MAX_OBJ_BYTES}), чтобы сработал ранний отказ внутри строки f",
+            obj.len()
+        ),
+    )?;
+    match parse_obj_to_blas_mesh(&obj, 0.0) {
+        Err(GeoError::BudgetExceeded(msg)) => {
+            ensure(
+                !msg.contains("32 МБ"),
+                format!("ожидался ранний отказ по лимиту BLAS-меша (64 МБ), получено: {msg}"),
+            )?;
+            Ok(())
+        }
+        other => Err(format!(
+            "ожидалась GeoError::BudgetExceeded на гигантской одиночной грани f, получено {other:?}"
+        )
+        .into()),
+    }
+}
+
 /// Проверяет отказ `parse_obj_to_blas_mesh` на невалидном `UTF-8`, неконечных координатах,
 /// `w == 0.0`, лишних полях вершины и некорректном `chord_error_m`.
 #[test]
@@ -1706,13 +1965,13 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
     else {
         return Err(format!("ожидалось ровно 7 аргументов CLI, получено {cli_args:?}").into());
     };
-    ensure(
-        in_arg.ends_with("input.ifc"),
-        format!("первый аргумент должен оканчиваться на input.ifc: {in_arg}"),
-    )?;
-    ensure(
-        out_arg.ends_with("output.obj"),
-        format!("второй аргумент должен оканчиваться на output.obj: {out_arg}"),
+    // Аргументы #1 и #2 обязаны быть строго относительными именами внутри `work_dir`
+    // (защита от трактовки пути как CLI-флага при ведущем `-` в `cache_dir`).
+    assert_eq_val(*in_arg, "input.ifc", "аргумент #1 CLI (относительный путь)")?;
+    assert_eq_val(
+        *out_arg,
+        "output.obj",
+        "аргумент #2 CLI (относительный путь)",
     )?;
     assert_eq_val(*flag_kernel, "--kernel", "аргумент #3 CLI")?;
     assert_eq_val(*val_kernel, "opencascade", "аргумент #4 CLI")?;
@@ -1731,8 +1990,107 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
     assert_dir_empty(&cache_dir, "очистка cache_dir после успешного вызова")
 }
 
+/// Проверяет защиту от ведущего дефиса в `cache_dir` (`-dash-cache`), абсолютизацию
+/// относительного пути к исполняемому файлу до смены `current_dir` и очистку окружения
+/// (`env_clear` + белый список: не-whitelist переменная пуста, `PATH` сохранена).
+#[test]
+fn ifcconvert_fallback_handles_dash_prefixed_cache_dir_and_clears_env() -> TestResult {
+    // Базируем каталог в `CARGO_TARGET_TMPDIR` (тот же диск/раздел, что и `current_dir`),
+    // чтобы передать stub по настоящему относительному пути с разделителями.
+    let base_dir =
+        option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let temp = TempTestDir::new_in(&base_dir, "dash_env")?;
+    let cache_dir = temp.path().join("-dash-cache");
+    let log_path = temp.path().join("cli_args.log");
+    let env_log_path = temp.path().join("env.log");
+    let fixture_obj_path = temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let blocked_env_key = find_non_whitelist_env_var()?;
+    ensure(
+        std::env::var_os("PATH").is_some_and(|val| !val.is_empty()),
+        "в родительском процессе обязана присутствовать непустая переменная PATH",
+    )?;
+
+    let abs_stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_dash_env",
+        &StubMode::SuccessAndInspectEnv {
+            log_path: log_path.clone(),
+            env_log_path: env_log_path.clone(),
+            blocked_env_key: blocked_env_key.clone(),
+            fixture_obj_path,
+        },
+    )?;
+
+    // Формируем относительный путь к stub относительно `current_dir` (ветка абсолютизации в `tier_c`).
+    let cwd = std::env::current_dir()?;
+    let rel_stub = relative_path_from_dir(&cwd, &abs_stub)?.ok_or(
+        "не удалось построить относительный путь к stub-скрипту от current_dir для проверки абсолютизации",
+    )?;
+    ensure(
+        rel_stub.is_relative() && rel_stub.components().count() > 1,
+        format!(
+            "путь к stub должен быть относительным с разделителями: {}",
+            rel_stub.display()
+        ),
+    )?;
+
+    let fallback = IfcConvertFallback::try_new(&rel_stub, &cache_dir, Duration::from_secs(10))?;
+    let source = AnalyticRefineSource::RawBrepStep {
+        step_id: 9_002,
+        model_offset_rtc: DVec3::new(10.0, -20.0, 30.0),
+        minimal_ifc_bytes: Arc::from(
+            b"ISO-10303-21;\n#1=IFCPROJECT('dash');\nEND-ISO-10303-21;\n".as_slice(),
+        ),
+    };
+
+    let part = refine_analytic_source(&source, 1e-4, Some(&fallback))?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &12_usize,
+        "число треугольников при -dash-cache и относительном stub",
+    )?;
+    assert_watertight_gwn(
+        &part.mesh,
+        &[DVec3::new(0.5, 0.5, 0.5)],
+        &[DVec3::new(2.0, 0.5, 0.5)],
+        "куб при -dash-cache",
+    )?;
+
+    // Проверяем, что аргументы #1 и #2 ровно `"input.ifc"` и `"output.obj"` (без префикса `-dash-cache`).
+    let raw_cli = fs::read_to_string(&log_path)?;
+    let cli_args: Vec<&str> = raw_cli
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [in_arg, out_arg, _, _, _, _, _] = cli_args.as_slice() else {
+        return Err(format!("ожидалось ровно 7 аргументов CLI, получено {cli_args:?}").into());
+    };
+    assert_eq_val(*in_arg, "input.ifc", "аргумент #1 CLI при -dash-cache")?;
+    assert_eq_val(*out_arg, "output.obj", "аргумент #2 CLI при -dash-cache")?;
+
+    // Проверяем, что не-whitelist переменная очищена (`env_clear`), а `PATH` сохранена.
+    let raw_env = fs::read_to_string(&env_log_path)?;
+    let env_lines: Vec<&str> = raw_env
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq_val(
+        env_lines.as_slice(),
+        ["BLOCKED_SET=0", "PATH_SET=1"].as_slice(),
+        &format!(
+            "изоляция окружения дочернего процесса (проверялась переменная {blocked_env_key})"
+        ),
+    )?;
+
+    assert_dir_empty(&cache_dir, "очистка -dash-cache после успешного вызова")
+}
+
 /// Проверяет кламп `--mesher-linear-deflection` в `[1e-5, 0.01]` и нормализацию `-0.0`
-/// в `--model-offset=0.000000;0.000000;0.000000` при нулевом `model_offset_rtc`.
+/// и суб-микрометровых значений `±1e-9` в `--model-offset=0.000000;0.000000;0.000000` (без `-0.000000`).
 #[test]
 fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -> TestResult {
     let temp = TempTestDir::new("clamp_zero")?;
@@ -1782,10 +2140,10 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после нижнего клампа")?;
 
-    // Верхний кламп `0.25 -> 0.010000`.
+    // Верхний кламп `0.25 -> 0.010000` и нормализация `DVec3::new(1e-9, -1e-9, 0.0)` без `-0.000000`.
     let high_part = fallback.refine_to_mesh(&BrepRefineRequest {
         step_id: 2,
-        model_offset_rtc: DVec3::ZERO,
+        model_offset_rtc: DVec3::new(1e-9, -1e-9, 0.0),
         linear_deflection_m: 0.25,
         minimal_ifc_bytes: payload,
     })?;
@@ -1801,12 +2159,17 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let [_, _, _, _, _, upper_deflection, _] = high_args.as_slice() else {
+    let [_, _, _, _, _, upper_deflection, tiny_offset] = high_args.as_slice() else {
         return Err(
             format!("ожидалось 7 аргументов (верхний кламп), получено {high_args:?}").into(),
         );
     };
     assert_eq_val(*upper_deflection, "0.010000", "кламп deflection сверху")?;
+    assert_eq_val(
+        *tiny_offset,
+        "--model-offset=0.000000;0.000000;0.000000",
+        "нормализация (1e-9, -1e-9, 0.0) в --model-offset без -0.000000",
+    )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после верхнего клампа")
 }
 

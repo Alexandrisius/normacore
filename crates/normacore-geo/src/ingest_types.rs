@@ -339,6 +339,10 @@ pub struct IngestConfig {
     pub chord_segments_default: u32,
     /// Сохранять ли минимальные `STEP`-подграфы `IfcAdvancedBrep`/`NURBS` для Tier C.
     pub capture_brep_subgraphs: bool,
+    /// Предельное суммарное число частей `TlasPart` в одном шарде (защита от `OOM`).
+    pub max_shard_parts: usize,
+    /// Предельный суммарный объём захваченных `RawBrepStep`-подграфов в одном шарде (64 МБ).
+    pub max_shard_brep_bytes: usize,
 }
 
 impl Default for IngestConfig {
@@ -349,6 +353,8 @@ impl Default for IngestConfig {
             budget_element_cap: 500_000,
             chord_segments_default: 36,
             capture_brep_subgraphs: true,
+            max_shard_parts: 4_000_000,
+            max_shard_brep_bytes: 64 * 1024 * 1024,
         }
     }
 }

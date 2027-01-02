@@ -12,6 +12,7 @@ pub mod ifc_analytic;
 pub mod ifc_ingest;
 mod ifc_ingest_helpers;
 pub mod ifc_relations;
+mod ifc_step_subgraph;
 pub mod ingest_types;
 pub mod macro_topology;
 pub mod model;
@@ -39,7 +40,8 @@ pub use gwn::{
 };
 pub use ifc_analytic::{
     AnalyticExtractContext, AnalyticExtractResult, COMPLEX_CURVE_CHORD_ERROR_M,
-    MAX_MAPPED_ITEM_DEPTH, circle_chord_error, try_extract_tier_a_and_meta,
+    MAX_ANALYTIC_WALK_NODES, MAX_MAPPED_ITEM_DEPTH, circle_chord_error,
+    try_extract_tier_a_and_meta,
 };
 pub use ifc_ingest::ingest_ifc_shard;
 pub use ifc_relations::{
