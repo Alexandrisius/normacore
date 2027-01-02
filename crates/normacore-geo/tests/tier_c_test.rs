@@ -3142,3 +3142,40 @@ fn ifcconvert_fallback_quantized_deflection_matches_chord_error_bound() -> TestR
         "очистка cache_dir после проверки квантования deflection",
     )
 }
+
+/// Регрессионный тест: конечный, но экстремальный `model_offset_rtc` (`1e304`, где `off * 1e6`
+/// переполняется в `Inf`) отклоняется с `GeoError::InvalidGeometry` до создания `work_dir`
+/// и запуска внешнего процесса, поэтому `cache_dir` не создаётся на диске.
+#[test]
+fn ifcconvert_fallback_rejects_extreme_finite_rtc_before_spawn() -> TestResult {
+    // Временный корневой каталог теста; сам `cache_dir` внутри него не должен создаваться.
+    let temp = TempTestDir::new("extreme_finite_rtc")?;
+    let cache_dir = temp.path().join("cache");
+    // Заведомо несуществующий бинарник: попытка `spawn` дала бы `ExternalFallback`, а не `InvalidGeometry`.
+    let missing_bin = temp.path().join("missing_ifcconvert_binary");
+    let fallback = IfcConvertFallback::try_new(&missing_bin, &cache_dir, Duration::from_secs(5))?;
+
+    // Конечный сдвиг, для которого масштабирование `off * 1e6` при квантовании переполняется в `Inf`.
+    let extreme_rtc_req = BrepRefineRequest {
+        step_id: 514,
+        model_offset_rtc: DVec3::new(1e304, 0.0, 0.0),
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+
+    assert_invalid_geometry(
+        fallback.refine_to_mesh(&extreme_rtc_req),
+        "конечный экстремальный model_offset_rtc (1e304) в IfcConvertFallback",
+    )?;
+    ensure(
+        !cache_dir.exists(),
+        format!(
+            "каталог cache_dir ({}) не должен создаваться при отказе валидации model_offset_rtc до spawn",
+            cache_dir.display()
+        ),
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "отсутствие артефактов в cache_dir после отказа по экстремальному model_offset_rtc",
+    )
+}

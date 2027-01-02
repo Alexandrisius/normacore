@@ -1172,7 +1172,8 @@ fn assert_federation_entity_bijection(
     Ok(())
 }
 
-/// Проверяет сшивку шардов `GeoreferencedWorld` и `LocalRelative` в единый `TlasTable` и `StoreyTable`.
+/// Проверяет сшивку шардов `GeoreferencedWorld` и `LocalRelative` в единый `TlasTable` и `StoreyTable`,
+/// включая точный однократный сдвиг `plumb_offset` для стены с проёмом `Стена-1` и двери `Дверь-Д1`.
 #[test]
 fn multishard_federation_merges_georef_and_local_relative_shards() -> TestResult {
     let origin = DVec3::new(500_000.0, 6_000_000.0, 150.0);
@@ -1247,6 +1248,70 @@ fn multishard_federation_merges_georef_and_local_relative_shards() -> TestResult
         arch_slab.aabb.max() + plumb_offset,
         1e-4,
         "сдвиг MEP max",
+    );
+
+    // Поиск записи `TlasEntry` по паре `(ShardId, STEP #id)` в многошардовом `TlasTable`.
+    let find_in_shard = |shard: ShardId, step_id: u32| -> TestResult<&TlasEntry> {
+        tlas.entries()
+            .iter()
+            .find(|entry| {
+                entry.step_id == step_id
+                    && federation
+                        .to_global_key(entry.entity_id)
+                        .is_some_and(|key| key.shard_id == shard)
+            })
+            .ok_or_else(|| {
+                fail(format!(
+                    "не найдена запись STEP #{step_id} в шарде {shard:?}"
+                ))
+            })
+    };
+
+    // Явная проверка сдвига ровно на один `plumb_offset` (без удвоения) для `Стена-1` (с проёмом) и `Дверь-Д1`.
+    let arch_wall = find_in_shard(ShardId(0), 39)?;
+    let arch_door = find_in_shard(ShardId(0), 56)?;
+    let plumb_wall = find_in_shard(ShardId(1), 39)?;
+    let plumb_door = find_in_shard(ShardId(1), 56)?;
+    assert_aabb_near(
+        &plumb_wall.aabb,
+        arch_wall.aabb.min() + plumb_offset,
+        arch_wall.aabb.max() + plumb_offset,
+        1e-4,
+        "Стена-1 с проёмом в LocalRelative (ровно один plumb_offset)",
+    );
+    assert_aabb_near(
+        &plumb_wall.aabb,
+        DVec3::new(25.0, 13.9, 0.08),
+        DVec3::new(35.0, 14.1, 3.38),
+        1e-4,
+        "абсолютные границы Стена-1 в LocalRelative",
+    );
+    assert_aabb_near(
+        &plumb_door.aabb,
+        arch_door.aabb.min() + plumb_offset,
+        arch_door.aabb.max() + plumb_offset,
+        1e-4,
+        "Дверь-Д1 в LocalRelative (ровно один plumb_offset)",
+    );
+    assert_aabb_near(
+        &plumb_door.aabb,
+        DVec3::new(29.55, 13.97, 0.08),
+        DVec3::new(30.45, 14.03, 2.18),
+        1e-4,
+        "абсолютные границы Дверь-Д1 в LocalRelative",
+    );
+
+    let eps = 1e-4;
+    assert!(
+        plumb_door.aabb.min().x > plumb_wall.aabb.min().x + eps
+            && plumb_door.aabb.max().x < plumb_wall.aabb.max().x - eps
+            && plumb_door.aabb.min().y > plumb_wall.aabb.min().y + eps
+            && plumb_door.aabb.max().y < plumb_wall.aabb.max().y - eps
+            && plumb_door.aabb.min().z >= plumb_wall.aabb.min().z - eps
+            && plumb_door.aabb.max().z <= plumb_wall.aabb.max().z - eps,
+        "Дверь-Д1 ({:?}) обязана лежать строго внутри габарита Стена-1 ({:?})",
+        plumb_door.aabb,
+        plumb_wall.aabb
     );
 
     let spatial = SpatialIndex::build(&tlas)?;
@@ -1499,17 +1564,15 @@ fn malformed_step_without_semicolon_rejected_without_mutating_federation() -> Te
         "#30=IFCCARTESIANPOINT((0.,0.,0.))\n\
          #31=IFCWALL('0NormaCoreMal0000031',$,'Стена',$,$,#15,$,$,.NOTDEFINED.);\n",
     );
-    let mut mid_decoder = EntityDecoder::new(missing_mid_semi.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(missing_mid_semi.as_bytes(), &mut mid_decoder),
+        scan_ifc_relations(missing_mid_semi.as_bytes()),
         Err(GeoError::InvalidGeometry(_))
     ));
 
     let truncated_tail = "ISO-10303-21;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n\
         #2=IFCWALL('0NormaCoreTrc0000002',$,'Обрезанная',$,$,$,$,$,.NOTDEFINED.)";
-    let mut tail_decoder = EntityDecoder::new(truncated_tail.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(truncated_tail.as_bytes(), &mut tail_decoder),
+        scan_ifc_relations(truncated_tail.as_bytes()),
         Err(GeoError::InvalidGeometry(_))
     ));
 
@@ -1541,9 +1604,8 @@ fn oversized_step_id_rejected_without_mutating_federation() -> TestResult {
         DEFAULT_METRE_UNITS,
         "#9999999999999=IFCWALL('0NormaCoreBig0000001',$,'ГигантскийId',$,$,#15,$,$,.NOTDEFINED.);\n",
     );
-    let mut decoder = EntityDecoder::new(oversized_ifc.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(oversized_ifc.as_bytes(), &mut decoder),
+        scan_ifc_relations(oversized_ifc.as_bytes()),
         Err(GeoError::InvalidGeometry(_))
     ));
 
@@ -1607,9 +1669,8 @@ fn aggregate_cycle_rejected_with_invalid_geometry() -> TestResult {
          #32=IFCRELAGGREGATES('0NormaCoreCyc0000032',$,$,$,#30,(#31));\n\
          #33=IFCRELAGGREGATES('0NormaCoreCyc0000033',$,$,$,#31,(#30));\n",
     );
-    let mut dec_two = EntityDecoder::new(two_cycle_ifc.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(two_cycle_ifc.as_bytes(), &mut dec_two),
+        scan_ifc_relations(two_cycle_ifc.as_bytes()),
         Err(GeoError::InvalidGeometry(_))
     ));
 
@@ -1618,9 +1679,8 @@ fn aggregate_cycle_rejected_with_invalid_geometry() -> TestResult {
         "#30=IFCSTAIR('0NormaCoreSlf0000030',$,'Л1',$,$,#15,$,$,.NOTDEFINED.);\n\
          #31=IFCRELAGGREGATES('0NormaCoreSlf0000031',$,$,$,#30,(#30));\n",
     );
-    let mut dec_self = EntityDecoder::new(self_cycle_ifc.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(self_cycle_ifc.as_bytes(), &mut dec_self),
+        scan_ifc_relations(self_cycle_ifc.as_bytes()),
         Err(GeoError::InvalidGeometry(_))
     ));
 
@@ -1670,14 +1730,12 @@ fn aggregate_depth_boundary_allows_max_and_rejects_exceeding_max() -> TestResult
     };
 
     let at_limit = build_chain(MAX_AGGREGATE_DEPTH)?;
-    let mut dec_ok = EntityDecoder::new(at_limit.as_bytes());
-    let rels_ok = scan_ifc_relations(at_limit.as_bytes(), &mut dec_ok)?;
+    let rels_ok = scan_ifc_relations(at_limit.as_bytes())?;
     assert!(rels_ok.aggregate_parents_bottom_up.len() >= MAX_AGGREGATE_DEPTH);
 
     let over_limit = build_chain(MAX_AGGREGATE_DEPTH + 1)?;
-    let mut dec_err = EntityDecoder::new(over_limit.as_bytes());
     assert!(matches!(
-        scan_ifc_relations(over_limit.as_bytes(), &mut dec_err),
+        scan_ifc_relations(over_limit.as_bytes()),
         Err(GeoError::BudgetExceeded(_))
     ));
 
@@ -1706,8 +1764,7 @@ fn aggregate_depth_boundary_allows_max_and_rejects_exceeding_max() -> TestResult
 #[test]
 fn extract_minimal_step_subgraph_includes_context_and_placement_chain() -> TestResult {
     let clean_bytes = fs::read(fixture_path("clean-office-floor.ifc"))?;
-    let mut decoder = EntityDecoder::new(&clean_bytes);
-    let rels = scan_ifc_relations(&clean_bytes, &mut decoder)?;
+    let rels = scan_ifc_relations(&clean_bytes)?;
 
     // Извлекаем подграф только для круглой колонны #73.
     let sub_bytes = extract_minimal_step_subgraph(
@@ -1733,8 +1790,7 @@ fn extract_minimal_step_subgraph_includes_context_and_placement_chain() -> TestR
     assert!(!sub_text.contains("#81=IFCBEAM("));
     assert!(!sub_text.contains("#31=IFCSLAB("));
 
-    let mut sub_decoder = EntityDecoder::new(sub_bytes.as_ref());
-    let sub_rels = scan_ifc_relations(sub_bytes.as_ref(), &mut sub_decoder)?;
+    let sub_rels = scan_ifc_relations(sub_bytes.as_ref())?;
     assert_eq!(sub_rels.project_id, Some(8));
     assert_eq!(sub_rels.product_ids, vec![(73, GeoElementKind::Column)]);
     Ok(())
@@ -1753,8 +1809,7 @@ fn extract_minimal_step_subgraph_ignores_refs_in_strings_escaped_quotes_and_comm
          #999=IFCWALL('0NormaCoreStr0000999',$,'Чужая',$,$,#15,$,$,.NOTDEFINED.);\n",
     );
     let bytes = ifc_text.as_bytes();
-    let mut decoder = EntityDecoder::new(bytes);
-    let rels = scan_ifc_relations(bytes, &mut decoder)?;
+    let rels = scan_ifc_relations(bytes)?;
 
     let sub_bytes =
         extract_minimal_step_subgraph(bytes, 39, rels.project_id, &rels.entity_spans, 65_536)?;
@@ -1782,8 +1837,7 @@ fn extract_minimal_step_subgraph_ignores_refs_in_strings_escaped_quotes_and_comm
 #[test]
 fn extract_minimal_step_subgraph_enforces_max_bytes_and_missing_root() -> TestResult {
     let clean_bytes = fs::read(fixture_path("clean-office-floor.ifc"))?;
-    let mut decoder = EntityDecoder::new(&clean_bytes);
-    let rels = scan_ifc_relations(&clean_bytes, &mut decoder)?;
+    let rels = scan_ifc_relations(&clean_bytes)?;
 
     let too_small_hdr =
         extract_minimal_step_subgraph(&clean_bytes, 73, rels.project_id, &rels.entity_spans, 64);
@@ -2637,7 +2691,7 @@ fn run_analytic_extract_for_step(
     max_brep_bytes_remaining: usize,
 ) -> TestResult<AnalyticExtractResult> {
     let mut decoder = EntityDecoder::new(ifc_bytes);
-    let relations = scan_ifc_relations(ifc_bytes, &mut decoder)?;
+    let relations = scan_ifc_relations(ifc_bytes)?;
     let router = GeometryRouter::from_config(RouterConfig {
         unit_scale: 1.0,
         rtc_offset: (0.0, 0.0, 0.0),
@@ -3226,8 +3280,7 @@ fn refine_source_purity_and_brep_byte_budget() -> TestResult {
     );
     let two_breps_ifc = build_minimal_ifc(DEFAULT_METRE_UNITS, &two_breps_body);
     let raw_two = two_breps_ifc.as_bytes();
-    let mut dec_two = EntityDecoder::new(raw_two);
-    let rels_two = scan_ifc_relations(raw_two, &mut dec_two)?;
+    let rels_two = scan_ifc_relations(raw_two)?;
     let first_sub = extract_minimal_step_subgraph(
         raw_two,
         first_slab_id,
@@ -3290,7 +3343,7 @@ fn refine_source_purity_and_brep_byte_budget() -> TestResult {
 }
 
 /// Проверяет, что `IfcSweptDiskSolid` по 2-сегментной ломаной (90°) не попадает в Tier A `Cylinder`,
-/// а уходит в Tier B (`Mesh`) с положительной `chord_error_m`.
+/// а уходит в Tier B (`Mesh`) с положительной `chord_error_m` и захватывает `RawBrepStep` для Tier C.
 #[test]
 fn two_segment_polyline_swept_disk_is_tier_b_not_tier_a() -> TestResult {
     let ifc_text = build_minimal_ifc(
@@ -3337,7 +3390,13 @@ fn two_segment_polyline_swept_disk_is_tier_b_not_tier_a() -> TestResult {
         chord_error_m > 0.0,
         "2-сегментная ломаная труба обязана иметь chord_error_m > 0"
     );
-    assert!(bundle.tlas.refine_source_of_part(pipe, 0).is_none());
+    assert!(
+        matches!(
+            bundle.tlas.refine_source_of_part(pipe, 0).map(Arc::as_ref),
+            Some(AnalyticRefineSource::RawBrepStep { .. })
+        ),
+        "2-сегментная ломаная IfcSweptDiskSolid при capture_brep_subgraphs = true обязана захватывать AnalyticRefineSource::RawBrepStep"
+    );
     Ok(())
 }
 
@@ -3504,8 +3563,7 @@ fn extract_minimal_step_subgraph_preserves_ifc2x3_and_falls_back_unknown() -> Te
     for (raw_schema, expected_line) in cases {
         let ifc_text = build_minimal_ifc_with_schema(raw_schema, DEFAULT_METRE_UNITS, wall_body);
         let bytes = ifc_text.as_bytes();
-        let mut decoder = EntityDecoder::new(bytes);
-        let rels = scan_ifc_relations(bytes, &mut decoder)?;
+        let rels = scan_ifc_relations(bytes)?;
         let sub =
             extract_minimal_step_subgraph(bytes, 30, rels.project_id, &rels.entity_spans, 65_536)?;
         let sub_text = std::str::from_utf8(sub.as_ref())?;
@@ -4701,7 +4759,7 @@ fn anti_oom_quadratic_shape_representations_and_opening_bomb_rejected() -> TestR
     );
     let wall_bytes = wall_bomb_ifc.as_bytes();
     let mut decoder = EntityDecoder::new(wall_bytes);
-    let rels = scan_ifc_relations(wall_bytes, &mut decoder)?;
+    let rels = scan_ifc_relations(wall_bytes)?;
     let router = GeometryRouter::from_config(RouterConfig {
         unit_scale: 1.0,
         rtc_offset: (0.0, 0.0, 0.0),
@@ -5017,8 +5075,7 @@ fn distribution_circuit_and_built_system_assigned_system_id() -> TestResult {
          #65=IFCWALL('0NormaCoreBsy0000065',$,'Стена-Фасада',$,$,#15,$,$,.NOTDEFINED.);\n\
          #66=IFCRELASSIGNSTOGROUP('0NormaCoreBsy0000066',$,$,$,(#65),$,#60);\n",
     );
-    let mut decoder = EntityDecoder::new(built_sys_ifc.as_bytes());
-    let rels = scan_ifc_relations(built_sys_ifc.as_bytes(), &mut decoder)?;
+    let rels = scan_ifc_relations(built_sys_ifc.as_bytes())?;
     assert_eq!(
         rels.system_of_product.get(&65),
         Some(&SystemId(60)),
@@ -5644,7 +5701,7 @@ fn boolean_dag_with_dangling_mapped_ids_respects_walk_budget() -> TestResult {
         let dag_ifc = build_minimal_ifc(DEFAULT_METRE_UNITS, &body);
         let raw_bytes = dag_ifc.as_bytes();
 
-        let rels = scan_ifc_relations(raw_bytes, &mut EntityDecoder::new(raw_bytes))?;
+        let rels = scan_ifc_relations(raw_bytes)?;
         let idx_arc: Arc<EntityIndex> =
             Arc::new(rels.entity_spans.iter().map(|(&k, &v)| (k, v)).collect());
         let mut decoder = EntityDecoder::with_arc_index(raw_bytes, idx_arc);
@@ -5698,5 +5755,478 @@ fn boolean_dag_with_dangling_mapped_ids_respects_walk_budget() -> TestResult {
             extracted.chord_error_m
         );
     }
+    Ok(())
+}
+
+// ============================================================================
+// Группа 12: Регрессионные тесты RTC, OOM-DAG и Fail-Closed валидации (4 теста)
+// ============================================================================
+
+/// Проверяет отсутствие двойного вычитания `RTC` на `IfcWall` и `IfcSlab` с проёмами, когда
+/// `IfcSite` стоит в `(0, 0, 0)`, а госкоординаты `(500_000, 6_000_000, 150)` заданы на
+/// `IfcBuilding.ObjectPlacement`, и подтверждает фактические вырезы проёмов через `GWN`.
+#[test]
+fn voided_wall_and_slab_in_building_georef_no_double_rtc_subtraction() -> TestResult {
+    let geo_origin = DVec3::new(500_000.0, 6_000_000.0, 150.0);
+    let ifc_text = "\
+ISO-10303-21;\n\
+HEADER;\n\
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\n\
+FILE_NAME('building-georef-voids.ifc','2026-01-01T00:00:00',('NormaCore'),('NormaCore'),\
+'normacore-geo::tests','NormaCore','');\n\
+FILE_SCHEMA(('IFC4'));\n\
+ENDSEC;\n\
+DATA;\n\
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n\
+#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n\
+#3=IFCUNITASSIGNMENT((#1,#2));\n\
+#4=IFCCARTESIANPOINT((0.,0.,0.));\n\
+#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n\
+#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n\
+#7=IFCDIRECTION((0.,0.,1.));\n\
+#8=IFCPROJECT('0NormaCoreBgr0000008',$,'Проект-Здание-Госкоорд',$,$,$,$,(#6),#3);\n\
+#11=IFCLOCALPLACEMENT($,#5);\n\
+#12=IFCSITE('0NormaCoreBgr0000012',$,'Участок-В-Нуле',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);\n\
+#9=IFCCARTESIANPOINT((500000.,6000000.,150.));\n\
+#10=IFCAXIS2PLACEMENT3D(#9,$,$);\n\
+#13=IFCLOCALPLACEMENT(#11,#10);\n\
+#14=IFCBUILDING('0NormaCoreBgr0000014',$,'Корпус-Госкоорд',$,$,#13,$,$,.ELEMENT.,$,$,$);\n\
+#15=IFCLOCALPLACEMENT(#13,#5);\n\
+#16=IFCBUILDINGSTOREY('0NormaCoreBgr0000016',$,'Этаж 1',$,$,#15,$,$,.ELEMENT.,0.);\n\
+#21=IFCRELAGGREGATES('0NormaCoreBgr0000021',$,$,$,#8,(#12));\n\
+#22=IFCRELAGGREGATES('0NormaCoreBgr0000022',$,$,$,#12,(#14));\n\
+#23=IFCRELAGGREGATES('0NormaCoreBgr0000023',$,$,$,#14,(#16));\n\
+#30=IFCCARTESIANPOINT((5.,4.,0.));\n\
+#31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+#32=IFCLOCALPLACEMENT(#15,#31);\n\
+#33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,8.,0.2);\n\
+#34=IFCEXTRUDEDAREASOLID(#33,$,#7,3.);\n\
+#35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34));\n\
+#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n\
+#37=IFCWALL('0NormaCoreBgr0000037',$,'Стена-С-Проёмом',$,$,#32,#36,$,.NOTDEFINED.);\n\
+#40=IFCCARTESIANPOINT((0.,0.,0.));\n\
+#41=IFCAXIS2PLACEMENT3D(#40,$,$);\n\
+#42=IFCLOCALPLACEMENT(#32,#41);\n\
+#43=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.4);\n\
+#44=IFCEXTRUDEDAREASOLID(#43,$,#7,2.1);\n\
+#45=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#44));\n\
+#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));\n\
+#47=IFCOPENINGELEMENT('0NormaCoreBgr0000047',$,'Проём-Стены',$,$,#42,#46,$,.NOTDEFINED.);\n\
+#48=IFCRELVOIDSELEMENT('0NormaCoreBgr0000048',$,$,$,#37,#47);\n\
+#50=IFCCARTESIANPOINT((5.,5.,3.));\n\
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);\n\
+#52=IFCLOCALPLACEMENT(#15,#51);\n\
+#53=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,8.,6.);\n\
+#54=IFCEXTRUDEDAREASOLID(#53,$,#7,0.3);\n\
+#55=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#54));\n\
+#56=IFCPRODUCTDEFINITIONSHAPE($,$,(#55));\n\
+#57=IFCSLAB('0NormaCoreBgr0000057',$,'Плита-С-Проёмом',$,$,#52,#56,$,.FLOOR.);\n\
+#60=IFCCARTESIANPOINT((0.,0.,-0.1));\n\
+#61=IFCAXIS2PLACEMENT3D(#60,$,$);\n\
+#62=IFCLOCALPLACEMENT(#52,#61);\n\
+#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n\
+#64=IFCEXTRUDEDAREASOLID(#63,$,#7,0.5);\n\
+#65=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#64));\n\
+#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));\n\
+#67=IFCOPENINGELEMENT('0NormaCoreBgr0000067',$,'Проём-Плиты',$,$,#62,#66,$,.NOTDEFINED.);\n\
+#68=IFCRELVOIDSELEMENT('0NormaCoreBgr0000068',$,$,$,#57,#67);\n\
+#70=IFCCARTESIANPOINT((0.,0.,0.));\n\
+#71=IFCAXIS2PLACEMENT3D(#70,$,$);\n\
+#72=IFCLOCALPLACEMENT(#42,#71);\n\
+#73=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.06);\n\
+#74=IFCEXTRUDEDAREASOLID(#73,$,#7,2.1);\n\
+#75=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#74));\n\
+#76=IFCPRODUCTDEFINITIONSHAPE($,$,(#75));\n\
+#77=IFCDOOR('0NormaCoreBgr0000077',$,'Дверь-Контроль',$,$,#72,#76,$,2.1,1.,.DOOR.,.SINGLE_SWING_LEFT.,$);\n\
+#78=IFCRELFILLSELEMENT('0NormaCoreBgr0000078',$,$,$,#47,#77);\n\
+#80=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreBgr0000080',$,$,$,(#37,#57,#77),#16);\n\
+ENDSEC;\n\
+END-ISO-10303-21;\n";
+
+    let meta = make_shard_meta(
+        "AR_BuildingGeorefVoids",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        geo_origin,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.failed_opening_events, 0);
+    assert_eq!(bundle.output.diagnostics.csg_failure_events, 0);
+
+    let wall = find_entry_by_step(&bundle.tlas, 37)?;
+    let slab = find_entry_by_step(&bundle.tlas, 57)?;
+    let door = find_entry_by_step(&bundle.tlas, 77)?;
+
+    assert_eq!(wall.quality, GeometryQuality::Exact);
+    assert_eq!(slab.quality, GeometryQuality::Exact);
+    assert_eq!(door.quality, GeometryQuality::Exact);
+
+    // Все три элемента обязаны лежать в локальных метрах `[0..10]` без улёта на `-geo_origin`.
+    assert_aabb_near(
+        &wall.aabb,
+        DVec3::new(1.0, 3.9, 0.0),
+        DVec3::new(9.0, 4.1, 3.0),
+        1e-4,
+        "aabb стены с проёмом при госкоординатах на IfcBuilding",
+    );
+    assert_aabb_near(
+        &slab.aabb,
+        DVec3::new(1.0, 2.0, 3.0),
+        DVec3::new(9.0, 8.0, 3.3),
+        1e-4,
+        "aabb плиты с проёмом при госкоординатах на IfcBuilding",
+    );
+    assert_aabb_near(
+        &door.aabb,
+        DVec3::new(4.5, 3.97, 0.0),
+        DVec3::new(5.5, 4.03, 2.1),
+        1e-4,
+        "aabb контрольной двери при госкоординатах на IfcBuilding",
+    );
+
+    // Проверка фактического выреза проёма в стене через `GWN`.
+    let (wall_hole_gwn, wall_hole_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        wall,
+        DVec3::new(5.0, 4.0, 1.05),
+    )?;
+    assert_near(wall_hole_gwn.abs(), 0.0, 0.05, "GWN в центре проёма стены");
+    assert_eq!(wall_hole_class, GwnClass::Outside);
+
+    let (wall_solid_gwn, wall_solid_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        wall,
+        DVec3::new(2.0, 4.0, 1.5),
+    )?;
+    assert_near(wall_solid_gwn.abs(), 1.0, 0.05, "GWN в теле стены");
+    assert_eq!(wall_solid_class, GwnClass::Inside);
+
+    let (wall_lintel_gwn, wall_lintel_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        wall,
+        DVec3::new(5.0, 4.0, 2.6),
+    )?;
+    assert_near(
+        wall_lintel_gwn.abs(),
+        1.0,
+        0.05,
+        "GWN в перемычке над проёмом стены",
+    );
+    assert_eq!(wall_lintel_class, GwnClass::Inside);
+
+    // Проверка фактического сквозного вертикального выреза в плите через `GWN`.
+    let (slab_hole_gwn, slab_hole_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        slab,
+        DVec3::new(5.0, 5.0, 3.15),
+    )?;
+    assert_near(slab_hole_gwn.abs(), 0.0, 0.05, "GWN в центре проёма плиты");
+    assert_eq!(slab_hole_class, GwnClass::Outside);
+
+    let (slab_solid_gwn, slab_solid_class) = gwn_of_single_mesh_entry(
+        &bundle.tlas,
+        &bundle.blas_store,
+        slab,
+        DVec3::new(2.0, 3.0, 3.15),
+    )?;
+    assert_near(slab_solid_gwn.abs(), 1.0, 0.05, "GWN в теле плиты");
+    assert_eq!(slab_solid_class, GwnClass::Inside);
+    Ok(())
+}
+
+/// Проверяет, что `ExecutionAccount` останавливает 25-уровневый бинарный DAG `IfcMappedItem`
+/// (`2^25 * 12 = 402M` треугольников) быстро и без OOM, переводя стену-бомбу в `Failed` с
+/// `budget_refusal_events >= 1`, а последующая валидная колонна `IfcColumn` индексируется как `Exact`.
+#[test]
+fn execution_account_stops_25_level_mapped_item_dag_oom_bomb() -> TestResult {
+    // Уровень 0: простой куб `IfcExtrudedAreaSolid` (12 треугольников) и 25 уровней удвоения `IfcMappedItem`.
+    let mut body = String::from(
+        "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.5);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,0.5);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n\
+         #33=IFCCARTESIANPOINT((0.01,0.,0.));\n\
+         #34=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#4,1.,$);\n\
+         #35=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#33,1.,$);\n",
+    );
+    let mut prev_rep = 32u32;
+    for level in 0u32..25 {
+        let base = 100 + level * 10;
+        let map_id = base;
+        let item_a = base + 1;
+        let item_b = base + 2;
+        let rep_id = base + 3;
+        let _ = write!(
+            body,
+            "#{map_id}=IFCREPRESENTATIONMAP(#5,#{prev_rep});\n\
+             #{item_a}=IFCMAPPEDITEM(#{map_id},#34);\n\
+             #{item_b}=IFCMAPPEDITEM(#{map_id},#35);\n\
+             #{rep_id}=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#{item_a},#{item_b}));\n"
+        );
+        prev_rep = rep_id;
+    }
+    // Сначала объявляем стену-бомбу `#901`, затем здоровый `IfcColumn` `#910`.
+    let _ = write!(
+        body,
+        "#900=IFCPRODUCTDEFINITIONSHAPE($,$,(#{prev_rep}));\n\
+         #901=IFCWALL('0NormaCoreBom0000901',$,'Стена-DAG-25-Бомба',$,$,#15,#900,$,.NOTDEFINED.);\n\
+         #905=IFCCARTESIANPOINT((5.,5.,0.));\n\
+         #906=IFCAXIS2PLACEMENT3D(#905,$,$);\n\
+         #907=IFCLOCALPLACEMENT(#15,#906);\n\
+         #908=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #909=IFCEXTRUDEDAREASOLID(#908,$,#7,3.);\n\
+         #911=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#909));\n\
+         #912=IFCPRODUCTDEFINITIONSHAPE($,$,(#911));\n\
+         #910=IFCCOLUMN('0NormaCoreBom0000910',$,'Колонна-Валидная',$,$,#907,#912,$,.COLUMN.);\n\
+         #915=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreBom0000915',$,$,$,(#901,#910),#16);\n"
+    );
+    let dag_bomb_ifc = build_minimal_ifc(DEFAULT_METRE_UNITS, &body);
+    let meta = make_shard_meta(
+        "AR_Dag25OomBomb",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+
+    let started = Instant::now();
+    let bundle = ingest_single_bundle(
+        dag_bomb_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "инжест 25-уровневого DAG IfcMappedItem обязан завершиться < 5 с без OOM, занял {elapsed:?}"
+    );
+
+    let bomb_wall = find_entry_by_step(&bundle.tlas, 901)?;
+    assert_eq!(
+        bomb_wall.quality,
+        GeometryQuality::Failed,
+        "стена с 25-уровневым DAG IfcMappedItem обязана получить GeometryQuality::Failed"
+    );
+    assert_eq!(bomb_wall.part_count, 0);
+    assert!(
+        bundle.output.diagnostics.failed_count >= 1,
+        "ожидался diagnostics.failed_count >= 1, получено {:?}",
+        bundle.output.diagnostics
+    );
+    assert!(
+        bundle.output.diagnostics.budget_refusal_events >= 1,
+        "ExecutionAccount обязан зафиксировать budget_refusal_events >= 1, получено {:?}",
+        bundle.output.diagnostics
+    );
+
+    let healthy_col = find_entry_by_step(&bundle.tlas, 910)?;
+    assert_eq!(
+        healthy_col.quality,
+        GeometryQuality::Exact,
+        "валидный IfcColumn после DAG-бомбы обязан проиндексироваться чисто как Exact"
+    );
+    assert_eq!(healthy_col.part_count, 1);
+    assert_aabb_near(
+        &healthy_col.aabb,
+        DVec3::new(4.8, 4.8, 0.0),
+        DVec3::new(5.2, 5.2, 3.0),
+        1e-6,
+        "aabb здоровой колонны после DAG-бомбы",
+    );
+    Ok(())
+}
+
+/// Проверяет Fail-Closed отказ на общем проёме `IfcOpeningElement`, привязанном через два
+/// `IfcRelVoidsElement` к двум разным стенам `IfcWall`, без мутации `ModelFederation`.
+#[test]
+fn shared_opening_multi_host_rejected_fail_closed() -> TestResult {
+    let shared_opening_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.2);\n\
+         #34=IFCEXTRUDEDAREASOLID(#33,$,#7,3.);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34));\n\
+         #36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n\
+         #37=IFCWALL('0NormaCoreShv0000037',$,'Стена-Хозяин-1',$,$,#32,#36,$,.NOTDEFINED.);\n\
+         #40=IFCCARTESIANPOINT((0.,1.,0.));\n\
+         #41=IFCAXIS2PLACEMENT3D(#40,$,$);\n\
+         #42=IFCLOCALPLACEMENT(#15,#41);\n\
+         #47=IFCWALL('0NormaCoreShv0000047',$,'Стена-Хозяин-2',$,$,#42,#36,$,.NOTDEFINED.);\n\
+         #53=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.4);\n\
+         #54=IFCEXTRUDEDAREASOLID(#53,$,#7,2.1);\n\
+         #55=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#54));\n\
+         #56=IFCPRODUCTDEFINITIONSHAPE($,$,(#55));\n\
+         #57=IFCOPENINGELEMENT('0NormaCoreShv0000057',$,'Общий-Проём',$,$,#32,#56,$,.NOTDEFINED.);\n\
+         #58=IFCRELVOIDSELEMENT('0NormaCoreShv0000058',$,$,$,#37,#57);\n\
+         #59=IFCRELVOIDSELEMENT('0NormaCoreShv0000059',$,$,$,#47,#57);\n\
+         #60=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreShv0000060',$,$,$,(#37,#47),#16);\n",
+    );
+
+    assert!(
+        matches!(
+            scan_ifc_relations(shared_opening_ifc.as_bytes()),
+            Err(GeoError::InvalidGeometry(_))
+        ),
+        "общий IfcOpeningElement для двух хостов обязан отклоняться в scan_ifc_relations"
+    );
+
+    let mut federation = ModelFederation::new("shared-opening-fed", DVec3::ZERO)?;
+    let snapshot_before = federation.clone();
+    let mut blas_store = BlasStore::in_memory(MemoryBudget::default_workstation());
+    let meta = make_shard_meta(
+        "AR_SharedOpening",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let ingest_res = run_ingest_shared(
+        shared_opening_ifc.as_bytes(),
+        &meta,
+        &mut federation,
+        &mut blas_store,
+        &IngestConfig::default(),
+    );
+
+    assert!(
+        matches!(ingest_res, Err(GeoError::InvalidGeometry(_))),
+        "общий проём для двух разных IfcWall обязан возвращать Err(GeoError::InvalidGeometry(_)), получено: {ingest_res:?}"
+    );
+    assert_eq!(
+        federation, snapshot_before,
+        "при отказе по общему проёму ModelFederation не должна мутировать"
+    );
+    assert_eq!(federation.shards(), []);
+    Ok(())
+}
+
+/// Проверяет Fail-Closed обработку не-null не-ссылочных токенов в слотах размещения и представления:
+/// (а) `IfcBuildingStorey` с `ObjectPlacement = 'BAD_PLACEMENT'` в слоте `5` отклоняет инжест без
+///     отката к `Elevation` и без мутации `ModelFederation`;
+/// (б) родитель-агрегат `IfcWall` с `Representation = 'BAD_REP'` в слоте `6` и валидным дочерним
+///     `IfcBuildingElementPart` даёт `Err(GeoError::InvalidGeometry(_))` в `try_extract_tier_a_and_meta`,
+///     а в `ingest_ifc_shard` получает `GeometryQuality::Failed` и `part_count == 0`.
+#[test]
+fn non_ref_tokens_in_placement_and_representation_slots_fail_closed() -> TestResult {
+    // (а) Не-ссылочный строковый токен `'BAD_PLACEMENT'` в слоте `5` `IfcBuildingStorey`.
+    let bad_storey_placement_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#25=IFCBUILDINGSTOREY('0NormaCoreNrt0000025',$,'Этаж-СтрокаPlacement',$,$,'BAD_PLACEMENT',$,$,.ELEMENT.,3.0);\n\
+         #26=IFCRELAGGREGATES('0NormaCoreNrt0000026',$,$,$,#14,(#25));\n",
+    );
+    let mut fed_storey = ModelFederation::new("non-ref-storey-placement", DVec3::ZERO)?;
+    let snap_storey = fed_storey.clone();
+    let mut blas_storey = BlasStore::in_memory(MemoryBudget::default_workstation());
+    let meta_storey = make_shard_meta(
+        "AR_BadStoreyToken",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let storey_res = run_ingest_shared(
+        bad_storey_placement_ifc.as_bytes(),
+        &meta_storey,
+        &mut fed_storey,
+        &mut blas_storey,
+        &IngestConfig::default(),
+    );
+    assert!(
+        matches!(storey_res, Err(GeoError::InvalidGeometry(_))),
+        "ObjectPlacement = 'BAD_PLACEMENT' в IfcBuildingStorey обязан возвращать Err(GeoError::InvalidGeometry(_)), получено: {storey_res:?}"
+    );
+    assert_eq!(
+        fed_storey, snap_storey,
+        "при ошибке не-ссылочного ObjectPlacement федерация не должна мутировать"
+    );
+    assert_eq!(fed_storey.shards(), []);
+
+    // (б) Родитель-агрегат `IfcWall` с `Representation = 'BAD_REP'` в слоте `6` и валидным ребёнком `IfcBuildingElementPart`.
+    let bad_rep_agg_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((2.,2.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #37=IFCWALL('0NormaCoreNrt0000037',$,'Стена-СтрокаRep',$,$,#32,'BAD_REP',$,.NOTDEFINED.);\n\
+         #51=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.2);\n\
+         #52=IFCEXTRUDEDAREASOLID(#51,$,#7,3.);\n\
+         #53=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#52));\n\
+         #54=IFCPRODUCTDEFINITIONSHAPE($,$,(#53));\n\
+         #55=IFCBUILDINGELEMENTPART('0NormaCoreNrt0000055',$,'Деталь-Валидная',$,$,#32,#54,$,.NOTDEFINED.);\n\
+         #56=IFCRELAGGREGATES('0NormaCoreNrt0000056',$,$,$,#37,(#55));\n\
+         #57=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreNrt0000057',$,$,$,(#37),#16);\n",
+    );
+    let raw_bytes = bad_rep_agg_ifc.as_bytes();
+    let rels = scan_ifc_relations(raw_bytes)?;
+    let mut decoder = EntityDecoder::new(raw_bytes);
+    let router = GeometryRouter::from_config(RouterConfig {
+        unit_scale: 1.0,
+        rtc_offset: (0.0, 0.0, 0.0),
+        local_frame: Some(true),
+        ..RouterConfig::default()
+    });
+    let &(start, end) = rels
+        .entity_spans
+        .get(&37)
+        .ok_or_else(|| fail("отсутствует родитель IfcWall #37 в entity_spans"))?;
+    let parent_entity = decoder
+        .decode_at_uncached(start, end)
+        .map_err(|err| fail(format!("ошибка декодирования родителя #37: {err}")))?;
+    let ctx = AnalyticExtractContext {
+        has_voids: false,
+        rtc: DVec3::ZERO,
+        chord_segments: 36,
+        capture_brep: false,
+        max_brep_bytes_remaining: 0,
+        content: raw_bytes,
+        project_id: rels.project_id,
+        spans: &rels.entity_spans,
+    };
+    let extract_res = try_extract_tier_a_and_meta(&parent_entity, &mut decoder, &router, &ctx);
+    assert!(
+        matches!(extract_res, Err(GeoError::InvalidGeometry(_))),
+        "Representation = 'BAD_REP' в слоте 6 обязан возвращать Err(GeoError::InvalidGeometry(_)) в try_extract_tier_a_and_meta, получено: {extract_res:?}"
+    );
+
+    let meta_rep = make_shard_meta(
+        "AR_BadRepTokenAgg",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(raw_bytes, DVec3::ZERO, &meta_rep, &IngestConfig::default())?;
+
+    let child_part = find_entry_by_step(&bundle.tlas, 55)?;
+    assert_eq!(
+        child_part.quality,
+        GeometryQuality::Exact,
+        "валидный дочерний IfcBuildingElementPart обязан быть GeometryQuality::Exact"
+    );
+    assert_eq!(child_part.part_count, 1);
+
+    let parent_wall = find_entry_by_step(&bundle.tlas, 37)?;
+    assert_eq!(
+        parent_wall.quality,
+        GeometryQuality::Failed,
+        "родитель IfcWall с Representation = 'BAD_REP' обязан остаться Failed и не маскироваться ребёнком"
+    );
+    assert_eq!(parent_wall.part_count, 0);
+    assert_eq!(bundle.tlas.parts_of(parent_wall), []);
+    assert!(
+        bundle.output.diagnostics.failed_count >= 1,
+        "ожидался diagnostics.failed_count >= 1, получено {:?}",
+        bundle.output.diagnostics
+    );
     Ok(())
 }

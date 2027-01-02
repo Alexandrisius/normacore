@@ -24,14 +24,14 @@ use crate::model::{AnalyticRefineSource, TlasEntry};
 use crate::primitives::Aabb3;
 use crate::types::{GeoError, SystemId, compute_shard_rtc};
 use ifc_lite_core::{EntityDecoder, EntityIndex};
-use ifc_lite_geometry::{
-    GeometryRouter, ItemDedupCache, Mesh, RouterConfig, TessellationQuality, kernel,
-};
+use ifc_lite_geometry::resource::{ExecutionAccount, ExecutionPolicy, ResourceLimits};
+use ifc_lite_geometry::{GeometryRouter, Mesh, RouterConfig, TessellationQuality, kernel};
 use normacore_core::{
     FederationError, GeometryQuality as Q, ModelFederation, ShardId, ShardRegistration,
 };
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use twox_hash::XxHash3_64;
 
@@ -39,8 +39,16 @@ use twox_hash::XxHash3_64;
 const DECODER_CACHE_CLEAR_INTERVAL: usize = 4_096;
 /// Интервал полной очистки всех кэшей `EntityDecoder` (включая `placement_transform_cache`).
 const DECODER_FULL_CACHE_CLEAR_INTERVAL: usize = 16_384;
-/// Верхний порог уникальных записей в общем `ItemDedupCache` до пересоздания кэша.
-const DEDUP_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Верхний порог Tier B продуктов между профилактическими сбросами `GeometryRouter`.
+const TIER_B_ROUTER_RESET_INTERVAL: usize = 4_096;
+/// Предел `live_bytes`/`copy_bytes` (`256 МиБ`) и `output_bytes` (`128 МиБ`) на продукт (анти-DAG-бомба).
+const PRODUCT_RESOURCE_LIMITS: ResourceLimits = ResourceLimits {
+    work: None,
+    occurrences: None,
+    live_bytes: Some(256 * 1024 * 1024),
+    copy_bytes: Some(256 * 1024 * 1024),
+    output_bytes: Some(128 * 1024 * 1024),
+};
 /// Глобальная сериализация установки процессных лимитов `ifc-lite-geometry::kernel::budget`.
 static CSG_BUDGET_LOCK: Mutex<()> = Mutex::new(());
 /// RAII-страж глобальных лимитов `CSG` в `ifc-lite-geometry::kernel::budget`.
@@ -95,18 +103,12 @@ pub fn ingest_ifc_shard(
     }
     let orig = federation.federation_origin();
     let rtc = compute_shard_rtc(orig, meta.local_origin_offset, meta.coord_mode)?;
-    let mut rel = scan_ifc_relations(content, &mut EntityDecoder::new(content))?;
+    let mut rel = scan_ifc_relations(content)?;
     if rel.product_ids.len() > c.max_shard_parts {
-        return Err(E::BudgetExceeded(
-            "число продуктов в шарде превышает max_shard_parts",
-        ));
+        return Err(E::BudgetExceeded("число продуктов > max_shard_parts"));
     }
-    let idx_arc: Arc<EntityIndex> =
-        Arc::new(rel.entity_spans.iter().map(|(&k, &v)| (k, v)).collect());
-    if !c.capture_brep_subgraphs {
-        rel.entity_spans.clear();
-        rel.entity_spans.shrink_to_fit();
-    }
+    let idx_arc: Arc<EntityIndex> = Arc::new(rel.entity_spans.drain().collect());
+    rel.entity_spans.shrink_to_fit();
     let mut decoder =
         EntityDecoder::with_arc_index(content, Arc::clone(&idx_arc)).with_strict_reals();
     // Read-only роутер шарда: проверяет единицы длины и разрешает позы/аналитику без тесселяции.
@@ -122,7 +124,11 @@ pub fn ingest_ifc_shard(
         local_frame: Some(true),
         ..RouterConfig::default()
     };
-    let (mut dedup, _budget_guard) = (GeometryRouter::new_dedup_cache(), CsgBudgetGuard::enter(c));
+    let _budget_guard = CsgBudgetGuard::enter(c);
+    // Переиспользуемый Tier B роутер шарда (без `ItemDedupCache`, несовместимого с `Bounded`
+    // `ExecutionAccount` в `ifc-lite-geometry 41.1`, но с прогретыми `ProcessorRegistry`,
+    // `mapped_item_cache` и `geometry_hash_cache`; сбрасывается при сбое или раз в 4 096 продуктов).
+    let (mut pr, mut tn) = (GeometryRouter::from_config(rcfg.clone()), 0);
     let (storeys, st_map) =
         build_shard_storeys(&rel, &idx_arc, &mut decoder, &base_router, unit_scale, rtc)?;
     let mut sorted_storeys: Vec<_> = storeys.iter().map(|s| (s.elevation_m, s.id)).collect();
@@ -131,29 +137,26 @@ pub fn ingest_ifc_shard(
     let ovf_u32 = |_| E::BudgetExceeded("число элементов/частей шарда превышает u32");
     let ovf_u16 = |_| E::BudgetExceeded("число частей элемента превышает u16");
     let off = federation.total_entities();
-    let entity_count = u32::try_from(rel.product_ids.len()).map_err(ovf_u32)?;
+    let prod_n = rel.product_ids.len();
+    let entity_count = u32::try_from(prod_n).map_err(ovf_u32)?;
     let _ = off
         .checked_add(entity_count)
         .ok_or(FederationError::EntityCountOverflow)?;
     let sys_map = build_system_remap(federation.shards().len(), &rel.system_of_product)?;
-    let (s2e, step_to_entry_idx) = allocate_entity_maps(&rel.product_ids, off)?;
-    let mut entries = Vec::with_capacity(rel.product_ids.len());
-    // Флаги явного сбоя собственного `Representation` (защищают родителя от перезаписи детьми).
-    let mut own_rep_failed = vec![false; rel.product_ids.len()];
-    let (mut parts, mut refine_sources, mut port_endpoints) =
-        (Vec::new(), HashMap::new(), Vec::new());
-    let (mut diagnostics, mut brep_budget_remaining) =
-        (IngestDiagnostics::default(), c.max_shard_brep_bytes);
+    let (s2e, s2i) = allocate_entity_maps(&rel.product_ids, off)?;
+    // `own_rep_failed` защищает родителя со сломанным `Representation` от перезаписи детьми.
+    let (mut entries, mut own_rep_failed) = (Vec::with_capacity(prod_n), vec![false; prod_n]);
+    let (mut parts, mut refine_sources) = (Vec::new(), HashMap::new());
+    let (mut port_endpoints, mut open_cache) = (Vec::new(), HashMap::new());
+    let (mut diag, mut brep_rem) = (IngestDiagnostics::default(), c.max_shard_brep_bytes);
     let (sys_of, st_of) = (&rel.system_of_product, &rel.storey_of_product);
 
     for (prod_idx, &(step_id, kind)) in rel.product_ids.iter().enumerate() {
-        if prod_idx > 0 {
-            if prod_idx.is_multiple_of(DECODER_FULL_CACHE_CLEAR_INTERVAL) {
-                decoder.clear_cache();
-            } else if prod_idx.is_multiple_of(DECODER_CACHE_CLEAR_INTERVAL) {
-                decoder.clear_entity_cache();
-                decoder.clear_point_cache();
-            }
+        if prod_idx > 0 && prod_idx.is_multiple_of(DECODER_FULL_CACHE_CLEAR_INTERVAL) {
+            decoder.clear_cache();
+        } else if prod_idx > 0 && prod_idx.is_multiple_of(DECODER_CACHE_CLEAR_INTERVAL) {
+            decoder.clear_entity_cache();
+            decoder.clear_point_cache();
         }
         let _ = decoder.take_refused_record_ids();
         let Some(&entity_id) = s2e.get(&step_id) else {
@@ -167,7 +170,7 @@ pub fn ingest_ifc_shard(
             .decode_at_uncached(start, end)
             .map_err(|_| E::InvalidGeometry("ошибка декодирования продукта IFC"))?;
         let voids = rel.voids_by_host.get(&step_id).map(Vec::as_slice);
-        let (has_voids, has_rep) = (voids.is_some(), entity.get_ref(6).is_some());
+        let (has_voids, has_rep) = (voids.is_some(), entity.get(6).is_some_and(|a| !a.is_null()));
         let sys_id = sys_of
             .get(&step_id)
             .and_then(|s| sys_map.get(&s.0).copied());
@@ -204,8 +207,8 @@ pub fn ingest_ifc_shard(
             capture_brep: c.capture_brep_subgraphs,
             content,
             project_id: rel.project_id,
-            spans: &rel.entity_spans,
-            max_brep_bytes_remaining: brep_budget_remaining,
+            spans: &*idx_arc,
+            max_brep_bytes_remaining: brep_rem,
         };
         let Ok(mut res) = try_extract_tier_a_and_meta(&entity, &mut decoder, &base_router, &ctx)
         else {
@@ -213,7 +216,7 @@ pub fn ingest_ifc_shard(
             entries.push(make_entry(Q::Failed, point_aabb, 0));
             continue;
         };
-        brep_budget_remaining = brep_budget_remaining.saturating_sub(res.brep_bytes_used);
+        brep_rem = brep_rem.saturating_sub(res.brep_bytes_used);
 
         // Ветка Tier A: элемент целиком представлен аналитическими примитивами без вырезов.
         if !res.tier_a_parts.is_empty() && decoder.refused_records() == 0 {
@@ -224,14 +227,16 @@ pub fn ingest_ifc_shard(
                 maybe_push_tier_a_endpoints(entity_id, kind, sys_id, &part, &mut port_endpoints);
             }
             let aabb = union_parts_aabb(&res.tier_a_parts, base_pose.translation)?;
-            diagnostics.tier_a_count = diagnostics.tier_a_count.saturating_add(1);
+            diag.tier_a_count = diag.tier_a_count.saturating_add(1);
             entries.push(make_entry(Q::Exact, aabb, part_count));
             continue;
         }
 
-        // Ветка Tier B: учёт кривизны/бюджета проёмов ДО тесселяции и изолированный `GeometryRouter`.
-        if let Some(v) = voids {
-            let Ok((ve, vu)) = max_voids_chord_error(v, &mut decoder, &base_router, &ctx) else {
+        // Ветка Tier B: учёт кривизны/бюджета проёмов ДО тесселяции и ограниченный `ExecutionAccount`.
+        if let Some(vids) = voids {
+            let Ok((ve, vu)) =
+                max_voids_chord_error(vids, &mut decoder, &base_router, &ctx, &mut open_cache)
+            else {
                 own_rep_failed[entry_idx] = true;
                 entries.push(make_entry(Q::Failed, point_aabb, 0));
                 continue;
@@ -240,11 +245,10 @@ pub fn ingest_ifc_shard(
             res.has_unbounded_curvature |= vu;
         }
         let refine_arc = res.refine_source.map(Arc::new);
-        let out = run_product_mesh_scope(&rcfg, &mut dedup, &entity, &mut decoder, voids);
+        let out = run_mesh_scope(&mut pr, &rcfg, &mut tn, &entity, &mut decoder, voids);
         let (csg_f, open_f, unsup_f) = out.flags;
         let csg_ev = usize::from(csg_f || (unsup_f && !has_voids));
         let open_ev = out.opening_events.max(u64::from(unsup_f && has_voids));
-        let diag = &mut diagnostics;
         diag.csg_failure_events = diag.csg_failure_events.saturating_add(csg_ev);
         diag.budget_refusal_events = diag.budget_refusal_events.saturating_add(out.budget_total);
         diag.failed_opening_events = diag.failed_opening_events.saturating_add(open_ev);
@@ -252,19 +256,18 @@ pub fn ingest_ifc_shard(
         let (mut effective_chord, mut elem_parts) = (res.chord_error_m, Vec::new());
         if !failed && let Ok(meshes) = out.meshes {
             if res.has_unbounded_curvature && !meshes.is_empty() {
-                let scaled_err = circle_chord_error(0.5 * max_mesh_local_diag(&meshes), 16)
-                    .max(COMPLEX_CURVE_CHORD_ERROR_M);
-                effective_chord = effective_chord.max(scaled_err);
+                let err = circle_chord_error(0.5 * max_mesh_local_diag(&meshes), 16);
+                effective_chord = effective_chord.max(err).max(COMPLEX_CURVE_CHORD_ERROR_M);
             }
-            let non_empty = |m: &&Mesh| !m.positions.is_empty() && !m.indices.is_empty();
+            let non_empty = |ms: &&Mesh| !ms.positions.is_empty() && !ms.indices.is_empty();
             for mesh in meshes.iter().filter(non_empty) {
                 match ingest_mesh_to_part(mesh, rtc, effective_chord, blas_store) {
                     Ok(part) => {
                         elem_parts.push(part);
                         check_parts_limit(parts.len(), elem_parts.len(), c.max_shard_parts)?;
                     }
-                    Err(e @ (E::Io(_) | E::CorruptedBlas(_) | E::BudgetExceeded(_))) => {
-                        return Err(e);
+                    Err(err @ (E::Io(_) | E::CorruptedBlas(_) | E::BudgetExceeded(_))) => {
+                        return Err(err);
                     }
                     Err(_) => {
                         failed = true;
@@ -274,9 +277,7 @@ pub fn ingest_ifc_shard(
             }
         }
         if failed || elem_parts.is_empty() {
-            if failed {
-                own_rep_failed[entry_idx] = true;
-            }
+            own_rep_failed[entry_idx] |= failed;
             entries.push(make_entry(Q::Failed, point_aabb, 0));
             continue;
         }
@@ -294,19 +295,19 @@ pub fn ingest_ifc_shard(
             }
         }
         maybe_push_tier_b_endpoints(entity_id, kind, sys_id, &aabb, &mut port_endpoints);
-        let q = if effective_chord > 0.0 {
+        let qual = if effective_chord > 0.0 {
             Q::Approximate
         } else {
             Q::Exact
         };
-        diagnostics.tier_b_count = diagnostics.tier_b_count.saturating_add(1);
-        entries.push(make_entry(q, aabb, part_count));
+        diag.tier_b_count = diag.tier_b_count.saturating_add(1);
+        entries.push(make_entry(qual, aabb, part_count));
     }
 
     resolve_aggregates_bottom_up(
         &rel,
         &idx_arc,
-        &step_to_entry_idx,
+        &s2i,
         &sorted_storeys,
         &mut decoder,
         &mut AggregateResolveState {
@@ -314,41 +315,38 @@ pub fn ingest_ifc_shard(
             own_rep_failed: &own_rep_failed,
             parts: &mut parts,
             refine_sources: &mut refine_sources,
-            diagnostics: &mut diagnostics,
+            diagnostics: &mut diag,
             max_shard_parts: c.max_shard_parts,
         },
     )?;
-    diagnostics.failed_count = entries.iter().filter(|e| e.quality == Q::Failed).count();
+    diag.failed_count = entries.iter().filter(|e| e.quality == Q::Failed).count();
+    let eid = |id| s2e.get(&id).copied();
     let port_edges = rel
         .port_edges
         .iter()
-        .filter_map(|&(a, b)| Some((*s2e.get(&a)?, *s2e.get(&b)?)))
+        .filter_map(|&(p1, p2)| Some((eid(p1)?, eid(p2)?)))
         .collect();
     let aggregate_pairs = build_transitive_aggregate_pairs(&rel.aggregates, &s2e);
-    let space_boundaries = rel
-        .space_boundaries
-        .iter()
-        .filter_map(|&(sp, el, is_external)| {
-            let (space_id, element_id) = (*s2e.get(&sp)?, *s2e.get(&el)?);
-            Some(SpaceBoundaryLink {
+    let mut space_boundaries = Vec::new();
+    for &(sp, el, is_external) in &rel.space_boundaries {
+        if let (Some(space_id), Some(element_id)) = (eid(sp), eid(el)) {
+            space_boundaries.push(SpaceBoundaryLink {
                 space_id,
                 element_id,
                 is_external,
-            })
-        })
-        .collect();
-    let door_fillings = rel
-        .door_fillings
-        .iter()
-        .filter_map(|&(f, op, h)| {
-            let (filling_id, opening_id, host_id) = (*s2e.get(&f)?, *s2e.get(&op)?, *s2e.get(&h)?);
-            Some(DoorFillingLink {
+            });
+        }
+    }
+    let mut door_fillings = Vec::new();
+    for &(fl, op, host) in &rel.door_fillings {
+        if let (Some(filling_id), Some(opening_id), Some(host_id)) = (eid(fl), eid(op), eid(host)) {
+            door_fillings.push(DoorFillingLink {
                 filling_id,
                 opening_id,
                 host_id,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     let shard_id: ShardId = federation.register_shard(ShardRegistration {
         name: meta.name.clone(),
         discipline: meta.discipline.clone(),
@@ -368,14 +366,14 @@ pub fn ingest_ifc_shard(
         aggregate_pairs,
         space_boundaries,
         door_fillings,
-        diagnostics,
+        diagnostics: diag,
     })
 }
 /// Проверяет, что добавление `add` частей не превысит `max_shard_parts`.
 fn check_parts_limit(cur: usize, add: usize, max: usize) -> Result<(), GeoError> {
     let ok = cur.checked_add(add).is_some_and(|n| n <= max);
     ok.then_some(())
-        .ok_or(GeoError::BudgetExceeded("превышен лимит max_shard_parts"))
+        .ok_or(GeoError::BudgetExceeded("превышен max_shard_parts"))
 }
 /// Результат тесселяции одного продукта и дренажа всех 6 Fail-Closed диагностик.
 struct ProductMeshOutcome {
@@ -384,59 +382,62 @@ struct ProductMeshOutcome {
     opening_events: u64,                          // провалы вырезания проёмов
     flags: (bool, bool, bool),                    // `(csg, opening, unsup)`
 }
-/// Выполняет тесселяцию одного продукта в изолированном `GeometryRouter` и дренирует диагностики.
-fn run_product_mesh_scope(
-    router_cfg: &RouterConfig,
-    dedup_cache: &mut ItemDedupCache,
-    entity: &ifc_lite_core::DecodedEntity,
-    decoder: &mut EntityDecoder,
+/// Выполняет тесселяцию одного продукта под лимитом RAM `ExecutionAccount` и дренирует диагностики.
+/// При любом сбое или каждые `TIER_B_ROUTER_RESET_INTERVAL` продуктов пересоздаёт `router`.
+fn run_mesh_scope(
+    router: &mut GeometryRouter,
+    cfg: &RouterConfig,
+    seen: &mut usize,
+    ent: &ifc_lite_core::DecodedEntity,
+    dec: &mut EntityDecoder,
     void_ids: Option<&[u32]>,
 ) -> ProductMeshOutcome {
-    let mut r = GeometryRouter::from_config(router_cfg.clone());
-    r.enable_content_dedup_shared(dedup_cache.clone());
-    let outcome = r.with_product_csg_scope(|| {
+    let outcome = router.with_product_csg_scope(|| {
         let _elem_budget = kernel::budget::enter_element();
         let sv: FxHashMap<_, _> = void_ids
             .into_iter()
-            .map(|v| (entity.id, v.to_vec()))
+            .map(|ids| (ent.id, ids.to_vec()))
             .collect();
-        let meshes = r.process_element_with_voids_parts(entity, decoder, &sv);
-        let csg_failed = !r
-            .finish_product_failures()
-            .is_ok_and(|pf| pf.records.is_empty() && pf.items.is_empty());
-        let (budget_total, _) = r.take_budget_refusal_report();
-        let (host_diag, no_ops) = r.take_host_opening_report();
-        let unchecked = r.take_unchecked_opening_volumes();
-        let csg_open = host_diag.values().fold(0u64, |acc, d| {
-            acc.saturating_add(u64::try_from(d.csg_failure_count).unwrap_or(u64::MAX))
+        let account = ExecutionAccount::new(ExecutionPolicy::Bounded(PRODUCT_RESOURCE_LIMITS));
+        let meshes = account.scope(|| router.process_element_with_voids_parts(ent, dec, &sv));
+        let mem_stopped = account.check().is_err();
+        let pf = router.finish_product_failures();
+        let csg_failed = !pf.is_ok_and(|res| res.records.is_empty() && res.items.is_empty());
+        let (bt, _) = router.take_budget_refusal_report();
+        let budget_total = bt.saturating_add(u64::from(mem_stopped));
+        let (host_diag, no_ops) = router.take_host_opening_report();
+        let unchecked = router.take_unchecked_opening_volumes();
+        let csg_open = host_diag.values().fold(0u64, |acc, hd| {
+            acc.saturating_add(u64::try_from(hd.csg_failure_count).unwrap_or(u64::MAX))
         });
         let opening_events = no_ops.saturating_add(unchecked).saturating_add(csg_open);
-        let unsup = !r.take_unsupported_items().is_empty()
-            || r.take_content_hash_oversized_ref_drops() > 0
-            || !decoder.take_refused_record_ids().is_empty();
-        let flags = (csg_failed, opening_events > 0, unsup);
+        let unsup = !router.take_unsupported_items().is_empty()
+            || router.take_content_hash_oversized_ref_drops() > 0
+            || !dec.take_refused_record_ids().is_empty();
         ProductMeshOutcome {
             meshes,
             budget_total,
             opening_events,
-            flags,
+            flags: (csg_failed, opening_events > 0, unsup),
         }
     });
-    // При любом сбое продукта немедленно сбрасываем `ItemDedupCache`, чтобы не отравить следующие.
-    let f = outcome.flags;
-    let tainted = outcome.meshes.is_err() || outcome.budget_total > 0 || f.0 || f.1 || f.2;
-    if tainted || r.dedup_unique_count() > DEDUP_CACHE_MAX_ENTRIES {
-        *dedup_cache = GeometryRouter::new_dedup_cache();
+    *seen = seen.saturating_add(1);
+    let fl = outcome.flags;
+    let tainted = outcome.meshes.is_err() || outcome.budget_total > 0 || fl.0 || fl.1 || fl.2;
+    if tainted || *seen >= TIER_B_ROUTER_RESET_INTERVAL {
+        *router = GeometryRouter::from_config(cfg.clone());
+        *seen = 0;
     }
     outcome
 }
 /// Вычисляет максимальную ошибку хорды и флаг неограниченной кривизны среди проёмов элемента.
-/// Ошибку `GeoError::BudgetExceeded` пробрасывает немедленно (защита от OOM-бомбы в проёме).
-fn max_voids_chord_error(
+/// Кэширует разбор `opening_id` на время шарда (`Err(true)` = `BudgetExceeded`).
+fn max_voids_chord_error<S: BuildHasher>(
     void_ids: &[u32],
     decoder: &mut EntityDecoder,
     base_router: &GeometryRouter,
-    base_ctx: &AnalyticExtractContext<'_>,
+    base_ctx: &AnalyticExtractContext<'_, S>,
+    cache: &mut HashMap<u32, Result<(f64, bool), bool>>,
 ) -> Result<(f64, bool), GeoError> {
     let ctx = AnalyticExtractContext {
         has_voids: false,
@@ -445,19 +446,25 @@ fn max_voids_chord_error(
         ..*base_ctx
     };
     let (mut max_err, mut unbounded) = (0.0_f64, false);
-    for &opening_id in void_ids {
-        let res = decoder
-            .decode_by_id(opening_id)
-            .map_err(|_| GeoError::InvalidGeometry("ошибка проёма"))
-            .and_then(|ent| try_extract_tier_a_and_meta(&ent, decoder, base_router, &ctx));
-        match res {
-            Ok(m) => {
-                max_err = max_err.max(m.chord_error_m);
-                unbounded |= m.has_unbounded_curvature;
-            }
-            Err(err @ GeoError::BudgetExceeded(_)) => return Err(err),
-            Err(_) => (max_err, unbounded) = (max_err.max(COMPLEX_CURVE_CHORD_ERROR_M), true),
-        }
+    for &oid in void_ids {
+        let entry = if let Some(&cached) = cache.get(&oid) {
+            cached
+        } else {
+            let res = decoder
+                .decode_by_id(oid)
+                .map_err(|_| GeoError::InvalidGeometry("ошибка проёма"))
+                .and_then(|ent| try_extract_tier_a_and_meta(&ent, decoder, base_router, &ctx));
+            let val = match res {
+                Ok(meta) => Ok((meta.chord_error_m, meta.has_unbounded_curvature)),
+                Err(GeoError::BudgetExceeded(_)) => Err(true),
+                Err(_) => Ok((COMPLEX_CURVE_CHORD_ERROR_M, true)),
+            };
+            cache.insert(oid, val);
+            val
+        };
+        let (err, unb) = entry.map_err(|_| GeoError::BudgetExceeded("бюджет проёма IFC"))?;
+        max_err = max_err.max(err);
+        unbounded |= unb;
     }
     Ok((max_err, unbounded))
 }

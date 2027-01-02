@@ -13,7 +13,7 @@ use glam::DVec3;
 use glamx::DPose3;
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,10 +100,15 @@ fn work_dir_bytes(dir: &Path) -> u64 {
     // Явный стек `(каталог, глубина)` предотвращает переполнение стека вызовов.
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     while let Some((cur_dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&cur_dir) else {
-            continue;
+        let entries = match fs::read_dir(&cur_dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return u64::MAX,
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return u64::MAX;
+            };
             seen = seen.saturating_add(1);
             if seen > MAX_WORK_DIR_ENTRIES {
                 return u64::MAX;
@@ -199,7 +204,13 @@ impl ExternalBrepFallback for IfcConvertFallback {
             return Err(BudgetExceeded("STEP-подграф превышает 2 МБ"));
         }
         let (def_in, rtc) = (req.linear_deflection_m, req.model_offset_rtc);
-        if !(def_in.is_finite() && def_in > 0.0 && rtc.is_finite()) {
+        let q6 = |v: f64| (v * 1e6).round() * 1e-6;
+        let off = -rtc;
+        let norm = |v: f64| if v.abs() < 0.5e-6 { 0.0 } else { v };
+        let (ox, oy, oz) = (norm(off.x), norm(off.y), norm(off.z));
+        let qe = DVec3::new(q6(ox) - off.x, q6(oy) - off.y, q6(oz) - off.z).length();
+        let valid_rtc = rtc.is_finite() && (off * 1e6).is_finite() && qe.is_finite();
+        if !(def_in.is_finite() && def_in > 0.0 && valid_rtc) {
             return Err(InvalidGeometry("невалидные параметры BrepRefineRequest"));
         }
         let work_dir = TempWorkDir::create_in(&self.cache_dir)?;
@@ -213,13 +224,9 @@ impl ExternalBrepFallback for IfcConvertFallback {
         };
         // Квантуем `--mesher-linear-deflection` и `--model-offset` с шагом `1e-6` для
         // согласованности переданного аргумента CLI и консервативной оценки `chord_error_m`.
-        let q6 = |v: f64| (v * 1e6).round() * 1e-6;
         let def = def_in.clamp(1e-5, 0.01);
         let def_sent = q6(def);
         let def_arg = format!("{def_sent:.6}");
-        let off = -rtc;
-        let norm = |v: f64| if v.abs() < 0.5e-6 { 0.0 } else { v };
-        let (ox, oy, oz) = (norm(off.x), norm(off.y), norm(off.z));
         // Единый аргумент `--model-offset=...` со знаком минус против `boost::program_options`.
         let off_arg = format!("--model-offset={ox:.6};{oy:.6};{oz:.6}");
         let env_kv = |&k| std::env::var_os(k).map(|v| (k, v));
@@ -264,7 +271,6 @@ impl ExternalBrepFallback for IfcConvertFallback {
         }
         // `--model-offset` уже перевёл `.obj` в локальную систему федерации; учитываем
         // погрешность квантования сдвига и верхнюю границу округлённого `--mesher-linear-deflection`.
-        let qe = DVec3::new(q6(ox) - off.x, q6(oy) - off.y, q6(oz) - off.z).length();
         let (mesh, world_pose) = (
             parse_obj_to_blas_mesh(&obj, def.max(def_sent) + qe)?,
             DPose3::IDENTITY,

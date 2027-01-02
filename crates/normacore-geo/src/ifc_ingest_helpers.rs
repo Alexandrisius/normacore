@@ -60,11 +60,13 @@ pub(crate) fn ingest_mesh_to_part(
         .saturating_add(n_i.saturating_mul(12));
     if est_bytes > MAX_BLAS_UNCOMPRESSED_BYTES {
         return Err(E::BudgetExceeded(
-            "размер меша превышает MAX_BLAS_UNCOMPRESSED_BYTES",
+            "размер меша > MAX_BLAS_UNCOMPRESSED_BYTES",
         ));
     }
-    let raw = DVec3::from_array(mesh.origin);
-    let origin_fed = if mesh.rtc_applied { raw } else { raw - rtc };
+    // По пост-контракту `process_element_with_voids_parts` при `RouterConfig::rtc_offset` все меши
+    // (вкл. `ParamRect`/`Bool2d`/`RectFast`/`ExactTail`, сбрасывающие `rtc_applied = false`) уже в
+    // системе федерации (`origin` сдвинут на `-rtc`).
+    let origin_fed = DVec3::from_array(mesh.origin);
     if !origin_fed.is_finite() {
         return Err(E::InvalidGeometry("неконечный origin Mesh"));
     }
@@ -104,11 +106,10 @@ pub(crate) fn ingest_mesh_to_part(
         blas_id,
         chord_error_m,
     };
-    let world_aabb = Aabb3::try_new(min_w, max_w)?;
     Ok(TlasPart {
         kind,
         world_pose,
-        world_aabb,
+        world_aabb: Aabb3::try_new(min_w, max_w)?,
     })
 }
 /// Вычисляет наибольшую диагональ локального AABB среди непустых мешей продукта (`f64`).
@@ -162,7 +163,8 @@ pub(crate) struct AggregateResolveState<'a> {
 fn unindexed_child_has_geometry(step: u32, spans: &EntityIndex, dec: &mut EntityDecoder) -> bool {
     spans.get(&step).is_none_or(|&(s, e)| {
         dec.decode_at_uncached(s, e).map_or(true, |ent| {
-            ent.ifc_type.is_subtype_of(IfcType::IfcProduct) && ent.get_ref(6).is_some()
+            ent.ifc_type.is_subtype_of(IfcType::IfcProduct)
+                && ent.get(6).is_some_and(|a| !a.is_null())
         })
     })
 }
@@ -381,8 +383,8 @@ pub(crate) fn build_shard_storeys(
         let _ = decoder.take_refused_record_ids();
         let &(s, e) = spans.get(step_id).ok_or_else(bad)?;
         let ent = decoder.decode_at_uncached(s, e).map_err(|_| bad())?;
-        // При явном `ObjectPlacement` (`#5`) Fail-Closed запрещает тихий откат к `Elevation`.
-        let has_pl = ent.get_ref(5).is_some();
+        // При явном `ObjectPlacement` (`#5`, включая не-ссылочный токен) откат к `Elevation` запрещён.
+        let has_pl = ent.get(5).is_some_and(|a| !a.is_null());
         let elevation_m = if has_pl {
             let cols = router
                 .resolve_scaled_placement_strict(&ent, decoder)
@@ -392,18 +394,15 @@ pub(crate) fn build_shard_storeys(
             raw_elev * unit_scale - rtc.z
         };
         if !elevation_m.is_finite() || !decoder.take_refused_record_ids().is_empty() {
-            let e = if has_pl {
-                bad()
-            } else {
-                E::InvalidGeometry("неконечная отметка этажа IFC")
-            };
-            return Err(e);
+            if has_pl {
+                return Err(bad());
+            }
+            return Err(E::InvalidGeometry("неконечная отметка этажа IFC"));
         }
         let id = StoreyId(i32::try_from(idx).map_err(|_| E::BudgetExceeded("StoreyId"))?);
-        let name = name.clone();
         out.push(StoreyInfo {
             id,
-            name,
+            name: name.clone(),
             elevation_m,
         });
         map.insert(*step_id, id);
@@ -468,13 +467,14 @@ pub(crate) fn rect_cuboid(
     let (eu, ev) = (pts[1] - pts[0], pts[3] - pts[0]);
     let (lu, lv) = (eu.length(), ev.length());
     let (z0, zt) = (pts[0].z, 1e-6 * lu.min(lv).min(1.0));
-    let tol = 1e-5 * lu.max(lv).max(1.0);
     let closed = (0..4).all(|i| {
         let fin = pts[i].is_finite() && ends[i].is_finite();
         fin && (pts[i].z - z0).abs() <= zt && (ends[i] - pts[(i + 1) % 4]).length() <= 1e-5
     });
     let ok = closed && lu > 1e-6 && lv > 1e-6 && lu.is_finite() && lv.is_finite();
-    (ok && (pts[2] - pts[1] - ev).length() <= tol && (eu / lu).dot(ev / lv).abs() <= 1e-5)
+    // Абсолютный допуск 1e-5 м (0.01 мм) на замыкание параллелограмма и ортогональность рёбер.
+    (ok && (pts[2] - pts[1] - ev).length() <= 1e-5
+        && lu.max(lv) * (eu / lu).dot(ev / lv).abs() <= 1e-5)
         .then_some(())?;
     let ax_u = DVec3::new(eu.x, eu.y, 0.0).try_normalize()?;
     let ax_v = DVec3::Z.cross(ax_u).normalize();

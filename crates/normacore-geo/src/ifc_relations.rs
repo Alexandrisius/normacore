@@ -163,12 +163,10 @@ enum VisitState {
 
 /// Выполняет однопроходное сканирование `IFC`-шарда и строит индекс связей `IfcRelationsIndex`.
 ///
-/// Контролирует лимит `MAX_SHARD_STEP_ENTITIES`, применяет строгий разбор `REAL` (`with_strict_reals`)
-/// и Fail-Closed валидацию отметок этажей `IfcBuildingStorey.Elevation`.
-pub fn scan_ifc_relations(
-    content: &[u8],
-    _decoder: &mut EntityDecoder,
-) -> Result<IfcRelationsIndex, GeoError> {
+/// Создаёт изолированный строгий декодер поверх `content` (`with_strict_reals`), контролирует
+/// лимит `MAX_SHARD_STEP_ENTITIES`, Fail-Closed проверяет отметки этажей
+/// `IfcBuildingStorey.Elevation` и однозначность привязки проёмов `IfcRelVoidsElement` (`1:1`).
+pub fn scan_ifc_relations(content: &[u8]) -> Result<IfcRelationsIndex, GeoError> {
     let (mut index, mut scratch) = (IfcRelationsIndex::default(), ScanScratch::default());
     let (mut scanner, mut kw_buf) = (EntityScanner::new(content), [0u8; 64]);
     // Изолированный строгий декодер поверх `content` для Fail-Closed контроля переполненных `REAL`.
@@ -220,7 +218,8 @@ pub fn scan_ifc_relations(
 /// Записывает атрибуты декодированной реляционной сущности или этажа `IfcBuildingStorey`.
 ///
 /// Возвращает `Err(GeoError::InvalidGeometry)` при явно заданной, но некорректной или
-/// неконечной отметке `IfcBuildingStorey.Elevation`.
+/// неконечной отметке `IfcBuildingStorey.Elevation`, а также при привязке проёма
+/// `IfcOpeningElement` к разным хостам (нарушение `1:1` в `IfcRelVoidsElement`).
 fn record_relation(
     id: u32,
     up: &str,
@@ -252,8 +251,16 @@ fn record_relation(
         }
         "IFCRELVOIDSELEMENT" => {
             if let Some((host, opening)) = pair(4, 5) {
-                idx.voids_by_host.entry(host).or_default().push(opening);
-                sc.opening_to_host.insert(opening, host);
+                match sc.opening_to_host.insert(opening, host) {
+                    Some(prev) if prev != host => {
+                        return Err(GeoError::InvalidGeometry(
+                            "проём IfcOpeningElement привязан к нескольким хостам",
+                        ));
+                    }
+                    // Дублирующую связь к тому же хозяину игнорируем без повторной вставки.
+                    Some(_) => {}
+                    None => idx.voids_by_host.entry(host).or_default().push(opening),
+                }
             }
         }
         "IFCRELAGGREGATES" => {

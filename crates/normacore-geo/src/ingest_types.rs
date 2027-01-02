@@ -395,7 +395,7 @@ pub struct ShardIngestOutput {
     pub port_edges: Vec<(EntityId, EntityId)>,
     /// Геометрические торцы элементов для fallback-стыковки `PortTopology`.
     pub port_endpoints: Vec<PortEndpoint>,
-    /// Пары `(parent, child)` из `IfcRelAggregates` (исключаются от самоколлизий).
+    /// Транзитивные пары `(ancestor, descendant)` из `IfcRelAggregates` (исключаются от самоколлизий).
     pub aggregate_pairs: Vec<(EntityId, EntityId)>,
     /// Границы помещений (`IfcRelSpaceBoundary`) для Ядра 3 и `MacroTopologyGraph`.
     pub space_boundaries: Vec<SpaceBoundaryLink>,

@@ -1,8 +1,9 @@
 //! Извлечение аналитических примитивов Tier A (`Cylinder`/`Cuboid`), расчёт верхней границы
 //! ошибки хорды `chord_error_m` и захват источников локального уточнения Tier C (`IFC`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::f64::consts::{PI, TAU};
+use std::hash::BuildHasher;
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use glamx::DPose3;
@@ -48,8 +49,8 @@ pub struct AnalyticExtractResult {
 }
 
 /// Контекст шарда для извлечения Tier A, оценки `chord_error_m` и захвата Tier C.
-#[derive(Debug, Clone, Copy)]
-pub struct AnalyticExtractContext<'a> {
+#[derive(Debug)]
+pub struct AnalyticExtractContext<'a, S = RandomState> {
     /// Наличие проёмов (`IfcRelVoidsElement`) у элемента — запрещает Tier A и Tier C без вырезов.
     pub has_voids: bool,
     /// Единый `RTC`-сдвиг шарда в координатах федерации (`f64`, метры).
@@ -65,7 +66,15 @@ pub struct AnalyticExtractContext<'a> {
     /// `STEP` `#id` корневого `IfcProject` (если присутствует в файле).
     pub project_id: Option<u32>,
     /// Карта байтовых срезов всех `STEP`-сущностей `step_id -> (start, end)`.
-    pub spans: &'a HashMap<u32, (usize, usize)>,
+    pub spans: &'a HashMap<u32, (usize, usize), S>,
+}
+
+// Реализуем `Copy`/`Clone` вручную без ограничения `S: Copy`/`S: Clone` (ссылка `&HashMap` всегда `Copy`).
+impl<S> Copy for AnalyticExtractContext<'_, S> {}
+impl<S> Clone for AnalyticExtractContext<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Вычисляет верхнюю границу стрелы прогиба хорды `r * (1 - cos(PI / N))` в метрах.
@@ -109,24 +118,28 @@ fn as_arc(seg: &Seg) -> Option<ArcSeg> {
 }
 
 /// Извлекает примитивы Tier A, ошибку хорды и источник Tier C для одного продукта `IFC`.
-pub fn try_extract_tier_a_and_meta(
+pub fn try_extract_tier_a_and_meta<S: BuildHasher>(
     product: &DecodedEntity,
     decoder: &mut EntityDecoder,
     router: &GeometryRouter,
-    ctx: &AnalyticExtractContext<'_>,
+    ctx: &AnalyticExtractContext<'_, S>,
 ) -> Result<AnalyticExtractResult, GeoError> {
-    let (s, budget) = (router.unit_scale(), GeoError::BudgetExceeded);
+    let (s, bdg) = (router.unit_scale(), GeoError::BudgetExceeded);
+    let inv = GeoError::InvalidGeometry;
     if router.length_unit_refused() || !s.is_finite() || s <= 0.0 || !ctx.rtc.is_finite() {
-        return Err(GeoError::InvalidGeometry("невалидный масштаб IFC или RTC"));
+        return Err(inv("невалидный масштаб IFC или RTC"));
     }
     let raw = router.resolve_scaled_placement_strict(product, decoder);
     let mut pmat = DMat4::from_cols_array(&raw.map_err(|e| GeoError::IfcParse(e.to_string()))?);
     pmat.w_axis -= ctx.rtc.extend(0.0); // вычитаем `RTC` до композиции с локальными сдвигами
     if !pmat.is_finite() {
-        return Err(GeoError::InvalidGeometry("неконечная матрица размещения"));
+        return Err(inv("неконечная матрица размещения"));
+    }
+    if product.get(6).is_none_or(AttributeValue::is_null) {
+        return Ok(AnalyticExtractResult::default());
     }
     let Some(rep_id) = product.get_ref(6) else {
-        return Ok(AnalyticExtractResult::default());
+        return Err(inv("некорректная ссылка Representation"));
     };
     let shape = decoder.decode_by_id(rep_id);
     let shape = shape.map_err(|e| GeoError::IfcParse(e.to_string()))?;
@@ -134,7 +147,7 @@ pub fn try_extract_tier_a_and_meta(
     let (mut all_reps, mut item_ids, mut err) = (Vec::new(), Vec::new(), false);
     if let Some(list) = shape.get_list(2) {
         if list.len() > MAX_REPS_PER_PRODUCT {
-            return Err(budget("число представлений продукта превышает лимит"));
+            return Err(bdg("число представлений продукта превышает лимит"));
         }
         for id in list.iter().filter_map(AttributeValue::as_entity_ref) {
             let r = decoder.decode_by_id(id);
@@ -143,7 +156,7 @@ pub fn try_extract_tier_a_and_meta(
     }
     for list in meshed_reps(product, &all_reps, decoder).filter_map(|r| r.get_list(3)) {
         if item_ids.len().saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
-            return Err(budget("число элементов представления превышает лимит"));
+            return Err(bdg("число элементов представления превышает лимит"));
         }
         item_ids.extend(list.iter().filter_map(AttributeValue::as_entity_ref));
     }
@@ -167,23 +180,23 @@ pub fn try_extract_tier_a_and_meta(
 struct WalkState {
     visited_nodes: usize, // число посещённых узлов (защита от «Billion Laughs»)
     active_mapped_ids: Vec<u32>, // стек активных `IfcMappedItem` для детекции циклов
-    analytic_refine_blocked: bool, // запрет `CircularExtrusion`/`SweptArc` (булевы, масштаб, сбой)
+    analytic_refine_blocked: bool, // запрет `SweptArc` (булевы, масштаб, сбой)
     brep_attempted: bool, // `extract_step` уже вызывался на этот продукт (анти-DoS)
     leaf_items: usize,    // число листовых геометрических `IfcRepresentationItem`
 }
 
 /// Состояние рекурсивного обхода геометрических `IfcRepresentationItem` одного продукта.
-struct AnalyticWalker<'a, 'd> {
+struct AnalyticWalker<'a, 'd, S: BuildHasher> {
     decoder: &'a mut EntityDecoder<'d>, // декодер `IFC` для вложенных ссылок
     router: &'a GeometryRouter,         // роутер геометрии для матриц `IfcMappedItem`
-    ctx: &'a AnalyticExtractContext<'a>, // контекст шарда (`rtc`, лимиты, `spans`)
+    ctx: &'a AnalyticExtractContext<'a, S>, // контекст шарда (`rtc`, лимиты, `spans`)
     product_id: u32,                    // `STEP` `#id` обрабатываемого `IfcProduct`
     can_tier_a: bool,                   // допустимость полного перевода в Tier A
     st: WalkState,                      // счётчики защиты от `DoS`, циклов и смешивания Tier C
     out: AnalyticExtractResult,         // накапливаемый результат Tier A / Tier B / Tier C
 }
 
-impl AnalyticWalker<'_, '_> {
+impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
     /// Отключает Tier A и аналитический Tier C; при `hard` сбрасывает `B-Rep`, кривизну и `2 мм`.
     fn drop_refine(&mut self, hard: bool) {
         (self.can_tier_a, self.st.analytic_refine_blocked) = (false, true);
@@ -200,7 +213,7 @@ impl AnalyticWalker<'_, '_> {
     fn is_t(&mut self, id: Option<u32>, ty: &IfcType) -> bool {
         id.is_some_and(|i| matches!(self.decoder.decode_by_id(i), Ok(e) if e.ifc_type == *ty))
     }
-    /// Проверяет строгий контракт захвата `CircularExtrusion`/`SweptArc`.
+    /// Проверяет строгий контракт захвата аналитического Tier C `SweptArc`.
     fn can_refine(&self) -> bool {
         let blocked = self.ctx.has_voids || self.st.analytic_refine_blocked;
         !blocked && self.st.leaf_items == 1 && self.out.refine_source.is_none()
@@ -261,9 +274,8 @@ impl AnalyticWalker<'_, '_> {
             _ => {}
         }
         self.st.leaf_items = self.st.leaf_items.saturating_add(1);
-        let clear = self.st.leaf_items > 1
-            && !matches!(self.out.refine_source, Some(Refine::RawBrepStep { .. }));
-        clear.then(|| self.out.refine_source = None);
+        let is_raw = matches!(self.out.refine_source, Some(Refine::RawBrepStep { .. }));
+        (self.st.leaf_items > 1 && !is_raw).then(|| self.out.refine_source = None);
         self.can_tier_a &= match &item.ifc_type {
             T::IfcExtrudedAreaSolid => self.walk_extrusion(item, mat).is_some(),
             T::IfcSweptDiskSolid => self.walk_swept_disk(item, mat).is_some(),
@@ -344,15 +356,15 @@ impl AnalyticWalker<'_, '_> {
         self.st.active_mapped_ids.pop();
         Some(())
     }
-    /// Анализирует `IfcExtrudedAreaSolid`: круг -> `Cylinder`, сектор -> Tier C, прям. -> `Cuboid`.
+    /// Анализирует `IfcExtrudedAreaSolid`: круг -> `Cylinder`, прям. -> `Cuboid`, дуги -> `RawBrepStep`.
     fn walk_extrusion(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
         use AnalyticStatus::Complete;
-        let scale = self.router.unit_scale();
+        let (scale, mut has_arc) = (self.router.unit_scale(), false);
         let ext = extract_analytic_extrusion(item, self.decoder);
         if let Some(p) = ext.profile.as_ref().filter(|p| p.status == Complete) {
             let is_circle = self.is_t(ext.swept_area_id, &IfcType::IfcCircleProfileDef);
             let (cp, ap) = ((CIRCLE_SEGS, CIRCLE_SEGS), (ARC_SEGS, ARC_CAP));
-            let (mut has_arc, arcs) = (false, p.loops.iter().flat_map(|lp| &lp.segments));
+            let arcs = p.loops.iter().flat_map(|lp| &lp.segments);
             for a in arcs.filter_map(as_arc) {
                 has_arc = true;
                 let full = is_circle && a.5.abs() >= TAU - 1e-4;
@@ -368,51 +380,36 @@ impl AnalyticWalker<'_, '_> {
         } else {
             self.capture_brep();
         }
-        let (prof, depth, axis) = (ext.profile.as_ref()?, ext.depth?, ext.axis_unit_vector?);
-        let (height_m, az) = (depth * scale, axis[2].abs());
-        let tr = |r: Option<[f64; 16]>| {
-            let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
-            m.w_axis = (m.w_axis.truncate() * scale).extend(m.w_axis.w);
-            m
-        };
-        let total = *mat * tr(ext.position_matrix) * tr(prof.profile_position);
-        let rot3 = rigid_rot(&total)?;
-        let ok = ext.status == Complete && prof.status == Complete && prof.loops.len() == 1;
-        (ok && height_m.is_finite() && height_m > 0.0 && az.is_finite() && az >= 1.0 - 1e-9)
-            .then_some(())?;
-        let (sign, segs) = (axis[2].signum(), &prof.loops[0].segments);
-        let Some(a) = segs.first().filter(|_| segs.len() == 1).and_then(as_arc) else {
-            let (prim, pose) = rect_cuboid(segs, (scale, height_m, sign), &total, &rot3)?;
-            return self.push_part(prim, pose);
-        };
-        let (swa, nz, r_m) = (a.5.abs(), a.1[2].abs(), a.3 * scale);
-        let ok_r = a.3 > 0.0 && a.3.is_finite() && r_m > 0.0 && r_m.is_finite() && a.5.is_finite();
-        (ok_r && swa > 1e-6 && swa <= TAU + 1e-4 && nz.is_finite() && nz >= 1.0 - 1e-6)
-            .then_some(())?;
-        let (c_loc, q0) = (DVec3::from_array(a.0) * scale, DQuat::from_mat3(&rot3));
-        if swa >= TAU - 1e-4 {
-            // Полный круг: сразу отдаём Tier A `Cylinder` без записи мёртвого Tier C.
-            let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * height_m));
+        let done = (|| -> Option<()> {
+            let (prof, depth, axis) = (ext.profile.as_ref()?, ext.depth?, ext.axis_unit_vector?);
+            let (h, az) = (depth * scale, axis[2].abs());
+            let tr = |r: Option<[f64; 16]>| {
+                let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
+                m.w_axis = (m.w_axis.truncate() * scale).extend(m.w_axis.w);
+                m
+            };
+            let total = *mat * tr(ext.position_matrix) * tr(prof.profile_position);
+            let rot3 = rigid_rot(&total)?;
+            let ok = ext.status == Complete && prof.status == Complete && prof.loops.len() == 1;
+            (ok && h > 0.0 && h.is_finite() && (az - 1.0).abs() <= 1e-9).then_some(())?;
+            let (sign, segs) = (axis[2].signum(), &prof.loops[0].segments);
+            let Some(a) = segs.first().filter(|_| segs.len() == 1).and_then(as_arc) else {
+                let (prim, pose) = rect_cuboid(segs, (scale, h, sign), &total, &rot3)?;
+                return self.push_part(prim, pose);
+            };
+            let (swa, nz, r_m) = (a.5.abs(), a.1[2].abs(), a.3 * scale);
+            let ok_r = a.3 > 0.0 && r_m > 0.0 && r_m.is_finite() && a.5.is_finite();
+            (ok_r && (swa - TAU).abs() <= 1e-4 && (nz - 1.0).abs() <= 1e-6).then_some(())?;
+            let (c_loc, q0) = (DVec3::from_array(a.0) * scale, DQuat::from_mat3(&rot3));
+            let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * h));
             let cq = (q0 * DQuat::from_rotation_arc(DVec3::Y, DVec3::Z)).normalize();
-            let prim = Prim::try_cylinder(0.5 * height_m, r_m).ok()?;
-            return self.push_part(prim, DPose3::from_parts(c_w, cq));
-        }
-        // Неполный круговой сектор уходит в Tier B с точным источником Tier C `CircularExtrusion`.
-        let flip = DQuat::from_rotation_x(if sign < 0.0 { PI } else { 0.0 });
-        let world_pose = DPose3::from_parts(total.transform_point3(c_loc), (q0 * flip).normalize());
-        let (start_angle, sweep_angle) = if sign < 0.0 { (-a.4, -a.5) } else { (a.4, a.5) };
-        if self.can_refine() && a.4.is_finite() && is_valid_pose(&world_pose) {
-            self.out.refine_source = Some(Refine::CircularExtrusion {
-                radius_m: r_m,
-                height_m,
-                start_angle,
-                sweep_angle,
-                world_pose,
-            });
-        }
-        None
+            let prim = Prim::try_cylinder(0.5 * h, r_m).ok()?;
+            self.push_part(prim, DPose3::from_parts(c_w, cq))
+        })();
+        (done.is_none() && has_arc).then(|| self.try_capture_step_only());
+        done
     }
-    /// Анализирует `IfcSweptDiskSolid`: 1-сегментная прямая труба -> `Cylinder`, отвод -> `SweptArc`.
+    /// Анализирует `IfcSweptDiskSolid`: прямая -> `Cylinder`, отвод -> `SweptArc`, прочее -> `RawBrepStep`.
     fn walk_swept_disk(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
         let scale = self.router.unit_scale();
         let Ok(disk) = extract_swept_disk(item, self.decoder) else {
@@ -437,37 +434,41 @@ impl AnalyticWalker<'_, '_> {
             return None;
         }
         let single = disk.inner_radius.is_none() && disk.segments.len() == 1;
-        let (rot3, seg) = (rigid_rot(mat)?, single.then(|| disk.segments.first())??);
-        if let Some(a) = as_arc(seg) {
-            let dir_r = a.3 * scale;
-            let ok = self.can_refine() && dir_r > r_m && dir_r.is_finite() && r_m > 0.0;
-            (ok && a.4.is_finite() && a.5.is_finite() && a.5.abs() > 1e-6).then_some(())?;
-            let (ez, v3) = (DVec3::from_array(a.1).try_normalize()?, DVec3::from_array);
-            let ey = ez.cross(v3(a.2)).try_normalize()?;
-            let ex = ey.cross(ez).try_normalize()?;
-            let rot = DQuat::from_mat3(&(rot3 * DMat3::from_cols(ex, ey, ez))).normalize();
-            let world_pose = DPose3::from_parts(mat.transform_point3(v3(a.0) * scale), rot);
-            if is_valid_pose(&world_pose) {
+        let done = (|| -> Option<bool> {
+            let (rot3, seg) = (rigid_rot(mat)?, single.then(|| disk.segments.first())??);
+            if let Some(a) = as_arc(seg) {
+                let dir_r = a.3 * scale;
+                let ok = self.can_refine() && dir_r > r_m && dir_r.is_finite() && r_m > 0.0;
+                (ok && a.4.is_finite() && a.5.is_finite() && a.5.abs() > 1e-6).then_some(())?;
+                let (ez, v3) = (DVec3::from_array(a.1).try_normalize()?, DVec3::from_array);
+                let ey = ez.cross(v3(a.2)).try_normalize()?;
+                let ex = ey.cross(ez).try_normalize()?;
+                let rot = DQuat::from_mat3(&(rot3 * DMat3::from_cols(ex, ey, ez))).normalize();
+                let wp = DPose3::from_parts(mat.transform_point3(v3(a.0) * scale), rot);
+                is_valid_pose(&wp).then_some(())?;
                 self.out.refine_source = Some(Refine::SweptArc {
                     directrix_radius_m: dir_r,
                     tube_radius_m: r_m,
                     start_angle: a.4,
                     sweep_angle: a.5,
-                    world_pose,
+                    world_pose: wp,
                 });
+                return Some(false);
             }
-            return None;
-        }
-        let (&Seg::Line { start, end }, true) = (seg, self.can_tier_a) else {
-            return None;
-        };
-        let p0 = mat.transform_point3(DVec3::from_array(start) * scale);
-        let p1 = mat.transform_point3(DVec3::from_array(end) * scale);
-        let (delta, len) = (p1 - p0, (p1 - p0).length());
-        (len.is_finite() && len > 1e-9).then_some(())?;
-        let prim = Prim::try_cylinder(0.5 * len, r_m).ok()?;
-        let q = DQuat::from_rotation_arc(DVec3::Y, delta / len).normalize();
-        self.push_part(prim, DPose3::from_parts((p0 + p1) * 0.5, q))
+            let (&Seg::Line { start, end }, true) = (seg, self.can_tier_a) else {
+                return None;
+            };
+            let p0 = mat.transform_point3(DVec3::from_array(start) * scale);
+            let p1 = mat.transform_point3(DVec3::from_array(end) * scale);
+            let (delta, len) = (p1 - p0, (p1 - p0).length());
+            (len.is_finite() && len > 1e-9).then_some(())?;
+            let prim = Prim::try_cylinder(0.5 * len, r_m).ok()?;
+            let q = DQuat::from_rotation_arc(DVec3::Y, delta / len).normalize();
+            self.push_part(prim, DPose3::from_parts((p0 + p1) * 0.5, q))?;
+            Some(true)
+        })();
+        done.is_none().then(|| self.try_capture_step_only());
+        (done == Some(true)).then_some(())
     }
 }
 
