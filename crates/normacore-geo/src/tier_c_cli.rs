@@ -114,8 +114,10 @@ fn work_dir_bytes(dir: &Path) -> u64 {
                 return u64::MAX;
             }
             let entry_path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return u64::MAX,
             };
             let ft = meta.file_type();
             if ft.is_file() {
@@ -125,6 +127,9 @@ fn work_dir_bytes(dir: &Path) -> u64 {
                     return u64::MAX;
                 }
                 stack.push((entry_path, depth + 1));
+            } else {
+                // Симлинки, FIFO и устройства внутри `work_dir` отклоняются Fail-Closed.
+                return u64::MAX;
             }
         }
     }

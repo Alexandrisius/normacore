@@ -7,9 +7,13 @@ use std::f64::consts::{PI, TAU};
 
 use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
 use glamx::DPose3;
-use ifc_lite_core::{EntityDecoder, IfcType};
-use ifc_lite_geometry::AnalyticCurveSegment as Seg;
+use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, IfcType};
+use ifc_lite_geometry::{
+    AnalyticCurveSegment as Seg, representation::meshed_representations_with_context as meshed_reps,
+};
 use normacore_core::EntityId;
+
+use crate::ifc_analytic::{MAX_ANALYTIC_WALK_NODES, MAX_REPS_PER_PRODUCT};
 
 use crate::ingest_types::PortEndpoint;
 use crate::model::{AnalyticRefineSource, TlasPart, TlasPartKind};
@@ -199,6 +203,10 @@ pub(crate) fn maybe_push_tier_b_endpoints(
         ..
     }) = refine
     {
+        // Замкнутый тор (`|sweep| >= 2π`) не имеет открытых торцов `PortEndpoint`.
+        if sw.abs() >= TAU - 1e-4 {
+            return;
+        }
         let sg = sw.signum();
         for (a, s) in [(sa, -sg), (sa + sw, sg)] {
             let (s_a, c_a) = a.sin_cos();
@@ -224,11 +232,13 @@ pub(crate) fn maybe_push_tier_b_endpoints(
     }
 }
 
-/// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`.
+/// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`
+/// с жёстким лимитом `max_pairs` против 64× амплификации RAM на глубоких пустых агрегатах.
 pub(crate) fn build_transitive_aggregate_pairs(
     agg: &HashMap<u32, Vec<u32>>,
     s2e: &HashMap<u32, EntityId>,
-) -> Vec<(EntityId, EntityId)> {
+    max_pairs: usize,
+) -> Result<Vec<(EntityId, EntityId)>, GeoError> {
     let mut ps: Vec<u32> = agg.keys().copied().collect();
     ps.retain(|id| s2e.contains_key(id));
     ps.sort_unstable();
@@ -240,12 +250,17 @@ pub(crate) fn build_transitive_aggregate_pairs(
         stack.extend(agg.get(&anc).into_iter().flatten().rev().copied());
         while let Some(desc) = stack.pop() {
             if let Some(&desc_eid) = s2e.get(&desc) {
+                if out.len() >= max_pairs {
+                    return Err(GeoError::BudgetExceeded(
+                        "число транзитивных пар IfcRelAggregates превышает лимит",
+                    ));
+                }
                 out.push((anc_eid, desc_eid));
             }
             stack.extend(agg.get(&desc).into_iter().flatten().rev().copied());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Перенумеровывает локальные `SystemId` шарда в уникальные федеративные `(shard_id << 16) | seq`.
@@ -263,4 +278,74 @@ pub(crate) fn build_system_remap(
         .enumerate()
         .map(|(i, gid)| Ok((gid, SystemId(hi | u32::try_from(i + 1).map_err(ovf)?))))
         .collect()
+}
+
+/// Отбирает `#id` элементов основных (`meshed_reps`) и резервных 3D body-представлений продукта.
+/// Возвращает `(item_ids, fallback_ids, had_error)` с жёсткими лимитами против `OOM`/`DoS`.
+pub(crate) fn collect_product_rep_items(
+    product: &DecodedEntity,
+    shape: &DecodedEntity,
+    decoder: &mut EntityDecoder,
+) -> Result<(Vec<u32>, Vec<u32>, bool), GeoError> {
+    use GeoError as E;
+    let list = shape
+        .get_list(2)
+        .ok_or(E::InvalidGeometry("некорректный список Representations"))?;
+    if list.len() > MAX_REPS_PER_PRODUCT {
+        return Err(E::BudgetExceeded("число представлений продукта > лимита"));
+    }
+    let (mut all_reps, mut item_ids, mut err) = (Vec::new(), Vec::new(), false);
+    for v in list {
+        match v
+            .as_entity_ref()
+            .and_then(|id| decoder.decode_by_id(id).ok())
+        {
+            Some(r) => all_reps.push(r),
+            None => err = true,
+        }
+    }
+    let mut selected_ids = Vec::new();
+    for rep in meshed_reps(product, &all_reps, decoder) {
+        selected_ids.push(rep.id);
+        let Some(items) = rep.get_list(3) else {
+            err = true;
+            continue;
+        };
+        if item_ids.len().saturating_add(items.len()) > MAX_ANALYTIC_WALK_NODES {
+            return Err(E::BudgetExceeded("число элементов представления > лимита"));
+        }
+        let n0 = item_ids.len();
+        item_ids.extend(items.iter().filter_map(AttributeValue::as_entity_ref));
+        err |= item_ids.len() - n0 != items.len();
+    }
+    // Резервные 3D body-тиры (`Body-FallBack`/`MappedRepresentation`), на которые `ifc-lite`
+    // переключается при пустом первом тире; обходятся при `!can_tier_a` для честной кривизны.
+    let mut fallback_ids = Vec::new();
+    for rep in &all_reps {
+        let is_fb = !selected_ids.contains(&rep.id)
+            && rep.ifc_type == IfcType::IfcShapeRepresentation
+            && rep.get_string(1).is_none_or(|t| {
+                t.is_empty()
+                    || [
+                        "Body",
+                        "Body-FallBack",
+                        "Facetation",
+                        "Surface",
+                        "Tessellation",
+                    ]
+                    .iter()
+                    .any(|k| t.eq_ignore_ascii_case(k))
+            });
+        if is_fb && let Some(items) = rep.get_list(3) {
+            let cap = MAX_ANALYTIC_WALK_NODES.saturating_sub(fallback_ids.len());
+            if items.len() > cap {
+                err = true;
+            } else {
+                let n0 = fallback_ids.len();
+                fallback_ids.extend(items.iter().filter_map(AttributeValue::as_entity_ref));
+                err |= fallback_ids.len() - n0 != items.len();
+            }
+        }
+    }
+    Ok((item_ids, fallback_ids, err))
 }

@@ -6965,3 +6965,194 @@ fn swept_arc_elbow_emits_exact_arc_endpoints_and_no_phantom_aabb_endpoints() -> 
     );
     Ok(())
 }
+
+/// Проверяет: (а) второе `Body`-представление со слотом `Items = *` запрещает Tier A (Fail-Closed);
+/// (б) резервный тир `Body-FallBack` с цилиндром при пустом `Body` учитывается в `chord_error_m`.
+#[test]
+fn fallback_body_tier_curvature_and_invalid_items_list_fail_closed() -> TestResult {
+    // (а) Два `Body`-представления: валидный прямоугольник + сломанный `Items = *`.
+    let invalid_items_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#35=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #36=IFCEXTRUDEDAREASOLID(#35,$,#7,3.);\n\
+         #37=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#36));\n\
+         #38=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',*);\n\
+         #39=IFCPRODUCTDEFINITIONSHAPE($,$,(#37,#38));\n\
+         #40=IFCCOLUMN('0NormaCoreInv0000040',$,'Колонна-ЗвездаItems',$,$,#15,#39,$,.NOTDEFINED.);\n\
+         #41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreInv0000041',$,$,$,(#40),#16);\n",
+    );
+    let invalid_res =
+        run_analytic_extract_for_step(invalid_items_ifc.as_bytes(), 40, false, false, 0)?;
+    assert!(
+        invalid_res.tier_a_parts.is_empty(),
+        "при Items = * во втором Body-представлении Tier A обязан быть отклонён"
+    );
+    assert!(
+        invalid_res.chord_error_m >= COMPLEX_CURVE_CHORD_ERROR_M,
+        "при Items = * ожидалась консервативная chord_error_m >= {COMPLEX_CURVE_CHORD_ERROR_M}, получено {}",
+        invalid_res.chord_error_m
+    );
+
+    // (б) Пустой основной тир `Body` (`Tessellation` без граней) + цилиндр `r = 0.5 м` в `Body-FallBack`.
+    let fallback_tier_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#50=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
+         #51=IFCTRIANGULATEDFACESET(#50,$,$,(),$);\n\
+         #52=IFCSHAPEREPRESENTATION(#6,'Body','Tessellation',(#51));\n\
+         #53=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.5);\n\
+         #54=IFCEXTRUDEDAREASOLID(#53,$,#7,3.);\n\
+         #55=IFCSHAPEREPRESENTATION(#6,'Body-FallBack','SweptSolid',(#54));\n\
+         #56=IFCPRODUCTDEFINITIONSHAPE($,$,(#52,#55));\n\
+         #60=IFCCOLUMN('0NormaCoreFbt0000060',$,'Колонна-BodyFallBack',$,$,#15,#56,$,.NOTDEFINED.);\n\
+         #61=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreFbt0000061',$,$,$,(#60),#16);\n",
+    );
+    let expected_chord = circle_chord_error(0.5, 36);
+    let fb_analytic =
+        run_analytic_extract_for_step(fallback_tier_ifc.as_bytes(), 60, false, false, 0)?;
+    assert!(
+        fb_analytic.tier_a_parts.is_empty(),
+        "продукт с пустым основным Body и резервным Body-FallBack не должен идти в Tier A"
+    );
+    assert!(
+        fb_analytic.chord_error_m >= expected_chord - 1e-12,
+        "chord_error_m ({}) обязан учитывать кривизну цилиндра из Body-FallBack (>= {expected_chord})",
+        fb_analytic.chord_error_m
+    );
+
+    let meta = make_shard_meta(
+        "AR_FallbackBodyTier",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        fallback_tier_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    let col = find_entry_by_step(&bundle.tlas, 60)?;
+    assert_eq!(
+        col.quality,
+        GeometryQuality::Approximate,
+        "колонна из резервного Body-FallBack обязана иметь качество Approximate, не Exact"
+    );
+    let parts = bundle.tlas.parts_of(col);
+    assert!(
+        !parts.is_empty(),
+        "колонна из резервного Body-FallBack обязана содержать меш-часть"
+    );
+    for part in parts {
+        let TlasPartKind::Mesh { chord_error_m, .. } = part.kind else {
+            return Err(fail("ожидалась часть Mesh из резервного Body-FallBack"));
+        };
+        assert!(
+            chord_error_m >= expected_chord - 1e-12,
+            "chord_error_m части ({chord_error_m}) обязана отражать кривизну Body-FallBack (>= {expected_chord})"
+        );
+    }
+    Ok(())
+}
+
+/// Проверяет Fail-Closed перевод стены-хозяина в `Failed`, если у её проёма `IfcOpeningElement`
+/// в слоте `5` (`ObjectPlacement`) стоит некорректное derived-значение `*`.
+#[test]
+fn void_opening_with_derived_star_placement_fails_host_closed() -> TestResult {
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#35=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.25);\n\
+         #36=IFCEXTRUDEDAREASOLID(#35,$,#7,3.);\n\
+         #37=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#36));\n\
+         #38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));\n\
+         #40=IFCWALL('0NormaCoreVds0000040',$,'Стена-Хозяин',$,$,#15,#38,$,.NOTDEFINED.);\n\
+         #45=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.5);\n\
+         #46=IFCEXTRUDEDAREASOLID(#45,$,#7,2.1);\n\
+         #47=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#46));\n\
+         #48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));\n\
+         #50=IFCOPENINGELEMENT('0NormaCoreVds0000050',$,'Проём-ЗвездаPlacement',$,$,*,#48,$,.OPENING.);\n\
+         #51=IFCRELVOIDSELEMENT('0NormaCoreVds0000051',$,$,$,#40,#50);\n\
+         #52=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreVds0000052',$,$,$,(#40),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "AR_VoidDerivedStar",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    let wall = find_entry_by_step(&bundle.tlas, 40)?;
+    assert_eq!(
+        wall.quality,
+        GeometryQuality::Failed,
+        "стена с проёмом, у которого ObjectPlacement = *, обязана стать Failed"
+    );
+    assert_eq!(wall.part_count, 0);
+    assert_eq!(bundle.tlas.parts_of(wall), []);
+    assert!(
+        bundle.output.diagnostics.failed_opening_events >= 1,
+        "failed_opening_events обязан быть >= 1, получено {}",
+        bundle.output.diagnostics.failed_opening_events
+    );
+    Ok(())
+}
+
+/// Проверяет, что агрегат `A -> M (IfcVirtualElement, без репрезентации) -> B (с геометрией)`
+/// при наличии второго прямого валидного ребёнка `C` переводит `A` в `GeometryQuality::Failed`,
+/// а не теряет геометрию поддерева `B` молча.
+#[test]
+fn unindexed_virtual_element_subtree_in_aggregates_fails_parent_closed() -> TestResult {
+    let ifc_text = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCWALL('0NormaCoreVrt0000030',$,'Стена-КореньАгрегата',$,$,#15,$,$,.NOTDEFINED.);\n\
+         #31=IFCVIRTUALELEMENT('0NormaCoreVrt0000031',$,'Виртуальный-Узел',$,$,#15,$,$);\n\
+         #34=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);\n\
+         #35=IFCEXTRUDEDAREASOLID(#34,$,#7,2.5);\n\
+         #36=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#35));\n\
+         #37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));\n\
+         #32=IFCBUILDINGELEMENTPART('0NormaCoreVrt0000032',$,'Часть-ЗаВиртуальным',$,$,#15,#37,$,.NOTDEFINED.);\n\
+         #38=IFCCARTESIANPOINT((2.,0.,0.));\n\
+         #39=IFCAXIS2PLACEMENT3D(#38,$,$);\n\
+         #40=IFCLOCALPLACEMENT(#15,#39);\n\
+         #41=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);\n\
+         #42=IFCEXTRUDEDAREASOLID(#41,$,#7,2.5);\n\
+         #43=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#42));\n\
+         #44=IFCPRODUCTDEFINITIONSHAPE($,$,(#43));\n\
+         #33=IFCBUILDINGELEMENTPART('0NormaCoreVrt0000033',$,'Часть-Прямая',$,$,#40,#44,$,.NOTDEFINED.);\n\
+         #50=IFCRELAGGREGATES('0NormaCoreVrt0000050',$,$,$,#30,(#31,#33));\n\
+         #51=IFCRELAGGREGATES('0NormaCoreVrt0000051',$,$,$,#31,(#32));\n\
+         #52=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreVrt0000052',$,$,$,(#30),#16);\n",
+    );
+    let meta = make_shard_meta(
+        "AR_VirtualSubtree",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        ifc_text.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+
+    let part_b = find_entry_by_step(&bundle.tlas, 32)?;
+    let part_c = find_entry_by_step(&bundle.tlas, 33)?;
+    let root_a = find_entry_by_step(&bundle.tlas, 30)?;
+    assert_eq!(part_b.quality, GeometryQuality::Exact);
+    assert_eq!(part_c.quality, GeometryQuality::Exact);
+    assert_eq!(
+        root_a.quality,
+        GeometryQuality::Failed,
+        "корень агрегата A с геометрическим потомком B под IfcVirtualElement обязан быть Failed"
+    );
+    assert_eq!(root_a.part_count, 0);
+    assert_eq!(bundle.tlas.parts_of(root_a), []);
+    Ok(())
+}

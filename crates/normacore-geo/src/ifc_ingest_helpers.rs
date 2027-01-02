@@ -1,10 +1,10 @@
-//! Вспомогательные функции конвертации `ifc_lite_geometry::Mesh` в `f64`, пост-прохода
-//! `IfcRelAggregates` снизу вверх и извлечения торцов инженерных сетей для `ifc_ingest`.
+//! Вспомогательные функции `ifc_ingest`: refcounted `CsgBudgetGuard`, конвертация `Mesh`
+//! в `f64`, разрешение поз и этажей `IfcBuildingStorey`, а также пост-проход `IfcRelAggregates`.
 
 use crate::blas_store::BlasStore;
 use crate::gwn::extract_component_samples;
 use crate::ifc_relations::IfcRelationsIndex;
-use crate::ingest_types::{IngestDiagnostics, StoreyInfo};
+use crate::ingest_types::{IngestConfig, IngestDiagnostics, StoreyInfo};
 use crate::model::{AnalyticRefineSource, TlasEntry, TlasPart, TlasPartKind};
 use crate::primitives::Aabb3;
 use crate::types::{
@@ -13,10 +13,95 @@ use crate::types::{
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use glamx::DPose3;
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityIndex, IfcType};
-use ifc_lite_geometry::{GeometryRouter, Mesh};
+use ifc_lite_geometry::{GeometryRouter, Mesh, kernel};
 use normacore_core::{EntityId, GeometryQuality};
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+/// Состояние refcounted-стража глобальных лимитов `CSG` (совпадающие конфиги идут параллельно).
+struct CsgBudgetState {
+    /// Активные лимиты `(op_cap, element_cap)` текущих вызовов `ingest_ifc_shard`.
+    active: Option<(u64, u64)>,
+    /// Число активных держателей текущего комплекта лимитов.
+    refcount: usize,
+    /// Прежние процессные лимиты, восстанавливаемые при выходе последнего держателя.
+    prev: (Option<u64>, Option<u64>),
+}
+
+/// Координация `kernel::budget` через `Condvar` без удержания `Mutex` во время `rayon`.
+static CSG_BUDGET_SYNC: (Mutex<CsgBudgetState>, Condvar) = (
+    Mutex::new(CsgBudgetState {
+        active: None,
+        refcount: 0,
+        prev: (None, None),
+    }),
+    Condvar::new(),
+);
+
+thread_local! {
+    /// Глубина активных `CsgBudgetGuard` в текущем потоке (защита от self-deadlock в `rayon`).
+    static THREAD_CSG_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Refcounted RAII-страж глобальных лимитов `CSG` в `ifc-lite-geometry::kernel::budget`.
+/// Не удерживает `Mutex` во время `rayon` и Fail-Closed проверяет `IFC_LITE_CSG_*` env.
+pub(crate) struct CsgBudgetGuard;
+
+impl CsgBudgetGuard {
+    /// Регистрирует лимиты `cfg` и проверяет, что переменные окружения не ослабляют их.
+    pub(crate) fn enter(cfg: &IngestConfig) -> Result<Self, GeoError> {
+        let caps = (cfg.budget_op_cap, cfg.budget_element_cap);
+        let (lock, cvar) = &CSG_BUDGET_SYNC;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.refcount > 0 && st.active != Some(caps) {
+            if THREAD_CSG_DEPTH.with(Cell::get) > 0 {
+                return Err(GeoError::InvalidGeometry(
+                    "реентерабельный вызов ingest_ifc_shard с другим CSG-бюджетом",
+                ));
+            }
+            st = cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        let first = st.refcount == 0;
+        if first {
+            st.prev = (kernel::budget::cap(), kernel::budget::element_cap());
+            kernel::budget::set_cap(Some(caps.0));
+            kernel::budget::set_element_cap(Some(caps.1));
+            st.active = Some(caps);
+        }
+        if kernel::budget::effective_op_cap() > caps.0
+            || kernel::budget::effective_element_cap() > caps.1
+        {
+            if first {
+                kernel::budget::set_cap(st.prev.0);
+                kernel::budget::set_element_cap(st.prev.1);
+                st.active = None;
+                cvar.notify_all();
+            }
+            return Err(GeoError::InvalidGeometry(
+                "переменные окружения IFC_LITE_CSG_* ослабляют лимит CSG",
+            ));
+        }
+        st.refcount = st.refcount.saturating_add(1);
+        THREAD_CSG_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Ok(Self)
+    }
+}
+
+impl Drop for CsgBudgetGuard {
+    fn drop(&mut self) {
+        THREAD_CSG_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let (lock, cvar) = &CSG_BUDGET_SYNC;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        st.refcount = st.refcount.saturating_sub(1);
+        if st.refcount == 0 {
+            kernel::budget::set_cap(st.prev.0);
+            kernel::budget::set_element_cap(st.prev.1);
+            st.active = None;
+            cvar.notify_all();
+        }
+    }
+}
 
 /// Разрешает опорную позу `DPose3` элемента в системе федерации (`f64`, без масштаба).
 /// Возвращает `(pose, ok)`: `ok == false` при невалидном слоте `5` (`*`, битой ссылке, `Inf`).
@@ -48,13 +133,15 @@ pub(crate) fn resolve_entity_pose(
         .unwrap_or_else(|| DPose3::from_translation(trans));
     (pose, true)
 }
-/// Конвертирует `ifc_lite_geometry::Mesh` в `f64`, кладёт в `BlasStore` и возвращает `TlasPart`.
+/// Конвертирует `ifc_lite_geometry::Mesh` в `f64`, кладёт в `BlasStore` и возвращает `Ok(Some(part))`.
+/// Возвращает `Ok(None)`, если одиночный меш превышает локальный лимит `MAX_BLAS_UNCOMPRESSED_BYTES`
+/// (переводится в `Failed` отдельного продукта, не отменяя весь шард).
 pub(crate) fn ingest_mesh_to_part(
     mesh: &Mesh,
     rtc: DVec3,
     chord_error_m: f64,
     blas_store: &mut BlasStore,
-) -> Result<TlasPart, GeoError> {
+) -> Result<Option<TlasPart>, GeoError> {
     use GeoError as E;
     if !mesh.positions.len().is_multiple_of(3) || !mesh.indices.len().is_multiple_of(3) {
         return Err(E::InvalidGeometry("невыровненные буферы Mesh"));
@@ -64,7 +151,7 @@ pub(crate) fn ingest_mesh_to_part(
         .saturating_mul(24)
         .saturating_add(n_i.saturating_mul(12));
     if est > MAX_BLAS_UNCOMPRESSED_BYTES {
-        return Err(E::BudgetExceeded("меш > MAX_BLAS_UNCOMPRESSED_BYTES"));
+        return Ok(None);
     }
     // По пост-контракту `process_element_with_voids_parts` при `RouterConfig::rtc_offset` все меши
     // (вкл. стратегии вырезов, сбрасывающие `rtc_applied = false`) уже в системе федерации.
@@ -109,11 +196,11 @@ pub(crate) fn ingest_mesh_to_part(
         chord_error_m,
     };
     let world_aabb = Aabb3::try_new(min_w, max_w)?;
-    Ok(TlasPart {
+    Ok(Some(TlasPart {
         kind,
         world_pose,
         world_aabb,
-    })
+    }))
 }
 /// Вычисляет наибольшую диагональ локального AABB среди непустых мешей продукта (`f64`).
 pub(crate) fn max_mesh_local_diag(meshes: &[Mesh]) -> f64 {
@@ -162,16 +249,34 @@ pub(crate) struct AggregateResolveState<'a> {
     /// Предельное суммарное число частей `TlasPart` в шарде.
     pub(crate) max_shard_parts: usize,
 }
-/// Проверяет, несёт ли неиндексированный потомок `IfcRelAggregates` геометрию подтипа `IfcProduct`.
-fn unindexed_child_has_geometry(step: u32, spans: &EntityIndex, dec: &mut EntityDecoder) -> bool {
-    spans.get(&step).is_none_or(|&(s, e)| {
-        dec.decode_at_uncached(s, e).map_or(true, |ent| {
-            ent.ifc_type.is_subtype_of(IfcType::IfcProduct)
-                && ent
-                    .get(6)
-                    .is_some_and(|a| !matches!(a, AttributeValue::Null))
-        })
-    })
+/// Проверяет, несёт ли неиндексированный узел `IfcRelAggregates` или его поддерево геометрию
+/// либо индексированных потомков (Fail-Closed защита от потери геометрии через `IfcVirtualElement`).
+fn unindexed_subtree_has_geometry(
+    root: u32,
+    rel: &IfcRelationsIndex,
+    s2i: &HashMap<u32, usize>,
+    spans: &EntityIndex,
+    dec: &mut EntityDecoder,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(step) = stack.pop() {
+        if step != root && s2i.contains_key(&step) {
+            return true;
+        }
+        let has_own = spans.get(&step).is_none_or(|&(s, e)| {
+            dec.decode_at_uncached(s, e).map_or(true, |ent| {
+                ent.ifc_type.is_subtype_of(IfcType::IfcProduct)
+                    && ent
+                        .get(6)
+                        .is_some_and(|a| !matches!(a, AttributeValue::Null))
+            })
+        });
+        if has_own {
+            return true;
+        }
+        stack.extend(rel.aggregates.get(&step).into_iter().flatten().copied());
+    }
+    false
 }
 /// Пост-проход `IfcRelAggregates` снизу вверх: поднимает части, `refine_sources` и статус `Failed`.
 /// Пропускает родителей с собственными частями или явным сбоем `Representation` (`own_rep_failed`);
@@ -204,7 +309,8 @@ pub(crate) fn resolve_aggregates_bottom_up(
         let mut combined: Option<Aabb3> = None;
         for &ch_step in children {
             let Some(&c_idx) = s2i.get(&ch_step) else {
-                any_failed |= unindexed_child_has_geometry(ch_step, spans, decoder);
+                any_failed |=
+                    unindexed_subtree_has_geometry(ch_step, relations, s2i, spans, decoder);
                 continue;
             };
             let c = st.entries[c_idx];

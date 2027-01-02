@@ -10,13 +10,13 @@ use glamx::DPose3;
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, IfcType};
 use ifc_lite_geometry::{
     AnalyticCurveSegment as Seg, AnalyticStatus, GeometryRouter, extract_analytic_extrusion,
-    extract_swept_disk, representation::meshed_representations_with_context as meshed_reps,
+    extract_swept_disk,
 };
 
 pub use crate::ifc_geometry_utils::circle_chord_error;
 use crate::ifc_geometry_utils::{
-    ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, fallback_radius, linear_scale,
-    rect_cuboid, rigid_rot,
+    ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, collect_product_rep_items,
+    fallback_radius, linear_scale, rect_cuboid, rigid_rot,
 };
 use crate::ifc_relations::extract_minimal_step_subgraph as extract_step;
 use crate::model::{AnalyticRefineSource as Refine, TlasPart, TlasPartKind};
@@ -31,6 +31,8 @@ pub const MAX_MAPPED_ITEM_DEPTH: usize = 16;
 pub const MAX_ANALYTIC_WALK_NODES: usize = 4_096;
 /// Максимальное число `IfcShapeRepresentation` у одного продукта `IFC` (защита от `OOM`/`DoS`).
 pub const MAX_REPS_PER_PRODUCT: usize = 64;
+/// Порог байтового среза `STEP`-записи, выше которого используется `decode_at_uncached` (анти-OOM).
+const UNCACHED_STEP_SPAN_BYTES: usize = 65_536;
 const MAX_TIER_A_PARTS_PER_ENTITY: usize = 1_024; // лимит частей Tier A на продукт `IFC`
 
 /// Результат анализа аналитической геометрии Tier A и метаданных криволинейности для Tier B/C.
@@ -134,30 +136,7 @@ pub fn try_extract_tier_a_and_meta<S: BuildHasher>(
     if !shape_ok {
         return Err(E::InvalidGeometry("некорректный тип Representation"));
     }
-    // Отбираем представления тем же правилом, что и тесселятор `ifc-lite-geometry 41.1`.
-    let (mut all_reps, mut item_ids, mut err) = (Vec::new(), Vec::new(), false);
-    if let Some(list) = shape.get_list(2) {
-        if list.len() > MAX_REPS_PER_PRODUCT {
-            return Err(E::BudgetExceeded("число представлений продукта > лимита"));
-        }
-        for v in list {
-            match v
-                .as_entity_ref()
-                .and_then(|id| decoder.decode_by_id(id).ok())
-            {
-                Some(r) => all_reps.push(r),
-                None => err = true,
-            }
-        }
-    }
-    for list in meshed_reps(product, &all_reps, decoder).filter_map(|r| r.get_list(3)) {
-        if item_ids.len().saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
-            return Err(E::BudgetExceeded("число элементов представления > лимита"));
-        }
-        let n_before = item_ids.len();
-        item_ids.extend(list.iter().filter_map(AttributeValue::as_entity_ref));
-        err |= item_ids.len() - n_before != list.len();
-    }
+    let (item_ids, fallback_ids, err) = collect_product_rep_items(product, &shape, decoder)?;
     let mut w = AnalyticWalker {
         decoder,
         router,
@@ -171,6 +150,10 @@ pub fn try_extract_tier_a_and_meta<S: BuildHasher>(
     w.walk_ids(item_ids, &pmat, 0);
     if !w.can_tier_a {
         w.out.tier_a_parts.clear();
+        if !fallback_ids.is_empty() {
+            w.drop_refine(false);
+            w.walk_ids(fallback_ids, &pmat, 0);
+        }
         // Любой криволинейный Tier B (в т.ч. подрезанный цилиндр, полая/ломаная труба) получает `RawBrepStep`.
         if w.out.chord_error_m > 0.0 {
             w.try_capture_step_only();
@@ -247,13 +230,23 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         Some(())
     }
     /// Обходит список `#id` под матрицей `mat`, списывая лимит узлов до декодирования.
+    /// Крупные `STEP`-записи (`> 64 КБ`) декодирует через `decode_at_uncached` без захламления кэша.
     fn walk_ids(&mut self, ids: impl IntoIterator<Item = u32>, mat: &DMat4, depth: usize) {
         for id in ids {
             self.st.visited_nodes = self.st.visited_nodes.saturating_add(1);
             if self.st.visited_nodes > MAX_ANALYTIC_WALK_NODES {
                 return self.drop_refine(true);
             }
-            match self.decoder.decode_by_id(id) {
+            let big = self
+                .ctx
+                .spans
+                .get(&id)
+                .filter(|&&(s, e)| e.saturating_sub(s) > UNCACHED_STEP_SPAN_BYTES);
+            let decoded = match big {
+                Some(&(s, e)) => self.decoder.decode_at_uncached(s, e),
+                None => self.decoder.decode_by_id(id),
+            };
+            match decoded {
                 Ok(sub) => self.walk_item(&sub, mat, depth),
                 Err(_) => self.drop_refine(true),
             }
@@ -271,6 +264,9 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
             T::IfcBooleanResult | T::IfcBooleanClippingResult | T::IfcCsgSolid => {
                 self.drop_refine(false);
                 let (csg, r) = (item.ifc_type == T::IfcCsgSolid, |i| item.get_ref(i));
+                if (csg && r(0).is_none()) || (!csg && (r(1).is_none() || r(2).is_none())) {
+                    return self.drop_refine(true);
+                }
                 csg.then(|| self.capture_brep());
                 let ops = if csg { [r(0), None] } else { [r(1), r(2)] };
                 return self.walk_ids(ops.into_iter().flatten(), mat, depth + 1);
@@ -423,12 +419,12 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         let (r_m, cs) = (disk.radius * scale, self.ctx.chord_segments);
         let (lin, n_tube, n_dir) = (linear_scale(mat), cs.min(DISK_SEGS), cs.min(ARC_SEGS));
         // На изломах многосегментной трассы `ifc-lite` строит митры до `MAX_STRETCH = 4.0`.
-        let miter = if disk.segments.len() > 1 { 4.0 } else { 1.0 };
-        self.bump_arc_chord(r_m * miter, TAU, n_tube, n_tube, mat);
+        let mr = r_m * if disk.segments.len() > 1 { 4.0 } else { 1.0 };
+        self.bump_arc_chord(mr, TAU, n_tube, n_tube, mat);
         for a in disk.segments.iter().filter_map(as_arc) {
             let e = lin.and_then(|ls| {
-                let (or, tr) = ((a.3 * scale + r_m) * ls, r_m * ls);
-                let ok = a.3 > 0.0 && r_m > 0.0 && or.is_finite() && a.5.is_finite() && a.5 != 0.0;
+                let (or, tr) = ((a.3 * scale + mr) * ls, mr * ls);
+                let ok = a.3 > 0.0 && mr > 0.0 && or.is_finite() && a.5.is_finite() && a.5 != 0.0;
                 let v = arc_chord_error(or, a.5, n_dir, ARC_CAP) + circle_chord_error(tr, n_tube);
                 (ok && v.is_finite()).then_some(v)
             });
