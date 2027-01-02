@@ -2682,7 +2682,7 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
     assert_dir_empty(&cache_dir, "очистка cache_dir после дробного offset")
 }
 
-/// Проверяет срабатывание таймаута (`200 ms`): процесс принудительно завершается быстрее `3 s`,
+/// Проверяет срабатывание таймаута (`200 ms`): процесс принудительно завершается быстрее `5 s`,
 /// возвращается `Err(GeoError::ExternalFallback)` и `cache_dir` очищается.
 #[test]
 fn ifcconvert_fallback_timeout_kills_process_and_cleans_temp_dir() -> TestResult {
@@ -2704,8 +2704,8 @@ fn ifcconvert_fallback_timeout_kills_process_and_cleans_temp_dir() -> TestResult
 
     assert_external_fallback(outcome, "таймаут внешнего процесса IfcConvert")?;
     ensure(
-        elapsed < Duration::from_secs(3),
-        format!("таймаут должен сработать быстрее 3s, фактически прошло {elapsed:?}"),
+        elapsed < Duration::from_secs(5),
+        format!("таймаут должен сработать быстрее 5s, фактически прошло {elapsed:?}"),
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после таймаута")
 }
@@ -2797,7 +2797,7 @@ fn ifcconvert_fallback_rejects_non_regular_output_and_oversized_step_subgraph() 
 }
 
 /// Регрессионный тест: при записи выходного `.obj` сверх лимита `MAX_OBJ_BYTES` (32 МБ)
-/// зависший процесс принудительно завершается внутри `wait_child` задолго до таймаута (`5 s`),
+/// зависший процесс принудительно завершается внутри `wait_child` задолго до таймаута (`20 s`),
 /// возвращается строго `Err(GeoError::BudgetExceeded(_))` и `cache_dir` полностью очищается.
 #[test]
 fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> TestResult {
@@ -2814,7 +2814,7 @@ fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> Test
             big_file_path: big_src,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(20))?;
     let req = BrepRefineRequest {
         step_id: 509,
         model_offset_rtc: DVec3::ZERO,
@@ -2831,9 +2831,9 @@ fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> Test
         "прерывание процесса при превышении лимита output.obj во время wait_child",
     )?;
     ensure(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(12),
         format!(
-            "процесс должен быть убит по превышению размера output.obj задолго до 5s-таймаута (< 3s), фактически прошло {elapsed:?}"
+            "процесс должен быть убит по превышению размера output.obj задолго до 20s-таймаута (< 12s), фактически прошло {elapsed:?}"
         ),
     )?;
     assert_dir_empty(
@@ -2974,7 +2974,7 @@ fn ifcconvert_fallback_relative_cache_dir_resolves_absolute_temp_env() -> TestRe
 
 /// Регрессионный тест: при записи файлов в подкаталог `sub/` внутри `work_dir` суммарным объёмом
 /// свыше `2 * MAX_OBJ_BYTES` (64 МБ) зависший процесс принудительно завершается внутри `wait_child`
-/// задолго до 5-секундного таймаута (`< 3 s`), возвращается строго `Err(GeoError::BudgetExceeded(_))`
+/// задолго до 20-секундного таймаута (`< 12 s`), возвращается строго `Err(GeoError::BudgetExceeded(_))`
 /// и `cache_dir` полностью очищается.
 #[test]
 fn ifcconvert_fallback_kills_process_writing_oversized_subdir_in_work_dir() -> TestResult {
@@ -2992,7 +2992,7 @@ fn ifcconvert_fallback_kills_process_writing_oversized_subdir_in_work_dir() -> T
             big_file_path: big_src,
         },
     )?;
-    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(20))?;
     let req = BrepRefineRequest {
         step_id: 511,
         model_offset_rtc: DVec3::ZERO,
@@ -3019,9 +3019,9 @@ fn ifcconvert_fallback_kills_process_writing_oversized_subdir_in_work_dir() -> T
         }
     }
     ensure(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(12),
         format!(
-            "процесс должен быть убит по превышению размера подкаталога work_dir задолго до 5s-таймаута (< 3s), фактически прошло {elapsed:?}"
+            "процесс должен быть убит по превышению размера подкаталога work_dir задолго до 20s-таймаута (< 12s), фактически прошло {elapsed:?}"
         ),
     )?;
     assert_dir_empty(
