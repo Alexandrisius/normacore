@@ -2,7 +2,7 @@
 //! расчёт верхней границы `chord_error_m`, проверка жёстких матриц и прямоугольников Tier A,
 //! извлечение торцов `PortEndpoint`, транзитивные пары агрегатов и перенумерация `SystemId`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
@@ -15,12 +15,12 @@ use ifc_lite_geometry::{
 use normacore_core::EntityId;
 
 use crate::ifc_analytic::{MAX_ANALYTIC_WALK_NODES, MAX_REPS_PER_PRODUCT};
-use crate::ifc_relations::StepSpanLookup;
+use crate::ifc_relations::{MAX_AGGREGATE_DEPTH, StepSpanLookup};
 
 use crate::ingest_types::PortEndpoint;
 use crate::model::{AnalyticRefineSource, TlasPart, TlasPartKind};
 use crate::primitives::{Aabb3, AnalyticPrimitive as Prim};
-use crate::types::{GeoElementKind, GeoError, SystemId};
+use crate::types::{GeoElementKind, GeoError, SystemId, is_valid_pose};
 
 /// Порог байтового среза `STEP`-записи, выше которого используется `decode_at_uncached` (анти-OOM).
 pub(crate) const UNCACHED_STEP_SPAN_BYTES: usize = 65_536;
@@ -76,22 +76,18 @@ pub(crate) fn extrusion_depth_and_axis<L: StepSpanLookup + ?Sized>(
     Some((depth, axis))
 }
 
-/// Оценивает погрешность выпрямления наклонной экструзии с `|ax|,|ay| < 1e-3` в `ifc-lite 41.1`.
-pub(crate) fn extrusion_tilt_chord_error(
-    h: f64,
-    axis: [f64; 3],
-    mat: &DMat4,
-    fallback: f64,
-) -> f64 {
+/// Оценивает погрешность выпрямления наклонной экструзии с `|ax|,|ay| <= 1e-3 + 1e-9` в `ifc-lite 41.1`.
+/// Возвращает `None` при переполнении масштаба `linear_scale` или нефинитном сдвиге (Fail-Closed).
+pub(crate) fn extrusion_tilt_chord_error(h: f64, axis: [f64; 3], mat: &DMat4) -> Option<f64> {
     let (az, tilt, ls) = (axis[2].abs(), axis[0].hypot(axis[1]), linear_scale(mat));
-    let small_tilt = axis[0].abs() < 1e-3 && axis[1].abs() < 1e-3;
+    let small_tilt = axis[0].abs() <= 1e-3 + 1e-9 && axis[1].abs() <= 1e-3 + 1e-9;
     let significant = tilt > 1e-9 || ls.is_none_or(|s| tilt * h * s > 1e-6);
     if h > 0.0 && h.is_finite() && small_tilt && significant {
-        ls.map(|s| h * tilt.hypot((1.0 - az).abs()) * s)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(fallback)
+        let s = ls?;
+        let val = h * tilt.hypot((1.0 - az).abs()) * s;
+        (val.is_finite() && val > 0.0).then_some(val)
     } else {
-        0.0
+        Some(0.0)
     }
 }
 
@@ -196,6 +192,37 @@ pub(crate) fn rect_cuboid(
     let cw = m.transform_point3(pts[0] + (eu + ev) * 0.5 + DVec3::Z * (sign * 0.5 * h));
     let prim = Prim::try_cuboid(DVec3::new(0.5 * lu, 0.5 * lv, 0.5 * h)).ok()?;
     Some((prim, DPose3::from_parts(cw, quat)))
+}
+
+/// Строит источник `AnalyticRefineSource::SweptArc` для односегментного дугового отвода.
+pub(crate) fn build_swept_arc_refine(
+    arc: ([f64; 3], [f64; 3], [f64; 3], f64, f64, f64),
+    scale: f64,
+    r_m: f64,
+    mat: &DMat4,
+    rot3: DMat3,
+) -> Option<AnalyticRefineSource> {
+    let (c, n, x, r, sa, sw) = arc;
+    let dir_r = r * scale;
+    (dir_r > r_m
+        && dir_r.is_finite()
+        && r_m > 0.0
+        && sa.is_finite()
+        && sw.is_finite()
+        && sw.abs() > 1e-6)
+        .then_some(())?;
+    let ez = DVec3::from_array(n).try_normalize()?;
+    let ey = ez.cross(DVec3::from_array(x)).try_normalize()?;
+    let ex = ey.cross(ez).try_normalize()?;
+    let rot = DQuat::from_mat3(&(rot3 * DMat3::from_cols(ex, ey, ez))).normalize();
+    let wp = DPose3::from_parts(mat.transform_point3(DVec3::from_array(c) * scale), rot);
+    is_valid_pose(&wp).then_some(AnalyticRefineSource::SweptArc {
+        directrix_radius_m: dir_r,
+        tube_radius_m: r_m,
+        start_angle: sa,
+        sweep_angle: sw,
+        world_pose: wp,
+    })
 }
 
 /// Выбирает наибольшую координатную полуось вектора `h` и её величину.
@@ -303,22 +330,51 @@ pub(crate) fn maybe_push_tier_b_endpoints(
 }
 
 /// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`
-/// с жёстким лимитом `max_pairs` против 64× амплификации RAM на глубоких пустых агрегатах.
+/// за `O(|agg| + |out|)` с фильтрацией пустых поддеревьев и лимитом `max_pairs` против `CPU-DoS`.
 pub(crate) fn build_transitive_aggregate_pairs(
     agg: &HashMap<u32, Vec<u32>>,
+    parents_bottom_up: &[u32],
     s2e: &HashMap<u32, EntityId>,
     max_pairs: usize,
 ) -> Result<Vec<(EntityId, EntityId)>, GeoError> {
+    let mut has_indexed = HashSet::new();
+    for &p in parents_bottom_up {
+        let keep = agg.get(&p).is_some_and(|ch| {
+            ch.iter()
+                .any(|c| s2e.contains_key(c) || has_indexed.contains(c))
+        });
+        if keep {
+            has_indexed.insert(p);
+        }
+    }
     let mut ps: Vec<u32> = agg.keys().copied().collect();
-    ps.retain(|id| s2e.contains_key(id));
+    ps.retain(|id| s2e.contains_key(id) && has_indexed.contains(id));
     ps.sort_unstable();
-    let (mut out, mut stack) = (Vec::new(), Vec::new());
+    let max_steps = max_pairs
+        .saturating_mul(MAX_AGGREGATE_DEPTH.saturating_add(1))
+        .max(65_536);
+    let (mut out, mut stack, mut steps) = (Vec::new(), Vec::new(), 0usize);
+    let push_live = |node: u32, st: &mut Vec<u32>| {
+        if let Some(ch) = agg.get(&node) {
+            for &c in ch.iter().rev() {
+                if s2e.contains_key(&c) || has_indexed.contains(&c) {
+                    st.push(c);
+                }
+            }
+        }
+    };
     for anc in ps {
         let Some(&anc_eid) = s2e.get(&anc) else {
             continue;
         };
-        stack.extend(agg.get(&anc).into_iter().flatten().rev().copied());
+        push_live(anc, &mut stack);
         while let Some(desc) = stack.pop() {
+            steps = steps.saturating_add(1);
+            if steps > max_steps {
+                return Err(GeoError::BudgetExceeded(
+                    "обход транзитивных пар IfcRelAggregates превышает лимит",
+                ));
+            }
             if let Some(&desc_eid) = s2e.get(&desc) {
                 if out.len() >= max_pairs {
                     return Err(GeoError::BudgetExceeded(
@@ -327,7 +383,9 @@ pub(crate) fn build_transitive_aggregate_pairs(
                 }
                 out.push((anc_eid, desc_eid));
             }
-            stack.extend(agg.get(&desc).into_iter().flatten().rev().copied());
+            if has_indexed.contains(&desc) {
+                push_live(desc, &mut stack);
+            }
         }
     }
     Ok(out)
@@ -348,6 +406,12 @@ pub(crate) fn build_system_remap(
         .enumerate()
         .map(|(i, gid)| Ok((gid, SystemId(hi | u32::try_from(i + 1).map_err(ovf)?))))
         .collect()
+}
+
+/// Проверяет, обозначает ли `RepresentationType` 3D-геометрию тела/поверхности в `ifc-lite 41.1`.
+fn is_body_rep_type(ty: &str) -> bool {
+    const BODY_TYPES: &str = "Body|SweptSolid|Brep|CSG|Clipping|Tessellation|MappedRepresentation|SolidModel|Surface|SurfaceModel|SurfaceOrSolidModel|Surface3D|AdvancedSurface|SectionedSurface|AdvancedSweptSolid|AdvancedBrep";
+    BODY_TYPES.split('|').any(|k| ty.eq_ignore_ascii_case(k))
 }
 
 /// Отбирает `#id` элементов основных (`meshed_reps`) и резервных 3D body-представлений продукта.
@@ -389,25 +453,28 @@ pub(crate) fn collect_product_rep_items<L: StepSpanLookup + ?Sized>(
         item_ids.extend(items.iter().filter_map(AttributeValue::as_entity_ref));
         err |= item_ids.len() - n0 != items.len();
     }
-    // Резервные 3D body-тиры (`Body-FallBack`/`MappedRepresentation`), на которые `ifc-lite`
-    // переключается при пустом первом тире; обходятся при `!can_tier_a` для честной кривизны.
+    // Резервные 3D-тиры строго по `BodyTier::Mapped | BodyTier::FallBack` из `ifc-lite 41.1`:
+    // `Body` с `MappedRepresentation` или `Body-FallBack` с body-типом в 3D-контексте.
     let mut fallback_ids = Vec::new();
     for rep in &all_reps {
+        let in_3d = rep
+            .get_ref(0)
+            .is_none_or(|id| decoder.representation_context_is_3d(id));
+        let id_str = rep.get_string(1).map(str::trim);
+        let ty_str = rep.get_string(2).map(str::trim);
+        let mapped_body = id_str.is_some_and(|s| s.eq_ignore_ascii_case("Body"))
+            && ty_str.is_some_and(|t| t.eq_ignore_ascii_case("MappedRepresentation"));
+        let fallback_body = id_str.is_some_and(|s| s.eq_ignore_ascii_case("Body-FallBack"))
+            && ty_str.is_none_or(|t| t.is_empty() || is_body_rep_type(t));
         let is_fb = !selected_ids.contains(&rep.id)
             && rep.ifc_type == IfcType::IfcShapeRepresentation
-            && rep.get_string(1).map(str::trim).is_none_or(|t| {
-                t.is_empty()
-                    || [
-                        "Body",
-                        "Body-FallBack",
-                        "Facetation",
-                        "Surface",
-                        "Tessellation",
-                    ]
-                    .iter()
-                    .any(|k| t.eq_ignore_ascii_case(k))
-            });
-        if is_fb && let Some(items) = rep.get_list(3) {
+            && in_3d
+            && (mapped_body || fallback_body);
+        if is_fb {
+            let Some(items) = rep.get_list(3) else {
+                err = true;
+                continue;
+            };
             let cap = MAX_ANALYTIC_WALK_NODES.saturating_sub(fallback_ids.len());
             if items.len() > cap {
                 err = true;
@@ -419,4 +486,11 @@ pub(crate) fn collect_product_rep_items<L: StepSpanLookup + ?Sized>(
         }
     }
     Ok((item_ids, fallback_ids, err))
+}
+
+/// Проверяет, что добавление `add` частей не превысит `max_shard_parts`.
+pub(crate) fn check_parts_limit(cur: usize, add: usize, max: usize) -> Result<(), GeoError> {
+    let ok = cur.checked_add(add).is_some_and(|n| n <= max);
+    ok.then_some(())
+        .ok_or(GeoError::BudgetExceeded("превышен max_shard_parts"))
 }

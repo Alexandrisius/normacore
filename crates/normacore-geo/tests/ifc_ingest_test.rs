@@ -7370,13 +7370,16 @@ fn step_span_lookup_columnar_dyn_arc_and_non_idempotent_panic_safe() -> TestResu
             .map_err(|e| fail(format!("ошибка ColumnarEntityIndex: {e}")))?,
     );
 
-    // 1. Вызов через `&ColumnarEntityIndex`, `&Arc<ColumnarEntityIndex>` и `&dyn StepSpanLookup`.
+    // 1. Вызов через `&ColumnarEntityIndex`, `&Arc<ColumnarEntityIndex>`, `&dyn StepSpanLookup` и `&&dyn StepSpanLookup` (`impl for &T`).
     let sub_ref = extract_minimal_step_subgraph(bytes, 34, rel.project_id, col.as_ref(), 65_536)?;
     let sub_arc = extract_minimal_step_subgraph(bytes, 34, rel.project_id, &col, 65_536)?;
     let dyn_lookup: &dyn StepSpanLookup = col.as_ref();
     let sub_dyn = extract_minimal_step_subgraph(bytes, 34, rel.project_id, dyn_lookup, 65_536)?;
+    let sub_ref_dyn =
+        extract_minimal_step_subgraph(bytes, 34, rel.project_id, &dyn_lookup, 65_536)?;
     assert_eq!(sub_ref.as_ref(), sub_arc.as_ref());
     assert_eq!(sub_ref.as_ref(), sub_dyn.as_ref());
+    assert_eq!(sub_ref.as_ref(), sub_ref_dyn.as_ref());
     let text = std::str::from_utf8(sub_ref.as_ref())?;
     assert!(text.contains("#34=IFCCOLUMN("));
 
@@ -7541,9 +7544,105 @@ fn oversized_reps_counts_budget_refusal_and_mega_bim_rejects_excess_storeys() ->
         "Err(BudgetExceeded) из try_extract_tier_a_and_meta обязан инкрементировать budget_refusal_events"
     );
 
-    // Отказ до аллокации ~16 ГБ `storey_ids` при `storeys = u32::MAX`.
+    // Отказ до аллокации ~16 ГБ `storey_ids` при `storeys = u32::MAX` и отказ по `MAX_PORT_ENDPOINTS`.
     let mega_out =
         generate_mega_bim_federation(1, u32::MAX, 1, MemoryBudget::default_workstation());
     assert!(matches!(mega_out, Err(GeoError::BudgetExceeded(_))));
+    let ep_ovf =
+        generate_mega_bim_federation(1_000_000, 1_000, 4, MemoryBudget::default_workstation());
+    assert!(matches!(ep_ovf, Err(GeoError::BudgetExceeded(_))));
+    Ok(())
+}
+
+/// Проверяет точный отбор резервных тиров `BodyTier::Mapped | BodyTier::FallBack`:
+/// (а) плоская стена с проёмом и безымянным 2D `Curve2D` не получает ложную ~10-см кривизну;
+/// (б) валидный отвод `SweptArc` со штатным `Body-FallBack` сохраняет `AnalyticRefineSource::SweptArc`;
+/// (в) битый `Items = *` в `Body-FallBack` выставляет `chord_error_m >= 2 мм` (Fail-Closed).
+#[test]
+fn fallback_tier_strict_selection_preserves_flat_voided_wall_and_swept_arc() -> TestResult {
+    // (а) Плоская стена `10×0.25×3 м` с прямоугольным проёмом и 2D-представлением `($, 'Curve2D')`.
+    let flat_wall_with_2d_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#70=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Plan',2,1.E-5,#5,$);\n\
+         #71=IFCCARTESIANPOINT((0.,0.));\n\
+         #72=IFCCARTESIANPOINT((10.,0.));\n\
+         #73=IFCPOLYLINE((#71,#72));\n\
+         #74=IFCSHAPEREPRESENTATION(#70,$,'Curve2D',(#73));\n\
+         #30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,10.,0.25);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,3.);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n\
+         #33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32,#74));\n\
+         #34=IFCWALL('0NormaCoreF2d0000034',$,'Стена-Плоская2D',$,$,#15,#33,$,.NOTDEFINED.);\n\
+         #35=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.5);\n\
+         #36=IFCEXTRUDEDAREASOLID(#35,$,#7,2.);\n\
+         #37=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#36));\n\
+         #38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));\n\
+         #39=IFCOPENINGELEMENT('0NormaCoreF2d0000039',$,'Проём-Плоский',$,$,#15,#38,$,.OPENING.);\n\
+         #40=IFCRELVOIDSELEMENT('0NormaCoreF2d0000040',$,$,$,#34,#39);\n\
+         #41=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreF2d0000041',$,$,$,(#34),#16);\n",
+    );
+    let wall_res =
+        run_analytic_extract_for_step(flat_wall_with_2d_ifc.as_bytes(), 34, true, true, 65_536)?;
+    assert!(
+        !wall_res.has_unbounded_curvature && wall_res.chord_error_m == 0.0,
+        "безымянный 2D Curve2D не должен вешать ложную кривизну на плоскую стену с проёмом: err={}, unbounded={}",
+        wall_res.chord_error_m,
+        wall_res.has_unbounded_curvature
+    );
+    let meta = make_shard_meta(
+        "AR_FlatWall2D",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        flat_wall_with_2d_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    let wall = find_entry_by_step(&bundle.tlas, 34)?;
+    assert_eq!(wall.quality, GeometryQuality::Exact);
+
+    // (б) Дуговой отвод `SweptArc` + штатный `Body-FallBack` (`Tessellation`) не теряет `SweptArc`.
+    let arc_with_fb_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCCIRCLE(#31,0.5);\n\
+         #33=IFCTRIMMEDCURVE(#32,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.5707963267948966)),.T.,.PARAMETER.);\n\
+         #34=IFCSWEPTDISKSOLID(#33,0.05,$,$,$);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#34));\n\
+         #36=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
+         #37=IFCTRIANGULATEDFACESET(#36,$,$,((1,2,3)),$);\n\
+         #38=IFCSHAPEREPRESENTATION(#6,'Body-FallBack','Tessellation',(#37));\n\
+         #39=IFCPRODUCTDEFINITIONSHAPE($,$,(#35,#38));\n\
+         #40=IFCPIPESEGMENT('0NormaCoreArc0000040',$,'Отвод-СFallback',$,$,#15,#39,$,.NOTDEFINED.);\n",
+    );
+    let arc_res =
+        run_analytic_extract_for_step(arc_with_fb_ifc.as_bytes(), 40, false, true, 65_536)?;
+    assert!(
+        matches!(
+            arc_res.refine_source,
+            Some(AnalyticRefineSource::SweptArc { .. })
+        ),
+        "штатный Body-FallBack не должен уничтожать AnalyticRefineSource::SweptArc: {:?}",
+        arc_res.refine_source
+    );
+
+    // (в) Битый слот `Items = *` в `Body-FallBack` переводит анализ в Fail-Closed (`>= 2 мм`).
+    let bad_fb_items_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.4);\n\
+         #31=IFCEXTRUDEDAREASOLID(#30,$,#7,3.);\n\
+         #32=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#31));\n\
+         #33=IFCSHAPEREPRESENTATION(#6,'Body-FallBack','Tessellation',*);\n\
+         #34=IFCPRODUCTDEFINITIONSHAPE($,$,(#32,#33));\n\
+         #35=IFCCOLUMN('0NormaCoreBfb0000035',$,'Колонна-БитыйFallback',$,$,#15,#34,$,.NOTDEFINED.);\n",
+    );
+    let bad_fb_res =
+        run_analytic_extract_for_step(bad_fb_items_ifc.as_bytes(), 35, false, false, 0)?;
+    assert_eq!(bad_fb_res.tier_a_parts.len(), 0);
+    assert!(bad_fb_res.chord_error_m >= COMPLEX_CURVE_CHORD_ERROR_M);
     Ok(())
 }

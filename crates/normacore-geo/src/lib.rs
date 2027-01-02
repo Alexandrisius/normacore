@@ -19,6 +19,7 @@ pub mod macro_topology;
 pub mod model;
 pub mod primitives;
 pub mod synthetic;
+mod synthetic_mega;
 pub mod tier_c;
 mod tier_c_cli;
 pub mod tlas;

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-use glam::{DMat3, DMat4, DQuat, DVec3};
+use glam::{DMat4, DQuat, DVec3};
 use glamx::DPose3;
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, IfcType};
 use ifc_lite_geometry::{
@@ -14,14 +14,14 @@ use ifc_lite_geometry::{
 
 pub use crate::ifc_geometry_utils::circle_chord_error;
 use crate::ifc_geometry_utils::{
-    ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, collect_product_rep_items,
-    decode_bounded, extrusion_depth_and_axis, extrusion_tilt_chord_error, fallback_radius,
-    linear_scale, rect_cuboid, rigid_rot,
+    ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, build_swept_arc_refine,
+    collect_product_rep_items, decode_bounded, extrusion_depth_and_axis,
+    extrusion_tilt_chord_error, fallback_radius, linear_scale, rect_cuboid, rigid_rot,
 };
 use crate::ifc_relations::{StepSpanLookup, extract_minimal_step_subgraph as extract_step};
 use crate::model::{AnalyticRefineSource as Refine, TlasPart, TlasPartKind};
 use crate::primitives::AnalyticPrimitive as Prim;
-use crate::types::{GeoError, MAX_STEP_SUBGRAPH_BYTES as STEP_LIM, is_valid_pose};
+use crate::types::{GeoError, MAX_STEP_SUBGRAPH_BYTES as STEP_LIM};
 
 /// Консервативная оценка ошибки хорды для сложных криволинейных `B-Rep`/`NURBS`/`CSG` (2 мм).
 pub const COMPLEX_CURVE_CHORD_ERROR_M: f64 = 0.002;
@@ -78,21 +78,22 @@ impl<L: StepSpanLookup + ?Sized> Clone for AnalyticExtractContext<'_, L> {
 }
 
 /// Распакованные поля `Seg::Arc`: `(центр, нормаль, ось X, радиус, start_angle, sweep_angle)`.
-struct ArcSeg([f64; 3], [f64; 3], [f64; 3], f64, f64, f64);
+type ArcTuple = ([f64; 3], [f64; 3], [f64; 3], f64, f64, f64);
 
 /// Извлекает распакованные параметры дуги `Seg::Arc` или возвращает `None` для отрезка.
-fn as_arc(seg: &Seg) -> Option<ArcSeg> {
-    match *seg {
-        Seg::Arc {
-            center: c,
-            normal: n,
-            x_axis: x,
-            radius: r,
-            start_angle: sa,
-            sweep_angle: sw,
-        } => Some(ArcSeg(c, n, x, r, sa, sw)),
-        Seg::Line { .. } => None,
-    }
+fn as_arc(seg: &Seg) -> Option<ArcTuple> {
+    let Seg::Arc {
+        center,
+        normal,
+        x_axis,
+        radius,
+        start_angle,
+        sweep_angle,
+    } = *seg
+    else {
+        return None;
+    };
+    Some((center, normal, x_axis, radius, start_angle, sweep_angle))
 }
 
 /// Извлекает примитивы Tier A, ошибку хорды и источник Tier C для одного продукта `IFC`.
@@ -148,8 +149,10 @@ pub fn try_extract_tier_a_and_meta<L: StepSpanLookup + ?Sized>(
     w.walk_ids(item_ids, &pmat, 0);
     if !w.can_tier_a || w.out.tier_a_parts.is_empty() {
         w.out.tier_a_parts.clear();
-        if !fallback_ids.is_empty() {
+        let keep_arc = matches!(w.out.refine_source, Some(Refine::SweptArc { .. }));
+        if !fallback_ids.is_empty() && !keep_arc {
             w.drop_refine(false);
+            w.st.visited_nodes = 0;
             w.walk_ids(fallback_ids, &pmat, 0);
         }
         // Любой криволинейный Tier B (в т.ч. подрезанный цилиндр, полая/ломаная труба) получает `RawBrepStep`.
@@ -205,19 +208,36 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         let blocked = self.ctx.has_voids || self.st.analytic_refine_blocked;
         !blocked && self.st.leaf_items == 1 && self.out.refine_source.is_none()
     }
-    /// Оценивает ошибку хорды дуги с учётом масштаба `mat` и капа сегментов `ifc-lite`.
-    fn eval_arc_chord(&self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) -> f64 {
+    /// Оценивает ошибку хорды дуги с учётом масштаба `mat` (`None` при переполнении/нефинитности).
+    fn eval_arc_chord(&self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) -> Option<f64> {
         let full = self.ctx.chord_segments.min(max_full);
         linear_scale(mat)
             .filter(|ls| (r * ls).is_finite() && r * ls > 0.0 && sw.is_finite() && sw.abs() > 0.0)
             .map(|ls| arc_chord_error(r * ls, sw, full, cap))
             .filter(|e| e.is_finite())
-            .unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M)
+    }
+    /// Фиксирует ошибку хорды; при `None`/переполнении ставит `has_unbounded_curvature` без снижения.
+    fn record_chord(&mut self, val: Option<f64>, floor: f64) {
+        if let Some(v) = val.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.out.chord_error_m = self.out.chord_error_m.max(v);
+        } else {
+            self.out.has_unbounded_curvature = true;
+            let base = if floor.is_finite() {
+                floor.max(0.0)
+            } else {
+                0.0
+            };
+            self.out.chord_error_m = self
+                .out
+                .chord_error_m
+                .max(base)
+                .max(COMPLEX_CURVE_CHORD_ERROR_M);
+        }
     }
     /// Повышает `chord_error_m` для дуги с учётом масштаба `mat` и капа сегментов `ifc-lite`.
     fn bump_arc_chord(&mut self, r: f64, sw: f64, max_full: u32, cap: u32, mat: &DMat4) {
         let err = self.eval_arc_chord(r, sw, max_full, cap, mat);
-        self.out.chord_error_m = self.out.chord_error_m.max(err);
+        self.record_chord(err, 0.0);
     }
     /// Добавляет валидированную часть Tier A с мировым `Aabb3` и лимитом числа частей.
     fn push_part(&mut self, prim: Prim, world_pose: DPose3) -> Option<()> {
@@ -359,25 +379,32 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
     /// Анализирует `IfcExtrudedAreaSolid`: круг -> `Cylinder`, прям. -> `Cuboid`, дуги -> `RawBrepStep`.
     fn walk_extrusion(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
         use AnalyticStatus::Complete;
-        let (scale, mut has_arc, mut prof_err) = (self.router.unit_scale(), false, 0.0_f64);
+        let (scale, mut has_arc, mut prof_err, mut prof_ovf) =
+            (self.router.unit_scale(), false, 0.0_f64, false);
         let ext = extract_analytic_extrusion(item, self.decoder);
         if let Some(p) = ext.profile.as_ref().filter(|p| p.status == Complete) {
             let is_circle = self.is_t(ext.swept_area_id, &IfcType::IfcCircleProfileDef);
             let (cp, ap) = ((CIRCLE_SEGS, CIRCLE_SEGS), (ARC_SEGS, ARC_CAP));
-            let arcs = p.loops.iter().flat_map(|lp| &lp.segments);
-            for a in arcs.filter_map(as_arc) {
+            for a in p.loops.iter().flat_map(|l| &l.segments).filter_map(as_arc) {
                 has_arc = true;
-                let full = is_circle && a.5.abs() >= TAU - 1e-4;
-                let (mf, cap) = if full { cp } else { ap };
-                prof_err = prof_err.max(self.eval_arc_chord(a.3 * scale, a.5, mf, cap, mat));
+                let (mf, cap) = if is_circle && a.5.abs() >= TAU - 1e-4 {
+                    cp
+                } else {
+                    ap
+                };
+                let e = self.eval_arc_chord(a.3 * scale, a.5, mf, cap, mat);
+                prof_ovf |= e.is_none();
+                prof_err = prof_err.max(e.unwrap_or(0.0));
             }
             if ext.status != Complete && (has_arc || p.loops.is_empty()) {
                 prof_err = prof_err.max(COMPLEX_CURVE_CHORD_ERROR_M);
             }
-        } else if let Some((rad, max_segs)) =
+        } else if let Some((rad, ms)) =
             fallback_radius(self.decoder, self.ctx.spans, ext.swept_area_id)
         {
-            prof_err = prof_err.max(self.eval_arc_chord(rad * scale, TAU, max_segs, max_segs, mat));
+            let e = self.eval_arc_chord(rad * scale, TAU, ms, ms, mat);
+            prof_ovf |= e.is_none();
+            prof_err = prof_err.max(e.unwrap_or(0.0));
         } else {
             self.capture_brep();
             prof_err = prof_err.max(COMPLEX_CURVE_CHORD_ERROR_M);
@@ -385,19 +412,17 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         let Some((depth, axis)) =
             extrusion_depth_and_axis(item, &ext, self.decoder, self.ctx.spans)
         else {
-            self.out.chord_error_m = self.out.chord_error_m.max(prof_err);
+            self.record_chord((!prof_ovf).then_some(prof_err), prof_err);
             self.capture_brep();
             return None;
         };
         let (h, az, tilt) = (depth * scale, axis[2].abs(), axis[0].hypot(axis[1]));
-        // `ifc-lite 41.1` выпрямляет экструзии с `|ax|,|ay| < 1e-3`: складываем сагитту и сдвиг верха.
-        let tilt_err = extrusion_tilt_chord_error(h, axis, mat, COMPLEX_CURVE_CHORD_ERROR_M);
-        let sum = prof_err + tilt_err;
-        self.out.chord_error_m = self.out.chord_error_m.max(if sum.is_finite() {
-            sum
-        } else {
-            COMPLEX_CURVE_CHORD_ERROR_M
-        });
+        // `ifc-lite 41.1` выпрямляет экструзии с `|ax|,|ay| <= 1e-3`: складываем сагитту и сдвиг.
+        let tilt_err = extrusion_tilt_chord_error(h, axis, mat);
+        let sum = (!prof_ovf)
+            .then(|| tilt_err.map(|t| prof_err + t))
+            .flatten();
+        self.record_chord(sum, prof_err.max(tilt_err.unwrap_or(0.0)));
         let prof = ext.profile.as_ref()?;
         let tr = |r: Option<[f64; 16]>| {
             let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
@@ -408,12 +433,8 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         let rot3 = rigid_rot(&total)?;
         let ok = ext.status == Complete && prof.status == Complete && prof.loops.len() == 1;
         // Проверяем поперечную компоненту `sin θ = hypot(ax, ay)` и линейный уход верха `<= 0.001 мм`.
-        (ok && h > 0.0
-            && h.is_finite()
-            && (az - 1.0).abs() <= 1e-6
-            && tilt <= 1e-9
-            && tilt * h <= 1e-6)
-            .then_some(())?;
+        let aligned = h > 0.0 && h.is_finite() && (az - 1.0).abs() <= 1e-6 && tilt <= 1e-9;
+        (ok && aligned && tilt * h <= 1e-6).then_some(())?;
         let (sign, segs) = (axis[2].signum(), &prof.loops[0].segments);
         let Some(a) = segs.first().filter(|_| segs.len() == 1).and_then(as_arc) else {
             let (prim, pose) = rect_cuboid(segs, (scale, h, sign), &total, &rot3)?;
@@ -421,12 +442,8 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         };
         let (swa, nz, r_m, n_tilt) = (a.5.abs(), a.1[2].abs(), a.3 * scale, a.1[0].hypot(a.1[1]));
         let ok_r = a.3 > 0.0 && r_m > 0.0 && r_m.is_finite() && a.5.is_finite();
-        (ok_r
-            && (swa - TAU).abs() <= 1e-4
-            && (nz - 1.0).abs() <= 1e-6
-            && n_tilt <= 1e-7
-            && n_tilt * r_m <= 1e-6)
-            .then_some(())?;
+        let ok_n = (swa - TAU).abs() <= 1e-4 && (nz - 1.0).abs() <= 1e-6 && n_tilt <= 1e-7;
+        (ok_r && ok_n && n_tilt * r_m <= 1e-6).then_some(())?;
         let (c_loc, q0) = (DVec3::from_array(a.0) * scale, DQuat::from_mat3(&rot3));
         let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * h));
         let cq = (q0 * DQuat::from_rotation_arc(DVec3::Y, DVec3::Z)).normalize();
@@ -454,8 +471,7 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
                 let v = arc_chord_error(or, a.5, n_dir, ARC_CAP) + circle_chord_error(tr, n_tube);
                 (ok && v.is_finite()).then_some(v)
             });
-            let err = e.unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M);
-            self.out.chord_error_m = self.out.chord_error_m.max(err);
+            self.record_chord(e, 0.0);
         }
         if disk.status != AnalyticStatus::Complete {
             self.capture_brep();
@@ -464,22 +480,10 @@ impl<L: StepSpanLookup + ?Sized> AnalyticWalker<'_, '_, L> {
         let single = disk.inner_radius.is_none() && disk.segments.len() == 1;
         let (rot3, seg) = (rigid_rot(mat)?, single.then(|| disk.segments.first())??);
         if let Some(a) = as_arc(seg) {
-            let dir_r = a.3 * scale;
-            let ok = self.can_refine() && dir_r > r_m && dir_r.is_finite() && r_m > 0.0;
-            (ok && a.4.is_finite() && a.5.is_finite() && a.5.abs() > 1e-6).then_some(())?;
-            let (ez, v3) = (DVec3::from_array(a.1).try_normalize()?, DVec3::from_array);
-            let ey = ez.cross(v3(a.2)).try_normalize()?;
-            let ex = ey.cross(ez).try_normalize()?;
-            let rot = DQuat::from_mat3(&(rot3 * DMat3::from_cols(ex, ey, ez))).normalize();
-            let wp = DPose3::from_parts(mat.transform_point3(v3(a.0) * scale), rot);
-            is_valid_pose(&wp).then_some(())?;
-            self.out.refine_source = Some(Refine::SweptArc {
-                directrix_radius_m: dir_r,
-                tube_radius_m: r_m,
-                start_angle: a.4,
-                sweep_angle: a.5,
-                world_pose: wp,
-            });
+            self.out.refine_source = self
+                .can_refine()
+                .then(|| build_swept_arc_refine(a, scale, r_m, mat, rot3))
+                .flatten();
             return None;
         }
         let (&Seg::Line { start, end }, true) = (seg, self.can_tier_a) else {
