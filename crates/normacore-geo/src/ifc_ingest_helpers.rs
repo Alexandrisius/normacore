@@ -1,22 +1,23 @@
 //! Вспомогательные функции конвертации `ifc_lite_geometry::Mesh` в `f64`, пост-прохода
 //! `IfcRelAggregates` снизу вверх и извлечения торцов инженерных сетей для `ifc_ingest`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
-use glamx::DPose3;
-use ifc_lite_core::{DecodedEntity, EntityDecoder, IfcType};
-use ifc_lite_geometry::{AnalyticCurveSegment as Seg, GeometryRouter, Mesh};
-use normacore_core::{EntityId, GeometryQuality};
-
 use crate::blas_store::BlasStore;
 use crate::gwn::extract_component_samples;
 use crate::ifc_relations::IfcRelationsIndex;
 use crate::ingest_types::{IngestDiagnostics, PortEndpoint, StoreyInfo};
 use crate::model::{AnalyticRefineSource, TlasEntry, TlasPart, TlasPartKind};
 use crate::primitives::{Aabb3, AnalyticPrimitive as Prim};
-use crate::types::{GeoElementKind, GeoError, MAX_STOREYS, StoreyId, SystemId, is_valid_pose};
+use crate::types::{
+    GeoElementKind, GeoError, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_STOREYS, StoreyId, SystemId,
+    is_valid_pose,
+};
+use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
+use glamx::DPose3;
+use ifc_lite_core::{DecodedEntity, EntityDecoder, EntityIndex, IfcType};
+use ifc_lite_geometry::{AnalyticCurveSegment as Seg, GeometryRouter, Mesh};
+use normacore_core::{EntityId, GeometryQuality};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Разрешает опорную позу `DPose3` элемента в системе федерации (`f64`, без масштаба).
 pub(crate) fn resolve_entity_pose(
@@ -25,14 +26,14 @@ pub(crate) fn resolve_entity_pose(
     decoder: &mut EntityDecoder,
     rtc: DVec3,
 ) -> DPose3 {
-    let Ok(cols) = router.resolve_scaled_placement_strict(entity, decoder) else {
+    let Ok(c) = router.resolve_scaled_placement_strict(entity, decoder) else {
         return DPose3::IDENTITY;
     };
-    let trans = DVec3::new(cols[12] - rtc.x, cols[13] - rtc.y, cols[14] - rtc.z);
+    let trans = DVec3::new(c[12] - rtc.x, c[13] - rtc.y, c[14] - rtc.z);
     if !trans.is_finite() {
         return DPose3::IDENTITY;
     }
-    let rot_m = DMat3::from_mat4(DMat4::from_cols_array(&cols));
+    let rot_m = DMat3::from_mat4(DMat4::from_cols_array(&c));
     if is_proper_orthonormal(&rot_m) {
         let pose = DPose3::from_parts(trans, DQuat::from_mat3(&rot_m).normalize());
         if is_valid_pose(&pose) {
@@ -41,7 +42,6 @@ pub(crate) fn resolve_entity_pose(
     }
     DPose3::from_translation(trans)
 }
-
 /// Конвертирует `ifc_lite_geometry::Mesh` в `f64`, кладёт в `BlasStore` и возвращает `TlasPart`.
 pub(crate) fn ingest_mesh_to_part(
     mesh: &Mesh,
@@ -49,19 +49,25 @@ pub(crate) fn ingest_mesh_to_part(
     chord_error_m: f64,
     blas_store: &mut BlasStore,
 ) -> Result<TlasPart, GeoError> {
+    use GeoError as E;
     if !mesh.positions.len().is_multiple_of(3) || !mesh.indices.len().is_multiple_of(3) {
-        return Err(GeoError::InvalidGeometry("невыровненные буферы Mesh"));
+        return Err(E::InvalidGeometry("невыровненные буферы Mesh"));
     }
-    let raw_origin = DVec3::from_array(mesh.origin);
-    let origin_fed = if mesh.rtc_applied {
-        raw_origin
-    } else {
-        raw_origin - rtc
-    };
+    // Ранняя проверка бюджета памяти ДО аллокаций вершин и треугольников (анти-OOM).
+    let (n_v, n_i) = (mesh.positions.len() / 3, mesh.indices.len() / 3);
+    let est_bytes = n_v
+        .saturating_mul(24)
+        .saturating_add(n_i.saturating_mul(12));
+    if est_bytes > MAX_BLAS_UNCOMPRESSED_BYTES {
+        return Err(E::BudgetExceeded(
+            "размер меша превышает MAX_BLAS_UNCOMPRESSED_BYTES",
+        ));
+    }
+    let raw = DVec3::from_array(mesh.origin);
+    let origin_fed = if mesh.rtc_applied { raw } else { raw - rtc };
     if !origin_fed.is_finite() {
-        return Err(GeoError::InvalidGeometry("неконечный origin Mesh"));
+        return Err(E::InvalidGeometry("неконечный origin Mesh"));
     }
-
     // При чистой собственной изометрии `local_to_world` вынимаем канонический локальный меш
     // для дедупликации повёрнутых экземпляров, если база не далека от `origin_fed`.
     let canonical_pose = mesh
@@ -70,18 +76,17 @@ pub(crate) fn ingest_mesh_to_part(
         .filter(|pose| (pose.translation - origin_fed).length() <= 10_000.0);
     let (mut min_w, mut max_w) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     let world_pose = canonical_pose.unwrap_or_else(|| DPose3::from_translation(origin_fed));
-    let mut vertices = Vec::with_capacity(mesh.positions.len() / 3);
+    let mut vertices = Vec::with_capacity(n_v);
     for &[px, py, pz] in mesh.positions.as_chunks::<3>().0 {
         let delta = DVec3::new(f64::from(px), f64::from(py), f64::from(pz));
         let p_fed = origin_fed + delta;
         let local = canonical_pose.map_or(delta, |pose| pose.inverse_transform_point(p_fed));
         if !p_fed.is_finite() || !local.is_finite() {
-            return Err(GeoError::InvalidGeometry("неконечная вершина Mesh"));
+            return Err(E::InvalidGeometry("неконечная вершина Mesh"));
         }
         (min_w, max_w) = (min_w.min(p_fed), max_w.max(p_fed));
         vertices.push(local);
     }
-
     let tris: Vec<[u32; 3]> = mesh
         .indices
         .as_chunks::<3>()
@@ -91,46 +96,38 @@ pub(crate) fn ingest_mesh_to_part(
         .filter(|&[i0, i1, i2]| i0 != i1 && i1 != i2 && i2 != i0)
         .collect();
     if tris.is_empty() {
-        return Err(GeoError::InvalidGeometry(
-            "вырожденный меш без треугольников",
-        ));
+        return Err(E::InvalidGeometry("вырожденный меш без треугольников"));
     }
     let samples = extract_component_samples(&vertices, &tris)?;
     let blas_id = blas_store.insert_mesh(&vertices, &tris, chord_error_m, &samples)?;
+    let kind = TlasPartKind::Mesh {
+        blas_id,
+        chord_error_m,
+    };
     let world_aabb = Aabb3::try_new(min_w, max_w)?;
     Ok(TlasPart {
-        kind: TlasPartKind::Mesh {
-            blas_id,
-            chord_error_m,
-        },
+        kind,
         world_pose,
         world_aabb,
     })
 }
-
 /// Вычисляет наибольшую диагональ локального AABB среди непустых мешей продукта (`f64`).
 pub(crate) fn max_mesh_local_diag(meshes: &[Mesh]) -> f64 {
-    meshes
-        .iter()
-        .filter(|m| !m.positions.is_empty() && !m.indices.is_empty())
-        .fold(0.0_f64, |acc, m| {
-            let (mut min_p, mut max_p) =
-                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
-            for &[x, y, z] in m.positions.as_chunks::<3>().0 {
-                let p = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
-                (min_p, max_p) = (min_p.min(p), max_p.max(p));
-            }
-            let d = (max_p - min_p).length();
-            if d.is_finite() { acc.max(d) } else { acc }
-        })
+    let non_empty = |m: &&Mesh| !m.positions.is_empty() && !m.indices.is_empty();
+    meshes.iter().filter(non_empty).fold(0.0_f64, |acc, m| {
+        let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+        for &[x, y, z] in m.positions.as_chunks::<3>().0 {
+            let p = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+            (lo, hi) = (lo.min(p), hi.max(p));
+        }
+        let d = (hi - lo).length();
+        if d.is_finite() { acc.max(d) } else { acc }
+    })
 }
-
 /// Разбирает row-major матрицу `[f64; 16]` (`Mesh::local_to_world`) в жёсткую позу с вычетом `rtc`.
 fn row_major_to_rigid_pose(rm: &[f64; 16], rtc: DVec3) -> Option<DPose3> {
     let ok = rm.iter().all(|v| v.is_finite())
-        && rm[12].abs() <= 1e-6
-        && rm[13].abs() <= 1e-6
-        && rm[14].abs() <= 1e-6
+        && rm[12..15].iter().all(|v| v.abs() <= 1e-6)
         && (rm[15] - 1.0).abs() <= 1e-6;
     let rot_m = DMat3::from_mat4(DMat4::from_cols_array(rm).transpose());
     if !ok || !is_proper_orthonormal(&rot_m) {
@@ -140,14 +137,12 @@ fn row_major_to_rigid_pose(rm: &[f64; 16], rtc: DVec3) -> Option<DPose3> {
     let pose = DPose3::from_parts(trans, DQuat::from_mat3(&rot_m).normalize());
     is_valid_pose(&pose).then_some(pose)
 }
-
 /// Проверяет, что `3×3` матрица является собственной ортонормированной (`R^T R ≈ I, det ≈ +1`).
 fn is_proper_orthonormal(m: &DMat3) -> bool {
     let g = m.transpose() * *m - DMat3::IDENTITY;
     let err = g.x_axis.abs().max(g.y_axis.abs()).max(g.z_axis.abs());
     err.max_element() <= 1e-5 && (m.determinant() - 1.0).abs() <= 1e-4
 }
-
 /// Изменяемое состояние записей, частей и диагностик шарда на пост-проходе агрегатов.
 pub(crate) struct AggregateResolveState<'a> {
     /// Записи `TLAS` всех проиндексированных элементов шарда.
@@ -163,240 +158,249 @@ pub(crate) struct AggregateResolveState<'a> {
     /// Предельное суммарное число частей `TlasPart` в шарде.
     pub(crate) max_shard_parts: usize,
 }
-
 /// Проверяет, несёт ли неиндексированный потомок `IfcRelAggregates` геометрию подтипа `IfcProduct`.
-fn unindexed_child_has_geometry(
-    child_step: u32,
-    relations: &IfcRelationsIndex,
-    decoder: &mut EntityDecoder,
-) -> bool {
-    let Some(&(start, end)) = relations.entity_spans.get(&child_step) else {
-        return true;
-    };
-    match decoder.decode_at_uncached(start, end) {
-        Ok(ent) => ent.ifc_type.is_subtype_of(IfcType::IfcProduct) && ent.get_ref(6).is_some(),
-        Err(_) => true,
-    }
+fn unindexed_child_has_geometry(step: u32, spans: &EntityIndex, dec: &mut EntityDecoder) -> bool {
+    spans.get(&step).is_none_or(|&(s, e)| {
+        dec.decode_at_uncached(s, e).map_or(true, |ent| {
+            ent.ifc_type.is_subtype_of(IfcType::IfcProduct) && ent.get_ref(6).is_some()
+        })
+    })
 }
-
 /// Пост-проход `IfcRelAggregates` снизу вверх: поднимает части, `refine_sources` и статус `Failed`.
 /// Пропускает родителей с собственными частями или явным сбоем `Representation` (`own_rep_failed`);
 /// при `any_failed` обновляет `aabb`/этаж, но оставляет `part_count = 0` без копирования частей.
 pub(crate) fn resolve_aggregates_bottom_up(
     relations: &IfcRelationsIndex,
-    step_to_entry_idx: &HashMap<u32, usize>,
+    spans: &EntityIndex,
+    s2i: &HashMap<u32, usize>,
     sorted_storeys: &[(f64, StoreyId)],
     decoder: &mut EntityDecoder,
-    state: &mut AggregateResolveState<'_>,
+    st: &mut AggregateResolveState<'_>,
 ) -> Result<(), GeoError> {
+    use GeometryQuality as Q;
     let ovf = |_| GeoError::BudgetExceeded("переполнение пула частей агрегата");
+    let add_box = |acc: Option<Aabb3>, b: Aabb3| Some(acc.map_or(b, |a| a.union(&b)));
     // Отслеживаем узлы с валидным `aabb` (в т.ч. `Failed` с `part_count = 0`) для подъёма выше.
-    let mut has_resolved_aabb = vec![false; state.entries.len()];
-    for &parent_step in &relations.aggregate_parents_bottom_up {
-        let Some(&p_idx) = step_to_entry_idx.get(&parent_step) else {
+    let mut has_aabb = vec![false; st.entries.len()];
+    for &p_step in &relations.aggregate_parents_bottom_up {
+        let Some(&p_idx) = s2i.get(&p_step) else {
             continue;
         };
-        if state.entries[p_idx].part_count > 0 || state.own_rep_failed[p_idx] {
+        if st.entries[p_idx].part_count > 0 || st.own_rep_failed[p_idx] {
             continue;
         }
-        let Some(children) = relations.aggregates.get(&parent_step) else {
-            state.entries[p_idx].quality = GeometryQuality::Failed;
+        let Some(children) = relations.aggregates.get(&p_step) else {
+            st.entries[p_idx].quality = Q::Failed;
             continue;
         };
         let (mut any_failed, mut any_approx, mut total_parts) = (false, false, 0usize);
-        let mut combined_aabb: Option<Aabb3> = None;
-        for &child_step in children {
-            let Some(&c_idx) = step_to_entry_idx.get(&child_step) else {
-                any_failed |= unindexed_child_has_geometry(child_step, relations, decoder);
+        let mut combined: Option<Aabb3> = None;
+        for &ch_step in children {
+            let Some(&c_idx) = s2i.get(&ch_step) else {
+                any_failed |= unindexed_child_has_geometry(ch_step, spans, decoder);
                 continue;
             };
-            let c = state.entries[c_idx];
-            any_failed |= c.quality == GeometryQuality::Failed;
-            any_approx |= c.quality == GeometryQuality::Approximate;
+            let c = st.entries[c_idx];
+            any_failed |= c.quality == Q::Failed;
+            any_approx |= c.quality == Q::Approximate;
             total_parts = total_parts.saturating_add(usize::from(c.part_count));
             if c.part_count > 0 {
                 let s = usize::try_from(c.part_offset).map_err(ovf)?;
-                let end = s.saturating_add(usize::from(c.part_count));
-                for p in state.parts.get(s..end).into_iter().flatten() {
-                    combined_aabb =
-                        Some(combined_aabb.map_or(p.world_aabb, |a| a.union(&p.world_aabb)));
+                let rng = s..s.saturating_add(usize::from(c.part_count));
+                for p in st.parts.get(rng).into_iter().flatten() {
+                    combined = add_box(combined, p.world_aabb);
                 }
-            } else if has_resolved_aabb[c_idx] {
-                combined_aabb = Some(combined_aabb.map_or(c.aabb, |a| a.union(&c.aabb)));
+            } else if has_aabb[c_idx] {
+                combined = add_box(combined, c.aabb);
             }
         }
-        if let Some(box_union) = combined_aabb {
-            has_resolved_aabb[p_idx] = true;
-            let e = &mut state.entries[p_idx];
-            e.aabb = box_union;
-            if !relations.storey_of_product.contains_key(&parent_step) {
-                e.storey = storey_for_z_slice(sorted_storeys, box_union.center().z);
+        if let Some(u) = combined {
+            has_aabb[p_idx] = true;
+            let e = &mut st.entries[p_idx];
+            e.aabb = u;
+            if !relations.storey_of_product.contains_key(&p_step) {
+                e.storey = storey_for_z_slice(sorted_storeys, u.center().z);
             }
         }
-        let diag = &mut state.diagnostics.aggregates_resolved;
+        let diag = &mut st.diagnostics.aggregates_resolved;
         if any_failed || total_parts == 0 {
-            let e = &mut state.entries[p_idx];
-            (e.quality, e.part_count) = (GeometryQuality::Failed, 0);
+            let e = &mut st.entries[p_idx];
+            (e.quality, e.part_count) = (Q::Failed, 0);
             *diag = diag.saturating_add(usize::from(any_failed));
             continue;
         }
         let new_count = u16::try_from(total_parts).map_err(ovf)?;
-        let cap = state.parts.len().checked_add(total_parts);
-        if cap.is_none_or(|n| n > state.max_shard_parts) {
+        let next_len = st.parts.len().checked_add(total_parts);
+        if next_len.is_none_or(|n| n > st.max_shard_parts) {
             return Err(GeoError::BudgetExceeded("превышен лимит max_shard_parts"));
         }
-        let new_offset = u32::try_from(state.parts.len()).map_err(ovf)?;
-        state.parts.reserve(total_parts);
+        let new_offset = u32::try_from(st.parts.len()).map_err(ovf)?;
+        st.parts.reserve(total_parts);
         let mut copied = 0u16;
-        for &c_idx in children.iter().filter_map(|id| step_to_entry_idx.get(id)) {
-            let c = state.entries[c_idx];
+        for &c_idx in children.iter().filter_map(|id| s2i.get(id)) {
+            let c = st.entries[c_idx];
             let s = usize::try_from(c.part_offset).map_err(ovf)?;
             for local in 0..c.part_count {
-                let Some(&part) = state.parts.get(s.saturating_add(usize::from(local))) else {
+                let Some(&part) = st.parts.get(s.saturating_add(usize::from(local))) else {
                     continue;
                 };
-                let dst = u32::try_from(state.parts.len()).map_err(ovf)?;
+                let dst = u32::try_from(st.parts.len()).map_err(ovf)?;
                 let key = c.part_offset.saturating_add(u32::from(local));
-                let refine = state.refine_sources.get(&key).cloned();
-                state.parts.push(part);
-                if let Some(src) = refine {
-                    state.refine_sources.insert(dst, src);
+                st.parts.push(part);
+                if let Some(src) = st.refine_sources.get(&key).cloned() {
+                    st.refine_sources.insert(dst, src);
                 }
                 copied = copied.saturating_add(1);
             }
         }
-        let e = &mut state.entries[p_idx];
+        let e = &mut st.entries[p_idx];
         (e.part_offset, e.part_count) = (new_offset, copied.min(new_count));
-        e.quality = if any_approx {
-            GeometryQuality::Approximate
-        } else {
-            GeometryQuality::Exact
-        };
+        e.quality = if any_approx { Q::Approximate } else { Q::Exact };
         *diag = diag.saturating_add(1);
     }
     Ok(())
 }
-
-/// Выбирает наибольшую координатную полуось вектора `half` и её величину.
-fn dominant_axis(half: DVec3) -> (DVec3, f64) {
-    if half.x >= half.y && half.x >= half.z {
-        (DVec3::X, half.x)
-    } else if half.y >= half.z {
-        (DVec3::Y, half.y)
-    } else {
-        (DVec3::Z, half.z)
+/// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`.
+pub(crate) fn build_transitive_aggregate_pairs(
+    agg: &HashMap<u32, Vec<u32>>,
+    s2e: &HashMap<u32, EntityId>,
+) -> Vec<(EntityId, EntityId)> {
+    let mut ps: Vec<u32> = agg.keys().copied().collect();
+    ps.retain(|id| s2e.contains_key(id));
+    ps.sort_unstable();
+    let (mut out, mut stack) = (Vec::new(), Vec::new());
+    for anc in ps {
+        let Some(&anc_eid) = s2e.get(&anc) else {
+            continue;
+        };
+        stack.extend(agg.get(&anc).into_iter().flatten().rev().copied());
+        while let Some(desc) = stack.pop() {
+            if let Some(&desc_eid) = s2e.get(&desc) {
+                out.push((anc_eid, desc_eid));
+            }
+            stack.extend(agg.get(&desc).into_iter().flatten().rev().copied());
+        }
     }
+    out
 }
-
+/// Выбирает наибольшую координатную полуось вектора `h` и её величину.
+fn dominant_axis(h: DVec3) -> (DVec3, f64) {
+    let a = if h.x >= h.y {
+        (DVec3::X, h.x)
+    } else {
+        (DVec3::Y, h.y)
+    };
+    if a.1 >= h.z { a } else { (DVec3::Z, h.z) }
+}
 /// Записывает пару торцов `PortEndpoint` вдоль оси `ax` на расстоянии `half` для линейной трассы.
 fn push_endpoints(
-    id: EntityId,
+    entity_id: EntityId,
     kind: GeoElementKind,
-    sys: Option<SystemId>,
+    system_id: Option<SystemId>,
     geom: (DVec3, DVec3, f64),
     out: &mut Vec<PortEndpoint>,
 ) {
     use GeoElementKind as K;
-    let linear = matches!(kind, K::Pipe | K::Duct | K::CableTray);
     let (c, ax, half) = geom;
-    if !linear || sys.is_none() || half <= 1e-6 {
+    if !matches!(kind, K::Pipe | K::Duct | K::CableTray) || system_id.is_none() || half <= 1e-6 {
         return;
     }
     for s in [-1.0, 1.0] {
+        let (position, axis) = (c + ax * (s * half), Some(ax * s));
         out.push(PortEndpoint {
-            entity_id: id,
-            position: c + ax * (s * half),
-            axis: Some(ax * s),
-            system_id: sys,
+            entity_id,
+            position,
+            axis,
+            system_id,
         });
     }
 }
-
 /// Извлекает пару торцов `PortEndpoint` из `Cylinder` или `Cuboid` Tier A для линейного элемента.
 pub(crate) fn maybe_push_tier_a_endpoints(
-    entity_id: EntityId,
+    id: EntityId,
     kind: GeoElementKind,
-    system_id: Option<SystemId>,
+    sys: Option<SystemId>,
     part: &TlasPart,
     out: &mut Vec<PortEndpoint>,
 ) {
-    let TlasPartKind::Analytic(p) = part.kind else {
-        return;
-    };
-    let Some((local_ax, half)) = p
-        .as_cylinder()
-        .map(|(h, _)| (DVec3::Y, h))
-        .or_else(|| p.as_cuboid().map(dominant_axis))
-    else {
-        return;
-    };
-    let ax = (part.world_pose.rotation * local_ax).normalize_or_zero();
-    let pos = part.world_pose.translation;
-    push_endpoints(entity_id, kind, system_id, (pos, ax, half), out);
+    if let TlasPartKind::Analytic(p) = part.kind
+        && let Some((la, h)) = p
+            .as_cylinder()
+            .map(|(h, _)| (DVec3::Y, h))
+            .or_else(|| p.as_cuboid().map(dominant_axis))
+    {
+        let ax = (part.world_pose.rotation * la).normalize_or_zero();
+        push_endpoints(id, kind, sys, (part.world_pose.translation, ax, h), out);
+    }
 }
-
 /// Извлекает пару крайних торцов `PortEndpoint` по длинной оси `Aabb3` для инженерной трассы Tier B.
 pub(crate) fn maybe_push_tier_b_endpoints(
-    entity_id: EntityId,
+    id: EntityId,
     kind: GeoElementKind,
-    system_id: Option<SystemId>,
+    sys: Option<SystemId>,
     aabb: &Aabb3,
     out: &mut Vec<PortEndpoint>,
 ) {
     let (ax, half) = dominant_axis(aabb.extents() * 0.5);
-    push_endpoints(entity_id, kind, system_id, (aabb.center(), ax, half), out);
+    push_endpoints(id, kind, sys, (aabb.center(), ax, half), out);
 }
-
 /// Карты соответствия `step_id -> EntityId` и `step_id -> индекс записи`.
 pub(crate) type EntityIndexMaps = (HashMap<u32, EntityId>, HashMap<u32, usize>);
-
 /// Выделяет сквозные `EntityId` и индексы записей шарда без мутации `ModelFederation`.
 pub(crate) fn allocate_entity_maps(
     product_ids: &[(u32, GeoElementKind)],
     entity_offset: u32,
 ) -> Result<EntityIndexMaps, GeoError> {
-    let n = product_ids.len();
-    let (mut to_entity, mut to_idx) = (HashMap::with_capacity(n), HashMap::with_capacity(n));
+    let (n, ovf) = (product_ids.len(), GeoError::BudgetExceeded);
+    let (mut to_e, mut to_i) = (HashMap::with_capacity(n), HashMap::with_capacity(n));
     for (idx, &(step_id, _)) in product_ids.iter().enumerate() {
-        let local = u32::try_from(idx).map_err(|_| GeoError::BudgetExceeded("индекс > u32"))?;
-        let eid = entity_offset
-            .checked_add(local)
-            .ok_or(GeoError::BudgetExceeded("EntityId"))?;
-        to_entity.insert(step_id, EntityId(eid));
-        to_idx.insert(step_id, idx);
+        let local = u32::try_from(idx).map_err(|_| ovf("индекс > u32"))?;
+        let eid = entity_offset.checked_add(local).ok_or(ovf("EntityId"))?;
+        to_e.insert(step_id, EntityId(eid));
+        to_i.insert(step_id, idx);
     }
-    Ok((to_entity, to_idx))
+    Ok((to_e, to_i))
 }
-
-/// Строит локальную таблицу этажей шарда и карту `storey_step_id -> StoreyId`.
+/// Строит локальную таблицу этажей шарда и карту `storey_step_id -> StoreyId` (Fail-Closed).
 pub(crate) fn build_shard_storeys(
     relations: &IfcRelationsIndex,
+    spans: &EntityIndex,
     decoder: &mut EntityDecoder,
     router: &GeometryRouter,
     unit_scale: f64,
     rtc: DVec3,
 ) -> Result<(Vec<StoreyInfo>, HashMap<u32, StoreyId>), GeoError> {
+    use GeoError as E;
     let n = relations.storeys.len();
     if n > MAX_STOREYS {
-        return Err(GeoError::BudgetExceeded("число этажей > MAX_STOREYS"));
+        return Err(E::BudgetExceeded("число этажей > MAX_STOREYS"));
     }
+    let bad = || E::InvalidGeometry("невалидное размещение IfcBuildingStorey");
     let (mut out, mut map) = (Vec::with_capacity(n), HashMap::with_capacity(n));
     for (idx, (step_id, name, raw_elev)) in relations.storeys.iter().enumerate() {
-        // Разрешаем `ObjectPlacement` (`#5`), только если он задан (иначе берём `Elevation * unit_scale`).
-        let elev_m = relations
-            .entity_spans
-            .get(step_id)
-            .and_then(|&(s, e)| decoder.decode_at_uncached(s, e).ok())
-            .filter(|ent| ent.get_ref(5).is_some())
-            .and_then(|ent| router.resolve_scaled_placement_strict(&ent, decoder).ok())
-            .map(|cols| cols[14] - rtc.z)
-            .filter(|z| z.is_finite())
-            .unwrap_or_else(|| raw_elev * unit_scale - rtc.z);
-        if !elev_m.is_finite() {
-            return Err(GeoError::InvalidGeometry("неконечная отметка этажа IFC"));
+        let _ = decoder.take_refused_record_ids();
+        let &(s, e) = spans.get(step_id).ok_or_else(bad)?;
+        let ent = decoder.decode_at_uncached(s, e).map_err(|_| bad())?;
+        // При явном `ObjectPlacement` (`#5`) Fail-Closed запрещает тихий откат к `Elevation`.
+        let has_pl = ent.get_ref(5).is_some();
+        let elevation_m = if has_pl {
+            let cols = router
+                .resolve_scaled_placement_strict(&ent, decoder)
+                .map_err(|_| bad())?;
+            cols[14] - rtc.z
+        } else {
+            raw_elev * unit_scale - rtc.z
+        };
+        if !elevation_m.is_finite() || !decoder.take_refused_record_ids().is_empty() {
+            let e = if has_pl {
+                bad()
+            } else {
+                E::InvalidGeometry("неконечная отметка этажа IFC")
+            };
+            return Err(e);
         }
-        let id = StoreyId(i32::try_from(idx).map_err(|_| GeoError::BudgetExceeded("StoreyId"))?);
-        let (name, elevation_m) = (name.clone(), elev_m);
+        let id = StoreyId(i32::try_from(idx).map_err(|_| E::BudgetExceeded("StoreyId"))?);
+        let name = name.clone();
         out.push(StoreyInfo {
             id,
             name,
@@ -406,45 +410,37 @@ pub(crate) fn build_shard_storeys(
     }
     Ok((out, map))
 }
-
 /// Объединяет мировые `Aabb3` частей элемента или возвращает точечный `Aabb3` при пустом срезе.
-pub(crate) fn union_parts_aabb(parts: &[TlasPart], fallback_pt: DVec3) -> Result<Aabb3, GeoError> {
-    let Some(first) = parts.first() else {
-        return Aabb3::try_new(fallback_pt, fallback_pt);
+pub(crate) fn union_parts_aabb(parts: &[TlasPart], fallback: DVec3) -> Result<Aabb3, GeoError> {
+    let Some((first, rest)) = parts.split_first() else {
+        return Aabb3::try_new(fallback, fallback);
     };
-    Ok(parts[1..]
+    Ok(rest
         .iter()
-        .fold(first.world_aabb, |acc, part| acc.union(&part.world_aabb)))
+        .fold(first.world_aabb, |a, p| a.union(&p.world_aabb)))
 }
-
-/// Переводит пары `STEP`-идентификаторов в пары сквозных `EntityId` федерации.
-pub(crate) fn map_step_pairs(
-    raw: &[(u32, u32)],
-    step_to_entity: &HashMap<u32, EntityId>,
-) -> Vec<(EntityId, EntityId)> {
-    raw.iter()
-        .filter_map(|&(a, b)| Some((*step_to_entity.get(&a)?, *step_to_entity.get(&b)?)))
-        .collect()
-}
-
 /// Определяет `StoreyId` по координате `z` на отсортированном срезе `(elevation_m, StoreyId)`.
-pub(crate) fn storey_for_z_slice(sorted_storeys: &[(f64, StoreyId)], z: f64) -> StoreyId {
-    if sorted_storeys.is_empty() || !z.is_finite() {
+pub(crate) fn storey_for_z_slice(sorted: &[(f64, StoreyId)], z: f64) -> StoreyId {
+    if sorted.is_empty() || !z.is_finite() {
         return StoreyId(0);
     }
-    let idx = sorted_storeys
-        .partition_point(|&(elev, _)| elev <= z)
-        .saturating_sub(1);
-    sorted_storeys[idx].1
+    sorted[sorted.partition_point(|&(e, _)| e <= z).saturating_sub(1)].1
 }
-
-/// Вычисляет верхнюю оценку растяжения линейной `3×3` части матрицы `m` (`>= 1.0`).
+/// Вычисляет верхнюю оценку растяжения линейной `3×3` части матрицы `m` (`>= 1.0`, норма Фробениуса при сдвиге).
 pub(crate) fn linear_scale(m: &DMat4) -> Option<f64> {
-    let s = [m.x_axis, m.y_axis, m.z_axis].map(|c| c.truncate().length());
-    let max = s[0].max(s[1]).max(s[2]).max(1.0);
-    max.is_finite().then_some(max)
+    let [c0, c1, c2] = [m.x_axis, m.y_axis, m.z_axis].map(DVec4::truncate);
+    let [l0, l1, l2] = [c0.length(), c1.length(), c2.length()];
+    let orth = |a: DVec3, b: DVec3, la: f64, lb: f64| {
+        (la * lb).is_finite() && a.dot(b).abs() <= 1e-6 * la * lb
+    };
+    let raw = if orth(c0, c1, l0, l1) && orth(c0, c2, l0, l2) && orth(c1, c2, l1, l2) {
+        l0.max(l1).max(l2)
+    } else {
+        (l0 * l0 + l1 * l1 + l2 * l2).sqrt()
+    };
+    let fin = l0.is_finite() && l1.is_finite() && l2.is_finite() && raw.is_finite();
+    fin.then_some(raw.max(1.0))
 }
-
 /// Проверяет аффинную жёсткость (`SO(3)`: `|R^T R - I| <= 1e-5`, `det ∈ (0.999, 1.001)`).
 pub(crate) fn rigid_rot(m: &DMat4) -> Option<DMat3> {
     (m.is_finite() && (m.row(3) - DVec4::W).abs().max_element() <= 1e-9).then_some(())?;
@@ -453,7 +449,6 @@ pub(crate) fn rigid_rot(m: &DMat4) -> Option<DMat3> {
     let err = g.x_axis.abs().max(g.y_axis.abs()).max(g.z_axis.abs());
     (err.max_element() <= 1e-5 && (0.999..1.001).contains(&r.determinant())).then_some(r)
 }
-
 /// Проверяет 4 отрезка профиля на замкнутый ортогональный прямоугольник и строит `Cuboid` Tier A.
 pub(crate) fn rect_cuboid(
     segs: &[Seg],

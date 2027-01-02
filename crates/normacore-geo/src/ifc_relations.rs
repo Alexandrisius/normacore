@@ -9,6 +9,8 @@ use crate::types::{GeoElementKind, GeoError, SystemId};
 
 /// Максимально допустимая глубина дерева агрегации `IfcRelAggregates` (защита от `DoS`).
 pub const MAX_AGGREGATE_DEPTH: usize = 64;
+/// Максимально допустимое число `STEP`-сущностей в одном `IFC`-шарде (защита от `OOM`/`DoS`).
+pub const MAX_SHARD_STEP_ENTITIES: usize = 32_000_000;
 /// Имена реляционных сущностей и этажей, декодируемых на проходе сканера.
 const DECODED_RELS: &str = "IFCBUILDINGSTOREY|IFCRELVOIDSELEMENT|IFCRELAGGREGATES|IFCRELCONTAINEDINSPATIALSTRUCTURE|IFCRELFILLSELEMENT|IFCRELASSIGNSTOGROUP|IFCRELASSIGNSTOGROUPBYFACTOR|IFCRELCONNECTSPORTS|IFCRELCONNECTSPORTTOELEMENT|IFCRELNESTS|IFCRELCONNECTSELEMENTS|IFCRELCONNECTSPATHELEMENTS|IFCRELCONNECTSWITHREALIZINGELEMENTS";
 
@@ -160,13 +162,23 @@ enum VisitState {
 }
 
 /// Выполняет однопроходное сканирование `IFC`-шарда и строит индекс связей `IfcRelationsIndex`.
+///
+/// Контролирует лимит `MAX_SHARD_STEP_ENTITIES`, применяет строгий разбор `REAL` (`with_strict_reals`)
+/// и Fail-Closed валидацию отметок этажей `IfcBuildingStorey.Elevation`.
 pub fn scan_ifc_relations(
     content: &[u8],
-    decoder: &mut EntityDecoder,
+    _decoder: &mut EntityDecoder,
 ) -> Result<IfcRelationsIndex, GeoError> {
     let (mut index, mut scratch) = (IfcRelationsIndex::default(), ScanScratch::default());
     let (mut scanner, mut kw_buf) = (EntityScanner::new(content), [0u8; 64]);
+    // Изолированный строгий декодер поверх `content` для Fail-Closed контроля переполненных `REAL`.
+    let decoder = EntityDecoder::new(content).with_strict_reals();
     while let Some((id, kw, start, end)) = scanner.next_entity() {
+        if index.entity_spans.len() >= MAX_SHARD_STEP_ENTITIES {
+            return Err(GeoError::BudgetExceeded(
+                "число STEP-сущностей в шарде превышает лимит",
+            ));
+        }
         if index.entity_spans.insert(id, (start, end)).is_some() {
             return Err(GeoError::InvalidGeometry("дублирующийся STEP #id в IFC"));
         }
@@ -186,10 +198,14 @@ pub fn scan_ifc_relations(
         } else if up.starts_with("IFCRELSPACEBOUNDARY")
             || DECODED_RELS.split('|').any(|name| name == up)
         {
-            let ent = decoder
-                .decode_at_uncached(start, end)
-                .map_err(|err| GeoError::IfcParse(err.to_string()))?;
-            record_relation(id, up, &ent, &mut index, &mut scratch);
+            let ent_res = decoder.decode_at_uncached(start, end);
+            if !decoder.take_refused_record_ids().is_empty() {
+                return Err(GeoError::InvalidGeometry(
+                    "неконечное вещественное число в метаданных IFC",
+                ));
+            }
+            let ent = ent_res.map_err(|err| GeoError::IfcParse(err.to_string()))?;
+            record_relation(id, up, &ent, &mut index, &mut scratch)?;
         }
     }
     if scanner.skipped_oversized_ids() > 0 || scanner.malformed_record_start().is_some() {
@@ -202,13 +218,16 @@ pub fn scan_ifc_relations(
 }
 
 /// Записывает атрибуты декодированной реляционной сущности или этажа `IfcBuildingStorey`.
+///
+/// Возвращает `Err(GeoError::InvalidGeometry)` при явно заданной, но некорректной или
+/// неконечной отметке `IfcBuildingStorey.Elevation`.
 fn record_relation(
     id: u32,
     up: &str,
     ent: &DecodedEntity,
     idx: &mut IfcRelationsIndex,
     sc: &mut ScanScratch,
-) {
+) -> Result<(), GeoError> {
     let pair = |a, b| ent.get_ref(a).zip(ent.get_ref(b));
     match up {
         // `IfcBuildingStorey`: `Name` = attr 2 (уже декодировано из STEP `\X2\...\X0\` в UTF-8
@@ -218,7 +237,17 @@ fn record_relation(
                 .get_string(2)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| format!("Storey #{id}"), str::to_owned);
-            let elev = ent.get_float(9).filter(|v| v.is_finite()).unwrap_or(0.0);
+            let elev = match ent.get(9) {
+                None | Some(AttributeValue::Null | AttributeValue::Derived) => 0.0,
+                Some(attr) => match attr.as_float() {
+                    Some(v) if v.is_finite() => v,
+                    _ => {
+                        return Err(GeoError::InvalidGeometry(
+                            "невалидная отметка IfcBuildingStorey.Elevation",
+                        ));
+                    }
+                },
+            };
             idx.storeys.push((id, name, elev));
         }
         "IFCRELVOIDSELEMENT" => {
@@ -271,6 +300,7 @@ fn record_relation(
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Разрешает отложенные ссылки, валидирует дерево `IfcRelAggregates` и наследует этажи/системы.

@@ -27,10 +27,10 @@ pub const MAX_ANALYTIC_WALK_NODES: usize = 4_096;
 /// Максимальное число `IfcShapeRepresentation` у одного продукта `IFC` (защита от `OOM`/`DoS`).
 pub const MAX_REPS_PER_PRODUCT: usize = 64;
 const MAX_TIER_A_PARTS_PER_ENTITY: usize = 1_024; // лимит частей Tier A на продукт `IFC`
-const IFC_LITE_CIRCLE_SEGS: u32 = 36; // сегменты окружности `IfcCircle*`/`IfcEllipse*` (`Medium`)
-const IFC_LITE_SWEPT_DISK_SEGS: u32 = 24; // сегменты кольца `IfcSweptDiskSolid`, сферы и скруглений
-const IFC_LITE_ARC_SEGS_FULL: u32 = 32; // плотность дуг `2D`/`3D` на полный круг (8 на 90°)
-const IFC_LITE_PROFILE_ARC_CAP: u32 = 16; // кап сегментов на дугу профиля/направляющей (`16`)
+const CIRCLE_SEGS: u32 = 36; // сегменты окружности `IfcCircle*`/`IfcEllipse*` (`ifc-lite Medium`)
+const DISK_SEGS: u32 = 24; // сегменты кольца `IfcSweptDiskSolid`, сферы и скруглений (`ifc-lite`)
+const ARC_SEGS: u32 = 32; // плотность дуг `2D`/`3D` на полный круг (8 на 90°, `ifc-lite`)
+const ARC_CAP: u32 = 16; // кап сегментов на дугу профиля/направляющей (`ifc-lite`, `16`)
 
 /// Результат анализа аналитической геометрии Tier A и метаданных криволинейности для Tier B/C.
 #[derive(Debug, Clone, Default)]
@@ -77,7 +77,6 @@ pub fn circle_chord_error(radius_m: f64, segments: u32) -> f64 {
 }
 
 /// Верхняя граница стрелы прогиба дуги с учётом фактической плотности и капа `ifc-lite`.
-#[must_use]
 fn arc_chord_error(r_m: f64, sweep_rad: f64, full_segs: u32, max_segs: u32) -> f64 {
     let sw = sweep_rad.abs().min(TAU);
     if !r_m.is_finite() || r_m <= 0.0 || !sweep_rad.is_finite() || sw <= 0.0 {
@@ -157,13 +156,9 @@ pub fn try_extract_tier_a_and_meta(
         st: WalkState::default(),
         out: AnalyticExtractResult::default(),
     };
-    if err {
-        w.drop_refine(true);
-    }
+    err.then(|| w.drop_refine(true));
     w.walk_ids(item_ids, &pmat, 0);
-    if !w.can_tier_a {
-        w.out.tier_a_parts.clear();
-    }
+    (!w.can_tier_a).then(|| w.out.tier_a_parts.clear());
     Ok(w.out)
 }
 
@@ -189,13 +184,11 @@ struct AnalyticWalker<'a, 'd> {
 }
 
 impl AnalyticWalker<'_, '_> {
-    /// Отключает Tier A и аналитический Tier C; при `hard` сбрасывает `B-Rep`, флаг кривизны и `2 мм`.
+    /// Отключает Tier A и аналитический Tier C; при `hard` сбрасывает `B-Rep`, кривизну и `2 мм`.
     fn drop_refine(&mut self, hard: bool) {
-        self.can_tier_a = false;
-        self.st.analytic_refine_blocked = true;
+        (self.can_tier_a, self.st.analytic_refine_blocked) = (false, true);
         if hard {
-            self.st.brep_attempted = true;
-            self.out.refine_source = None;
+            (self.st.brep_attempted, self.out.refine_source) = (true, None);
             self.out.tier_a_parts.clear();
             self.out.has_unbounded_curvature = true;
             self.out.chord_error_m = self.out.chord_error_m.max(COMPLEX_CURVE_CHORD_ERROR_M);
@@ -205,11 +198,7 @@ impl AnalyticWalker<'_, '_> {
     }
     /// Проверяет, что опциональная ссылка `id` декодируется в сущность типа `ty`.
     fn is_t(&mut self, id: Option<u32>, ty: &IfcType) -> bool {
-        id.is_some_and(|i| {
-            self.decoder
-                .decode_by_id(i)
-                .is_ok_and(|e| e.ifc_type == *ty)
-        })
+        id.is_some_and(|i| matches!(self.decoder.decode_by_id(i), Ok(e) if e.ifc_type == *ty))
     }
     /// Проверяет строгий контракт захвата `CircularExtrusion`/`SweptArc`.
     fn can_refine(&self) -> bool {
@@ -231,10 +220,8 @@ impl AnalyticWalker<'_, '_> {
         if !self.can_tier_a {
             return Some(());
         }
-        if self.out.tier_a_parts.len() >= MAX_TIER_A_PARTS_PER_ENTITY {
-            self.can_tier_a = false;
-            return None;
-        }
+        self.can_tier_a = self.out.tier_a_parts.len() < MAX_TIER_A_PARTS_PER_ENTITY;
+        self.can_tier_a.then_some(())?;
         self.out.tier_a_parts.push(TlasPart {
             kind: TlasPartKind::Analytic(prim),
             world_pose,
@@ -242,9 +229,10 @@ impl AnalyticWalker<'_, '_> {
         });
         Some(())
     }
-    /// Обходит список `#id` элементов представления под матрицей `mat` с контролем лимита узлов.
+    /// Обходит список `#id` под матрицей `mat`, списывая лимит узлов до декодирования.
     fn walk_ids(&mut self, ids: impl IntoIterator<Item = u32>, mat: &DMat4, depth: usize) {
         for id in ids {
+            self.st.visited_nodes = self.st.visited_nodes.saturating_add(1);
             if self.st.visited_nodes > MAX_ANALYTIC_WALK_NODES {
                 return self.drop_refine(true);
             }
@@ -257,57 +245,54 @@ impl AnalyticWalker<'_, '_> {
     /// Обходит один `IfcRepresentationItem` под мировой матрицей `mat` с защитой от `DoS` и циклов.
     fn walk_item(&mut self, item: &DecodedEntity, mat: &DMat4, depth: usize) {
         use IfcType as T;
-        self.st.visited_nodes = self.st.visited_nodes.saturating_add(1);
         if self.st.visited_nodes > MAX_ANALYTIC_WALK_NODES || depth > MAX_MAPPED_ITEM_DEPTH {
             return self.drop_refine(true);
         }
         match &item.ifc_type {
             T::IfcMappedItem if self.walk_mapped(item, mat, depth).is_some() => return,
             T::IfcMappedItem => return self.drop_refine(true),
-            T::IfcBooleanResult | T::IfcBooleanClippingResult => {
+            T::IfcBooleanResult | T::IfcBooleanClippingResult | T::IfcCsgSolid => {
                 self.drop_refine(false);
-                let ops = [item.get_ref(1), item.get_ref(2)].into_iter().flatten();
-                return self.walk_ids(ops, mat, depth + 1);
-            }
-            T::IfcCsgSolid => {
-                self.drop_refine(false);
-                self.capture_brep();
-                return self.walk_ids(item.get_ref(0), mat, depth + 1);
+                let (csg, r) = (item.ifc_type == T::IfcCsgSolid, |i| item.get_ref(i));
+                csg.then(|| self.capture_brep());
+                let ops = if csg { [r(0), None] } else { [r(1), r(2)] };
+                return self.walk_ids(ops.into_iter().flatten(), mat, depth + 1);
             }
             _ => {}
         }
         self.st.leaf_items = self.st.leaf_items.saturating_add(1);
-        let brep = matches!(self.out.refine_source, Some(Refine::RawBrepStep { .. }));
-        if self.st.leaf_items > 1 && !brep {
-            self.out.refine_source = None;
-        }
+        let clear = self.st.leaf_items > 1
+            && !matches!(self.out.refine_source, Some(Refine::RawBrepStep { .. }));
+        clear.then(|| self.out.refine_source = None);
         self.can_tier_a &= match &item.ifc_type {
             T::IfcExtrudedAreaSolid => self.walk_extrusion(item, mat).is_some(),
             T::IfcSweptDiskSolid => self.walk_swept_disk(item, mat).is_some(),
             T::IfcSphere => {
                 if let Some(r) = item.get_float(1).map(|r| r * self.router.unit_scale()) {
-                    let n = IFC_LITE_SWEPT_DISK_SEGS;
-                    self.bump_arc_chord(r, TAU, n, n, mat);
+                    self.bump_arc_chord(r, TAU, DISK_SEGS, DISK_SEGS, mat);
                 }
                 self.capture_brep()
             }
             // Строгий белый список плоскогранных типов без криволинейных граней.
-            T::IfcPolygonalBoundedHalfSpace if self.is_t(item.get_ref(3), &T::IfcPolyline) => false,
+            T::IfcHalfSpaceSolid | T::IfcPolygonalBoundedHalfSpace
+                if self.is_t(item.get_ref(0), &T::IfcPlane)
+                    && (item.ifc_type == T::IfcHalfSpaceSolid
+                        || self.is_t(item.get_ref(3), &T::IfcPolyline)) =>
+            {
+                false
+            }
             T::IfcFacetedBrep
             | T::IfcFacetedBrepWithVoids
             | T::IfcTriangulatedFaceSet
             | T::IfcPolygonalFaceSet
             | T::IfcBlock
             | T::IfcRectangularPyramid
-            | T::IfcHalfSpaceSolid
             | T::IfcBoundingBox => false,
             _ => self.capture_brep(),
         };
     }
-    /// Фиксирует кривизну и консервативную хорду, однократно захватывает `STEP`-подграф (`false`).
-    fn capture_brep(&mut self) -> bool {
-        self.out.has_unbounded_curvature = true;
-        self.out.chord_error_m = self.out.chord_error_m.max(COMPLEX_CURVE_CHORD_ERROR_M);
+    /// Однократно захватывает `STEP`-подграф в `RawBrepStep` без изменения `chord_error_m`.
+    fn try_capture_step_only(&mut self) {
         let (c, cap) = (self.ctx, STEP_LIM.min(self.ctx.max_brep_bytes_remaining));
         let ok = !self.st.brep_attempted && c.capture_brep && !c.has_voids && cap > 0;
         if ok && self.out.refine_source.is_none() {
@@ -325,41 +310,48 @@ impl AnalyticWalker<'_, '_> {
                 Err(_) => {}
             }
         }
+    }
+    /// Фиксирует кривизну и консервативную хорду, однократно захватывает `STEP`-подграф (`false`).
+    fn capture_brep(&mut self) -> bool {
+        self.out.has_unbounded_curvature = true;
+        self.out.chord_error_m = self.out.chord_error_m.max(COMPLEX_CURVE_CHORD_ERROR_M);
+        self.try_capture_step_only();
         false
     }
-    /// Обрабатывает `IfcMappedItem` с защитой от циклов `#id`, неизометрических матриц и `OOM`.
+    /// Обрабатывает `IfcMappedItem` с защитой от циклов `#id`, масштаба и обхода лимита узлов.
     fn walk_mapped(&mut self, item: &DecodedEntity, mat: &DMat4, depth: usize) -> Option<()> {
         (!self.st.active_mapped_ids.contains(&item.id)).then_some(())?;
         let src = self.decoder.decode_by_id(item.get_ref(0)?).ok()?;
         let (r, d) = (self.router, &mut *self.decoder);
         let m = r.resolve_scaled_mapped_item_transform(item, &src, d).ok()?;
         let mm = m.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
-        if m.is_some() && rigid_rot(&mm).is_none() {
-            self.drop_refine(false);
-        }
+        (m.is_some() && rigid_rot(&mm).is_none()).then(|| self.drop_refine(false));
         let child = *mat * mm;
         child.is_finite().then_some(())?;
         let rep = self.decoder.decode_by_id(src.get_ref(1)?).ok()?;
         let list = rep.get_list(3).filter(|l| !l.is_empty())?;
         if self.st.visited_nodes.saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
+            self.st.visited_nodes = MAX_ANALYTIC_WALK_NODES.saturating_add(1);
             self.drop_refine(true);
             return None;
         }
-        let refs = rep.get_refs(3).filter(|v| !v.is_empty())?;
+        let refs = rep.get_refs(3).unwrap_or_default();
+        let v = &mut self.st.visited_nodes;
+        *v = v.saturating_add(list.len().saturating_sub(refs.len()));
+        (!refs.is_empty()).then_some(())?;
         self.st.active_mapped_ids.push(item.id);
         self.walk_ids(refs, &child, depth + 1);
         self.st.active_mapped_ids.pop();
         Some(())
     }
-    /// Анализирует `IfcExtrudedAreaSolid`: полный круг -> `Cylinder`, прямоугольник -> `Cuboid`.
+    /// Анализирует `IfcExtrudedAreaSolid`: круг -> `Cylinder`, сектор -> Tier C, прям. -> `Cuboid`.
     fn walk_extrusion(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
         use AnalyticStatus::Complete;
         let scale = self.router.unit_scale();
         let ext = extract_analytic_extrusion(item, self.decoder);
         if let Some(p) = ext.profile.as_ref().filter(|p| p.status == Complete) {
             let is_circle = self.is_t(ext.swept_area_id, &IfcType::IfcCircleProfileDef);
-            let cp = (IFC_LITE_CIRCLE_SEGS, IFC_LITE_CIRCLE_SEGS);
-            let ap = (IFC_LITE_ARC_SEGS_FULL, IFC_LITE_PROFILE_ARC_CAP);
+            let (cp, ap) = ((CIRCLE_SEGS, CIRCLE_SEGS), (ARC_SEGS, ARC_CAP));
             let (mut has_arc, arcs) = (false, p.loops.iter().flat_map(|lp| &lp.segments));
             for a in arcs.filter_map(as_arc) {
                 has_arc = true;
@@ -372,16 +364,16 @@ impl AnalyticWalker<'_, '_> {
             }
         } else if let Some((rad, max_segs)) = fallback_radius(self.decoder, ext.swept_area_id) {
             self.bump_arc_chord(rad * scale, TAU, max_segs, max_segs, mat);
+            self.try_capture_step_only();
         } else {
             self.capture_brep();
         }
         let (prof, depth, axis) = (ext.profile.as_ref()?, ext.depth?, ext.axis_unit_vector?);
         let (height_m, az) = (depth * scale, axis[2].abs());
-        let tr = |raw: Option<[f64; 16]>| {
-            raw.map_or(DMat4::IDENTITY, |mut a| {
-                (a[12], a[13], a[14]) = (a[12] * scale, a[13] * scale, a[14] * scale);
-                DMat4::from_cols_array(&a)
-            })
+        let tr = |r: Option<[f64; 16]>| {
+            let mut m = r.map_or(DMat4::IDENTITY, |a| DMat4::from_cols_array(&a));
+            m.w_axis = (m.w_axis.truncate() * scale).extend(m.w_axis.w);
+            m
         };
         let total = *mat * tr(ext.position_matrix) * tr(prof.profile_position);
         let rot3 = rigid_rot(&total)?;
@@ -393,26 +385,32 @@ impl AnalyticWalker<'_, '_> {
             let (prim, pose) = rect_cuboid(segs, (scale, height_m, sign), &total, &rot3)?;
             return self.push_part(prim, pose);
         };
-        let (swa, nz) = (a.5.abs(), a.1[2].abs());
-        let ok_a = a.3 > 0.0 && a.3.is_finite() && swa >= TAU - 1e-4 && swa.is_finite();
-        (ok_a && nz.is_finite() && nz >= 1.0 - 1e-6).then_some(())?;
-        let (r_m, c_loc) = (a.3 * scale, DVec3::from_array(a.0) * scale);
-        let q0 = DQuat::from_mat3(&rot3);
+        let (swa, nz, r_m) = (a.5.abs(), a.1[2].abs(), a.3 * scale);
+        let ok_r = a.3 > 0.0 && a.3.is_finite() && r_m > 0.0 && r_m.is_finite() && a.5.is_finite();
+        (ok_r && swa > 1e-6 && swa <= TAU + 1e-4 && nz.is_finite() && nz >= 1.0 - 1e-6)
+            .then_some(())?;
+        let (c_loc, q0) = (DVec3::from_array(a.0) * scale, DQuat::from_mat3(&rot3));
+        if swa >= TAU - 1e-4 {
+            // Полный круг: сразу отдаём Tier A `Cylinder` без записи мёртвого Tier C.
+            let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * height_m));
+            let cq = (q0 * DQuat::from_rotation_arc(DVec3::Y, DVec3::Z)).normalize();
+            let prim = Prim::try_cylinder(0.5 * height_m, r_m).ok()?;
+            return self.push_part(prim, DPose3::from_parts(c_w, cq));
+        }
+        // Неполный круговой сектор уходит в Tier B с точным источником Tier C `CircularExtrusion`.
         let flip = DQuat::from_rotation_x(if sign < 0.0 { PI } else { 0.0 });
         let world_pose = DPose3::from_parts(total.transform_point3(c_loc), (q0 * flip).normalize());
-        if self.can_refine() && is_valid_pose(&world_pose) {
+        let (start_angle, sweep_angle) = if sign < 0.0 { (-a.4, -a.5) } else { (a.4, a.5) };
+        if self.can_refine() && a.4.is_finite() && is_valid_pose(&world_pose) {
             self.out.refine_source = Some(Refine::CircularExtrusion {
                 radius_m: r_m,
                 height_m,
-                start_angle: 0.0,
-                sweep_angle: TAU,
+                start_angle,
+                sweep_angle,
                 world_pose,
             });
         }
-        let c_w = total.transform_point3(c_loc + DVec3::Z * (sign * 0.5 * height_m));
-        let cq = (q0 * DQuat::from_rotation_arc(DVec3::Y, DVec3::Z)).normalize();
-        let prim = Prim::try_cylinder(0.5 * height_m, r_m).ok()?;
-        self.push_part(prim, DPose3::from_parts(c_w, cq))
+        None
     }
     /// Анализирует `IfcSweptDiskSolid`: 1-сегментная прямая труба -> `Cylinder`, отвод -> `SweptArc`.
     fn walk_swept_disk(&mut self, item: &DecodedEntity, mat: &DMat4) -> Option<()> {
@@ -421,16 +419,14 @@ impl AnalyticWalker<'_, '_> {
             self.capture_brep();
             return None;
         };
-        let (r_m, lin) = (disk.radius * scale, linear_scale(mat));
-        let n_tube = self.ctx.chord_segments.min(IFC_LITE_SWEPT_DISK_SEGS);
-        let n_dir = self.ctx.chord_segments.min(IFC_LITE_ARC_SEGS_FULL);
-        let cap = IFC_LITE_PROFILE_ARC_CAP;
+        let (r_m, cs) = (disk.radius * scale, self.ctx.chord_segments);
+        let (lin, n_tube, n_dir) = (linear_scale(mat), cs.min(DISK_SEGS), cs.min(ARC_SEGS));
         self.bump_arc_chord(r_m, TAU, n_tube, n_tube, mat);
         for a in disk.segments.iter().filter_map(as_arc) {
             let e = lin.and_then(|ls| {
                 let (or, tr) = ((a.3 * scale + r_m) * ls, r_m * ls);
                 let ok = a.3 > 0.0 && r_m > 0.0 && or.is_finite() && a.5.is_finite() && a.5 != 0.0;
-                let v = arc_chord_error(or, a.5, n_dir, cap) + circle_chord_error(tr, n_tube);
+                let v = arc_chord_error(or, a.5, n_dir, ARC_CAP) + circle_chord_error(tr, n_tube);
                 (ok && v.is_finite()).then_some(v)
             });
             let err = e.unwrap_or(COMPLEX_CURVE_CHORD_ERROR_M);
@@ -440,15 +436,13 @@ impl AnalyticWalker<'_, '_> {
             self.capture_brep();
             return None;
         }
-        let rot3 = rigid_rot(mat)?;
-        let seg = (disk.inner_radius.is_none() && disk.segments.len() == 1)
-            .then(|| disk.segments.first())??;
+        let single = disk.inner_radius.is_none() && disk.segments.len() == 1;
+        let (rot3, seg) = (rigid_rot(mat)?, single.then(|| disk.segments.first())??);
         if let Some(a) = as_arc(seg) {
             let dir_r = a.3 * scale;
             let ok = self.can_refine() && dir_r > r_m && dir_r.is_finite() && r_m > 0.0;
             (ok && a.4.is_finite() && a.5.is_finite() && a.5.abs() > 1e-6).then_some(())?;
-            let v3 = DVec3::from_array;
-            let ez = v3(a.1).try_normalize()?;
+            let (ez, v3) = (DVec3::from_array(a.1).try_normalize()?, DVec3::from_array);
             let ey = ez.cross(v3(a.2)).try_normalize()?;
             let ex = ey.cross(ez).try_normalize()?;
             let rot = DQuat::from_mat3(&(rot3 * DMat3::from_cols(ex, ey, ez))).normalize();
@@ -481,12 +475,12 @@ impl AnalyticWalker<'_, '_> {
 fn fallback_radius(dec: &mut EntityDecoder, id: Option<u32>) -> Option<(f64, u32)> {
     let a = dec.decode_by_id(id?).ok()?;
     let (rad, segs) = match a.ifc_type {
-        IfcType::IfcCircleHollowProfileDef => (a.get_float(3)?, IFC_LITE_CIRCLE_SEGS),
-        IfcType::IfcRoundedRectangleProfileDef => (a.get_float(5)?, IFC_LITE_SWEPT_DISK_SEGS),
+        IfcType::IfcCircleHollowProfileDef => (a.get_float(3)?, CIRCLE_SEGS),
+        IfcType::IfcRoundedRectangleProfileDef => (a.get_float(5)?, DISK_SEGS),
         IfcType::IfcEllipseProfileDef => {
             let (x, y) = (a.get_float(3)?, a.get_float(4)?);
             (x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0).then_some(())?;
-            (x.max(y), IFC_LITE_CIRCLE_SEGS)
+            (x.max(y), CIRCLE_SEGS)
         }
         _ => return None,
     };

@@ -19,6 +19,7 @@ pub mod model;
 pub mod primitives;
 pub mod synthetic;
 pub mod tier_c;
+mod tier_c_cli;
 pub mod tlas;
 pub mod topology;
 pub mod types;
@@ -45,8 +46,8 @@ pub use ifc_analytic::{
 };
 pub use ifc_ingest::ingest_ifc_shard;
 pub use ifc_relations::{
-    IfcRelationsIndex, MAX_AGGREGATE_DEPTH, classify_geo_kind, extract_minimal_step_subgraph,
-    is_ingestible_product, scan_ifc_relations,
+    IfcRelationsIndex, MAX_AGGREGATE_DEPTH, MAX_SHARD_STEP_ENTITIES, classify_geo_kind,
+    extract_minimal_step_subgraph, is_ingestible_product, scan_ifc_relations,
 };
 pub use ingest_types::{
     DoorFillingLink, IngestConfig, IngestDiagnostics, MacroEdge, MacroNode, PortEndpoint,

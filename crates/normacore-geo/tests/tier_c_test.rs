@@ -439,6 +439,54 @@ impl Drop for TempTestDir {
     }
 }
 
+/// `RAII`-обёртка уникального временного каталога, заданного относительным путём
+/// внутри `current_dir()/target/...`, с гарантированной уборкой после завершения теста.
+struct RelativeTempDir {
+    /// Относительный путь от `current_dir()` до временного каталога теста.
+    rel_path: PathBuf,
+    /// Абсолютный путь к временному каталогу теста для надёжной очистки в `Drop`.
+    abs_path: PathBuf,
+    /// Родительский каталог `target`, удаляемый в `Drop` только если он остался пустым.
+    parent_dir: PathBuf,
+}
+
+impl RelativeTempDir {
+    /// Формирует уникальный относительный путь `target/tmp_tier_c_rel_<pid>_<seq>_<label>`
+    /// без создания каталога на диске (каталог создаётся тестируемым кодом).
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let pid = std::process::id();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("tmp_tier_c_rel_{pid}_{seq}_{label}");
+        let cwd = std::env::current_dir()?;
+        let rel_path = PathBuf::from("target").join(dir_name);
+        let abs_path = cwd.join(&rel_path);
+        let parent_dir = cwd.join("target");
+        Ok(Self {
+            rel_path,
+            abs_path,
+            parent_dir,
+        })
+    }
+
+    /// Возвращает относительный путь к временному каталогу теста.
+    fn rel_path(&self) -> &Path {
+        &self.rel_path
+    }
+
+    /// Возвращает абсолютный путь к временному каталогу теста.
+    fn abs_path(&self) -> &Path {
+        &self.abs_path
+    }
+}
+
+impl Drop for RelativeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.abs_path);
+        // `remove_dir` удалит родительский `target` только если он пуст (безопасно для кэша сборки).
+        let _ = fs::remove_dir(&self.parent_dir);
+    }
+}
+
 /// Режим поведения кроссплатформенного stub-скрипта, имитирующего внешний `IfcConvert`.
 enum StubMode {
     /// Проверяет наличие входного `.ifc`, записывает аргументы CLI в `log_path` и копирует `fixture_obj_path` в выход.
@@ -481,11 +529,27 @@ enum StubMode {
         /// Путь к заранее созданному файлу-источнику размером `> MAX_OBJ_BYTES`.
         big_file_path: PathBuf,
     },
+    /// Создаёт подкаталог `sub` внутри `work_dir`, копирует туда две копии файла размером
+    /// `> MAX_OBJ_BYTES` (`sub/a.tmp` и `sub/b.tmp`, суммарно `> 2 * MAX_OBJ_BYTES`) и зависает,
+    /// проверяя раннее убийство процесса по рекурсивному лимиту `work_dir_bytes`.
+    OversizedSubdirAndHang {
+        /// Путь к заранее созданному файлу-источнику размером `> MAX_OBJ_BYTES`.
+        big_file_path: PathBuf,
+    },
 }
 
 /// Преобразует путь в безопасную строку для вставки внутрь двойных кавычек Windows `.cmd`.
+///
+/// Если `path` находится непосредственно в каталоге `script_dir`, подставляет `%~dp0<имя_файла>`:
+/// содержимое `.cmd`-скрипта становится детерминированным (без уникального `<pid>_<seq>` в теле),
+/// что исключает лавину синхронных сканов новых скриптов в Windows Defender при параллельном запуске.
 #[cfg(windows)]
-fn format_cmd_path(path: &Path) -> Result<String, Box<dyn Error>> {
+fn format_cmd_path(script_dir: &Path, path: &Path) -> Result<String, Box<dyn Error>> {
+    if path.parent() == Some(script_dir)
+        && let Some(file_name) = path.file_name().and_then(|name| name.to_str())
+    {
+        return Ok(format!("%~dp0{}", file_name.replace('%', "%%")));
+    }
     let raw = path
         .to_str()
         .ok_or("путь stub-скрипта содержит невалидный UTF-8")?;
@@ -501,20 +565,29 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             log_path,
             fixture_obj_path,
         } => {
-            let log = format_cmd_path(log_path)?;
-            let fixture = format_cmd_path(fixture_obj_path)?;
+            let log = format_cmd_path(dir, log_path)?;
+            let fixture = format_cmd_path(dir, fixture_obj_path)?;
             vec![
                 "@echo off".to_string(),
                 "if not exist \"%~1\" exit /b 99".to_string(),
-                format!("> \"{log}\" echo.%~1"),
-                format!(">> \"{log}\" echo.%~2"),
-                format!(">> \"{log}\" echo.%~3"),
-                format!(">> \"{log}\" echo.%~4"),
-                format!(">> \"{log}\" echo.%~5"),
-                format!(">> \"{log}\" echo.%~6"),
-                format!(">> \"{log}\" echo.%~7"),
-                format!("if not \"%~8\"==\"\" >> \"{log}\" echo.%~8"),
+                format!("set \"_NC_LOG={log}\""),
+                "> \"%_NC_LOG%\" echo.%~1".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~2".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~3".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~4".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~5".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~6".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~7".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~8".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~9".to_string(),
                 format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "shift /1".to_string(),
+                ":extra_args".to_string(),
+                "if \"%~9\"==\"\" goto extra_done".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~9".to_string(),
+                "shift /1".to_string(),
+                "goto extra_args".to_string(),
+                ":extra_done".to_string(),
                 "exit /b 0".to_string(),
             ]
         }
@@ -524,27 +597,37 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             blocked_env_key,
             fixture_obj_path,
         } => {
-            let log = format_cmd_path(log_path)?;
-            let env_log = format_cmd_path(env_log_path)?;
-            let fixture = format_cmd_path(fixture_obj_path)?;
+            let log = format_cmd_path(dir, log_path)?;
+            let env_log = format_cmd_path(dir, env_log_path)?;
+            let fixture = format_cmd_path(dir, fixture_obj_path)?;
             vec![
                 "@echo off".to_string(),
                 "if not exist \"%~1\" exit /b 99".to_string(),
-                format!("> \"{log}\" echo.%~1"),
-                format!(">> \"{log}\" echo.%~2"),
-                format!(">> \"{log}\" echo.%~3"),
-                format!(">> \"{log}\" echo.%~4"),
-                format!(">> \"{log}\" echo.%~5"),
-                format!(">> \"{log}\" echo.%~6"),
-                format!(">> \"{log}\" echo.%~7"),
-                format!("if not \"%~8\"==\"\" >> \"{log}\" echo.%~8"),
+                format!("set \"_NC_LOG={log}\""),
+                format!("set \"_NC_ENV={env_log}\""),
+                "> \"%_NC_LOG%\" echo.%~1".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~2".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~3".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~4".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~5".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~6".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~7".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~8".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~9".to_string(),
+                format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "shift /1".to_string(),
+                ":extra_args".to_string(),
+                "if \"%~9\"==\"\" goto extra_done".to_string(),
+                ">> \"%_NC_LOG%\" echo.%~9".to_string(),
+                "shift /1".to_string(),
+                "goto extra_args".to_string(),
+                ":extra_done".to_string(),
                 "set \"_NC_BLK=0\"".to_string(),
                 format!("if defined {blocked_env_key} set \"_NC_BLK=1\""),
                 "set \"_NC_PATH=0\"".to_string(),
                 "if defined PATH set \"_NC_PATH=1\"".to_string(),
-                format!("> \"{env_log}\" echo.BLOCKED_SET=%_NC_BLK%"),
-                format!(">> \"{env_log}\" echo.PATH_SET=%_NC_PATH%"),
-                format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "> \"%_NC_ENV%\" echo.BLOCKED_SET=%_NC_BLK%".to_string(),
+                ">> \"%_NC_ENV%\" echo.PATH_SET=%_NC_PATH%".to_string(),
                 "exit /b 0".to_string(),
             ]
         }
@@ -552,8 +635,8 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
             temp_log_path,
             fixture_obj_path,
         } => {
-            let temp_log = format_cmd_path(temp_log_path)?;
-            let fixture = format_cmd_path(fixture_obj_path)?;
+            let temp_log = format_cmd_path(dir, temp_log_path)?;
+            let fixture = format_cmd_path(dir, fixture_obj_path)?;
             vec![
                 "@echo off".to_string(),
                 "if not exist \"%~1\" exit /b 99".to_string(),
@@ -580,10 +663,24 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
         // Копируем встроенной командой `cmd.exe` и уходим в бесконечный цикл без дочерних процессов,
         // чтобы при убийстве процесса не возникала гонка удержания `current_dir` осиротевшим потомком.
         StubMode::OversizedAndHang { big_file_path } => {
-            let big = format_cmd_path(big_file_path)?;
+            let big = format_cmd_path(dir, big_file_path)?;
             vec![
                 "@echo off".to_string(),
                 format!("copy /y \"{big}\" \"%~2\" >nul"),
+                ":spin".to_string(),
+                "goto spin".to_string(),
+            ]
+        }
+        // Создаём подкаталог `sub`, копируем туда две копии файла `> MAX_OBJ_BYTES` встроенной
+        // командой `cmd.exe` (суммарно `> 2 * MAX_OBJ_BYTES`) и уходим в бесконечный цикл без
+        // дочерних процессов, проверяя раннее убийство по лимиту подкаталогов `work_dir_bytes`.
+        StubMode::OversizedSubdirAndHang { big_file_path } => {
+            let big = format_cmd_path(dir, big_file_path)?;
+            vec![
+                "@echo off".to_string(),
+                "mkdir sub".to_string(),
+                format!("copy /y \"{big}\" \"sub\\a.tmp\" >nul"),
+                format!("copy /y \"{big}\" \"sub\\b.tmp\" >nul"),
                 ":spin".to_string(),
                 "goto spin".to_string(),
             ]
@@ -649,6 +746,12 @@ fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf
         StubMode::OversizedAndHang { big_file_path } => {
             let big = format_sh_single_quoted(big_file_path)?;
             format!("#!/bin/sh\ncp '{big}' \"$2\"\nexec sleep 10\n")
+        }
+        StubMode::OversizedSubdirAndHang { big_file_path } => {
+            let big = format_sh_single_quoted(big_file_path)?;
+            format!(
+                "#!/bin/sh\nmkdir -p sub\ncp '{big}' sub/a.tmp\ncp '{big}' sub/b.tmp\nexec sleep 10\n"
+            )
         }
     };
     fs::write(&script_path, body)?;
@@ -1989,8 +2092,9 @@ fn ifcconvert_fallback_try_new_validates_params() -> TestResult {
 }
 
 /// Проверяет успешный запуск `IfcConvertFallback` через кроссплатформенный stub:
-/// точный состав CLI-аргументов (`--kernel opencascade`, `--mesher-linear-deflection`,
-/// `--model-offset=-500000.000000;-6000000.000000;-150.000000`), валидный `BlasMesh` (`GWN = +1.0`)
+/// точный состав 9 CLI-аргументов (`--kernel opencascade`, `--mesher-linear-deflection`,
+/// `--model-offset=-500000.000000;-6000000.000000;-150.000000`,
+/// `--exclude=entities IfcVirtualElement`), валидный `BlasMesh` (`GWN = +1.0`)
 /// и полную очистку временного подкаталога в `cache_dir` (`RAII TempWorkDir`).
 #[test]
 fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResult {
@@ -2042,7 +2146,7 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
         "BlasMesh из IfcConvertFallback",
     )?;
 
-    // Проверяем точные аргументы CLI, полученные stub-процессом.
+    // Проверяем точные 9 аргументов CLI, полученные stub-процессом.
     let raw_log = fs::read_to_string(&log_path)?;
     let cli_args: Vec<&str> = raw_log
         .lines()
@@ -2057,9 +2161,11 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
         flag_deflection,
         val_deflection,
         arg_offset,
+        flag_exclude,
+        val_exclude,
     ] = cli_args.as_slice()
     else {
-        return Err(format!("ожидалось ровно 7 аргументов CLI, получено {cli_args:?}").into());
+        return Err(format!("ожидалось ровно 9 аргументов CLI, получено {cli_args:?}").into());
     };
     // Аргументы #1 и #2 обязаны быть строго относительными именами внутри `work_dir`
     // (защита от трактовки пути как CLI-флага при ведущем `-` в `cache_dir`).
@@ -2082,6 +2188,8 @@ fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResu
         "--model-offset=-500000.000000;-6000000.000000;-150.000000",
         "единый аргумент --model-offset с инверсией знака",
     )?;
+    assert_eq_val(*flag_exclude, "--exclude=entities", "аргумент #8 CLI")?;
+    assert_eq_val(*val_exclude, "IfcVirtualElement", "аргумент #9 CLI")?;
 
     assert_dir_empty(&cache_dir, "очистка cache_dir после успешного вызова")
 }
@@ -2154,18 +2262,29 @@ fn ifcconvert_fallback_handles_dash_prefixed_cache_dir_and_clears_env() -> TestR
         "куб при -dash-cache",
     )?;
 
-    // Проверяем, что аргументы #1 и #2 ровно `"input.ifc"` и `"output.obj"` (без префикса `-dash-cache`).
+    // Проверяем, что аргументы #1 и #2 ровно `"input.ifc"` и `"output.obj"` (без префикса `-dash-cache`),
+    // а #8 и #9 — минимальный фильтр `--exclude=entities IfcVirtualElement`.
     let raw_cli = fs::read_to_string(&log_path)?;
     let cli_args: Vec<&str> = raw_cli
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let [in_arg, out_arg, _, _, _, _, _] = cli_args.as_slice() else {
-        return Err(format!("ожидалось ровно 7 аргументов CLI, получено {cli_args:?}").into());
+    let [in_arg, out_arg, _, _, _, _, _, flag_exclude, val_exclude] = cli_args.as_slice() else {
+        return Err(format!("ожидалось ровно 9 аргументов CLI, получено {cli_args:?}").into());
     };
     assert_eq_val(*in_arg, "input.ifc", "аргумент #1 CLI при -dash-cache")?;
     assert_eq_val(*out_arg, "output.obj", "аргумент #2 CLI при -dash-cache")?;
+    assert_eq_val(
+        *flag_exclude,
+        "--exclude=entities",
+        "аргумент #8 CLI при -dash-cache",
+    )?;
+    assert_eq_val(
+        *val_exclude,
+        "IfcVirtualElement",
+        "аргумент #9 CLI при -dash-cache",
+    )?;
 
     // Проверяем, что не-whitelist переменная очищена (`env_clear`), а `PATH` сохранена.
     let raw_env = fs::read_to_string(&env_log_path)?;
@@ -2413,14 +2532,37 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let [_, _, _, _, _, clamped_deflection, normalized_offset] = low_args.as_slice() else {
-        return Err(format!("ожидалось 7 аргументов (нижний кламп), получено {low_args:?}").into());
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        clamped_deflection,
+        normalized_offset,
+        low_exclude_flag,
+        low_exclude_val,
+    ] = low_args.as_slice()
+    else {
+        return Err(
+            format!("ожидалось ровно 9 аргументов (нижний кламп), получено {low_args:?}").into(),
+        );
     };
     assert_eq_val(*clamped_deflection, "0.000010", "кламп deflection снизу")?;
     assert_eq_val(
         *normalized_offset,
         "--model-offset=0.000000;0.000000;0.000000",
         "нормализация -0.0 в --model-offset",
+    )?;
+    assert_eq_val(
+        *low_exclude_flag,
+        "--exclude=entities",
+        "аргумент #8 CLI (нижний кламп)",
+    )?;
+    assert_eq_val(
+        *low_exclude_val,
+        "IfcVirtualElement",
+        "аргумент #9 CLI (нижний кламп)",
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после нижнего клампа")?;
 
@@ -2445,16 +2587,38 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let [_, _, _, _, _, upper_deflection, tiny_offset] = high_args.as_slice() else {
-        return Err(
-            format!("ожидалось 7 аргументов (верхний кламп), получено {high_args:?}").into(),
-        );
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        upper_deflection,
+        tiny_offset,
+        high_exclude_flag,
+        high_exclude_val,
+    ] = high_args.as_slice()
+    else {
+        return Err(format!(
+            "ожидалось ровно 9 аргументов (верхний кламп), получено {high_args:?}"
+        )
+        .into());
     };
     assert_eq_val(*upper_deflection, "0.010000", "кламп deflection сверху")?;
     assert_eq_val(
         *tiny_offset,
         "--model-offset=0.000000;0.000000;0.000000",
         "нормализация (1e-9, -1e-9, 0.0) в --model-offset без -0.000000",
+    )?;
+    assert_eq_val(
+        *high_exclude_flag,
+        "--exclude=entities",
+        "аргумент #8 CLI (верхний кламп)",
+    )?;
+    assert_eq_val(
+        *high_exclude_val,
+        "IfcVirtualElement",
+        "аргумент #9 CLI (верхний кламп)",
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после верхнего клампа")?;
 
@@ -2478,10 +2642,22 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let [_, _, _, _, _, frac_deflection, frac_offset] = frac_args.as_slice() else {
-        return Err(
-            format!("ожидалось 7 аргументов (дробный offset), получено {frac_args:?}").into(),
-        );
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        frac_deflection,
+        frac_offset,
+        frac_exclude_flag,
+        frac_exclude_val,
+    ] = frac_args.as_slice()
+    else {
+        return Err(format!(
+            "ожидалось ровно 9 аргументов (дробный offset), получено {frac_args:?}"
+        )
+        .into());
     };
     assert_eq_val(
         *frac_deflection,
@@ -2492,6 +2668,16 @@ fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -
         *frac_offset,
         "--model-offset=-0.123456;0.000000;0.000000",
         "квантование дробного model_offset_rtc до 6 знаков в --model-offset",
+    )?;
+    assert_eq_val(
+        *frac_exclude_flag,
+        "--exclude=entities",
+        "аргумент #8 CLI (дробный offset)",
+    )?;
+    assert_eq_val(
+        *frac_exclude_val,
+        "IfcVirtualElement",
+        "аргумент #9 CLI (дробный offset)",
     )?;
     assert_dir_empty(&cache_dir, "очистка cache_dir после дробного offset")
 }
@@ -2653,5 +2839,306 @@ fn ifcconvert_fallback_kills_process_writing_oversized_obj_during_wait() -> Test
     assert_dir_empty(
         &cache_dir,
         "очистка cache_dir после убийства процесса за превышение размера output.obj",
+    )
+}
+
+/// Регрессионный тест: при передаче относительного `cache_dir` (относительно `current_dir()`)
+/// `TempWorkDir` абсолютизирует базовый каталог, поэтому переменные временного каталога
+/// (`TEMP`/`TMP` на Windows, `TMPDIR` на Unix) в дочернем процессе строго абсолютные
+/// и точно совпадают с текущим рабочим каталогом `work_dir` (`CD`/`pwd`).
+#[test]
+fn ifcconvert_fallback_relative_cache_dir_resolves_absolute_temp_env() -> TestResult {
+    let aux_temp = TempTestDir::new("rel_cache_aux")?;
+    let rel_root = RelativeTempDir::new("rel_cache")?;
+    let rel_cache_dir = rel_root.rel_path().join("cache");
+    ensure(
+        rel_cache_dir.is_relative(),
+        format!(
+            "тестовый cache_dir обязан быть относительным: {}",
+            rel_cache_dir.display()
+        ),
+    )?;
+
+    let temp_log_path = aux_temp.path().join("temp_env.log");
+    let fixture_obj_path = aux_temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let stub = create_stub_script(
+        aux_temp.path(),
+        "ifcconvert_rel_cache",
+        &StubMode::SuccessAndInspectTempEnv {
+            temp_log_path: temp_log_path.clone(),
+            fixture_obj_path,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &rel_cache_dir, Duration::from_secs(10))?;
+    let req = BrepRefineRequest {
+        step_id: 510,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 1e-4,
+        minimal_ifc_bytes: Arc::from(
+            b"ISO-10303-21;\n#1=IFCPROJECT('rel_cache');\nEND-ISO-10303-21;\n".as_slice(),
+        ),
+    };
+
+    let part = fallback.refine_to_mesh(&req)?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &12_usize,
+        "число треугольников куба при относительном cache_dir",
+    )?;
+
+    let abs_cache_dir = canonical_dir_for_cli(&rel_root.abs_path().join("cache"))?;
+    let raw_log = fs::read_to_string(&temp_log_path)?;
+    let log_lines: Vec<&str> = raw_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let cwd_raw = extract_log_field(&log_lines, "CWD")?;
+    let cwd_path = Path::new(cwd_raw);
+    ensure(
+        cwd_path.is_absolute(),
+        format!(
+            "рабочий каталог дочернего процесса обязан быть абсолютным: {}",
+            cwd_path.display()
+        ),
+    )?;
+    let cwd_parent = cwd_path
+        .parent()
+        .ok_or("у рабочего каталога дочернего процесса отсутствует родительский каталог")?;
+    ensure(
+        same_path_platform(cwd_parent, &abs_cache_dir),
+        format!(
+            "work_dir ({}) обязан располагаться непосредственно в абсолютизированном cache_dir ({})",
+            cwd_path.display(),
+            abs_cache_dir.display()
+        ),
+    )?;
+
+    #[cfg(windows)]
+    {
+        for var_name in ["TEMP", "TMP"] {
+            let val_raw = extract_log_field(&log_lines, var_name)?;
+            let val_path = Path::new(val_raw);
+            ensure(
+                val_path.is_absolute(),
+                format!(
+                    "переменная {var_name} в дочернем процессе обязана быть абсолютной, получено: {val_raw}"
+                ),
+            )?;
+            ensure(
+                same_path_platform(val_path, cwd_path),
+                format!(
+                    "{var_name} ({}) обязан точно совпадать с work_dir ({})",
+                    val_path.display(),
+                    cwd_path.display()
+                ),
+            )?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let tmpdir_raw = extract_log_field(&log_lines, "TMPDIR")?;
+        let tmpdir_path = Path::new(tmpdir_raw);
+        ensure(
+            tmpdir_path.is_absolute(),
+            format!(
+                "переменная TMPDIR в дочернем процессе обязана быть абсолютной, получено: {tmpdir_raw}"
+            ),
+        )?;
+        ensure(
+            same_path_platform(tmpdir_path, cwd_path),
+            format!(
+                "TMPDIR ({}) обязан точно совпадать с work_dir ({})",
+                tmpdir_path.display(),
+                cwd_path.display()
+            ),
+        )?;
+    }
+
+    ensure(
+        !cwd_path.exists(),
+        format!(
+            "временный work_dir ({}) обязан быть удалён RAII-стражем после завершения вызова",
+            cwd_path.display()
+        ),
+    )?;
+    assert_dir_empty(
+        &abs_cache_dir,
+        "очистка относительного cache_dir после успешного вызова",
+    )
+}
+
+/// Регрессионный тест: при записи файлов в подкаталог `sub/` внутри `work_dir` суммарным объёмом
+/// свыше `2 * MAX_OBJ_BYTES` (64 МБ) зависший процесс принудительно завершается внутри `wait_child`
+/// задолго до 5-секундного таймаута (`< 3 s`), возвращается строго `Err(GeoError::BudgetExceeded(_))`
+/// и `cache_dir` полностью очищается.
+#[test]
+fn ifcconvert_fallback_kills_process_writing_oversized_subdir_in_work_dir() -> TestResult {
+    let temp = TempTestDir::new("oversized_subdir_hang")?;
+    let cache_dir = temp.path().join("cache");
+    let big_src = temp.path().join("oversized_subdir_source.bin");
+    // Один источник размером `32 МБ + 1 КБ`: две его копии в `sub/a.tmp` и `sub/b.tmp`
+    // превышают лимит `2 * MAX_OBJ_BYTES` (64 МБ) при минимальном расходе диска и времени.
+    fs::write(&big_src, vec![b'#'; MAX_OBJ_BYTES + 1024])?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_oversized_subdir",
+        &StubMode::OversizedSubdirAndHang {
+            big_file_path: big_src,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+    let req = BrepRefineRequest {
+        step_id: 511,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+
+    let started = Instant::now();
+    let outcome = fallback.refine_to_mesh(&req);
+    let elapsed = started.elapsed();
+
+    match outcome {
+        Err(GeoError::BudgetExceeded(msg)) => {
+            ensure(
+                msg.contains("каталог"),
+                format!("ожидался отказ по рекурсивному лимиту каталога work_dir, получено: {msg}"),
+            )?;
+        }
+        other => {
+            return Err(format!(
+                "прерывание процесса при превышении лимита подкаталога work_dir: ожидалась GeoError::BudgetExceeded, получено {other:?}"
+            )
+            .into());
+        }
+    }
+    ensure(
+        elapsed < Duration::from_secs(3),
+        format!(
+            "процесс должен быть убит по превышению размера подкаталога work_dir задолго до 5s-таймаута (< 3s), фактически прошло {elapsed:?}"
+        ),
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "очистка cache_dir после убийства процесса за раздувание подкаталога work_dir",
+    )
+}
+
+/// Регрессионный тест: при квантовании `linear_deflection_m` до 6 знаков после запятой
+/// (`0.000_012_6 -> "0.000013"` и `0.000_012_4 -> "0.000012"`) `IfcConvertFallback` записывает
+/// в `part.mesh.chord_error_m()` консервативную верхнюю границу `def.max(def_sent) + qe`,
+/// не занижающую фактическое отклонение, переданное в CLI.
+#[test]
+fn ifcconvert_fallback_quantized_deflection_matches_chord_error_bound() -> TestResult {
+    let temp = TempTestDir::new("quantized_deflection")?;
+    let cache_dir = temp.path().join("cache");
+    let log_path = temp.path().join("cli_args.log");
+    let fixture_obj_path = temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_quantized_def",
+        &StubMode::Success {
+            log_path: log_path.clone(),
+            fixture_obj_path,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let payload: Arc<[u8]> = Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice());
+
+    // Округление вверх `0.000_012_6 -> 0.000013`: итоговая `chord_error_m()` обязана
+    // учитывать реально переданный в CLI аргумент `def_sent = 0.000013` (`>= 0.000013 - 1e-12`).
+    let up_part = fallback.refine_to_mesh(&BrepRefineRequest {
+        step_id: 512,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.000_012_6,
+        minimal_ifc_bytes: Arc::clone(&payload),
+    })?;
+    let up_log = fs::read_to_string(&log_path)?;
+    let up_args: Vec<&str> = up_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [_, _, _, _, _, up_def_arg, up_off_arg, up_ex_flag, up_ex_val] = up_args.as_slice() else {
+        return Err(format!(
+            "ожидалось ровно 9 аргументов (квантование вверх), получено {up_args:?}"
+        )
+        .into());
+    };
+    assert_eq_val(
+        *up_def_arg,
+        "0.000013",
+        "переданный в CLI квантованный --mesher-linear-deflection (0.000_012_6 -> 0.000013)",
+    )?;
+    assert_eq_val(
+        *up_off_arg,
+        "--model-offset=0.000000;0.000000;0.000000",
+        "нулевой --model-offset при проверке квантования deflection",
+    )?;
+    assert_eq_val(
+        *up_ex_flag,
+        "--exclude=entities",
+        "аргумент #8 CLI при квантовании deflection",
+    )?;
+    assert_eq_val(
+        *up_ex_val,
+        "IfcVirtualElement",
+        "аргумент #9 CLI при квантовании deflection",
+    )?;
+    ensure(
+        up_part.mesh.chord_error_m() >= 0.000_013 - 1e-12,
+        format!(
+            "chord_error_m ({}) не должна быть ниже переданного в CLI 0.000013",
+            up_part.mesh.chord_error_m()
+        ),
+    )?;
+    assert_near(
+        up_part.mesh.chord_error_m(),
+        0.000_013,
+        1e-12,
+        "точная верхняя граница chord_error_m при округлении deflection вверх",
+    )?;
+
+    // Округление вниз `0.000_012_4 -> 0.000012`: `def.max(def_sent)` сохраняет исходный `0.000_012_4`.
+    let down_part = fallback.refine_to_mesh(&BrepRefineRequest {
+        step_id: 513,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.000_012_4,
+        minimal_ifc_bytes: payload,
+    })?;
+    let down_log = fs::read_to_string(&log_path)?;
+    let down_args: Vec<&str> = down_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [_, _, _, _, _, down_def_arg, _, _, _] = down_args.as_slice() else {
+        return Err(format!(
+            "ожидалось ровно 9 аргументов (квантование вниз), получено {down_args:?}"
+        )
+        .into());
+    };
+    assert_eq_val(
+        *down_def_arg,
+        "0.000012",
+        "переданный в CLI квантованный --mesher-linear-deflection (0.000_012_4 -> 0.000012)",
+    )?;
+    assert_near(
+        down_part.mesh.chord_error_m(),
+        0.000_012_4,
+        1e-12,
+        "консервативная верхняя граница chord_error_m при округлении deflection вниз",
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "очистка cache_dir после проверки квантования deflection",
     )
 }
