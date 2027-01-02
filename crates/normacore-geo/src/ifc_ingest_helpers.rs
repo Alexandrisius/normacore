@@ -4,17 +4,16 @@
 use crate::blas_store::BlasStore;
 use crate::gwn::extract_component_samples;
 use crate::ifc_relations::IfcRelationsIndex;
-use crate::ingest_types::{IngestDiagnostics, PortEndpoint, StoreyInfo};
+use crate::ingest_types::{IngestDiagnostics, StoreyInfo};
 use crate::model::{AnalyticRefineSource, TlasEntry, TlasPart, TlasPartKind};
-use crate::primitives::{Aabb3, AnalyticPrimitive as Prim};
+use crate::primitives::Aabb3;
 use crate::types::{
-    GeoElementKind, GeoError, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_STOREYS, StoreyId, SystemId,
-    is_valid_pose,
+    GeoElementKind, GeoError, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_STOREYS, StoreyId, is_valid_pose,
 };
-use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
+use glam::{DMat3, DMat4, DQuat, DVec3};
 use glamx::DPose3;
 use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityIndex, IfcType};
-use ifc_lite_geometry::{AnalyticCurveSegment as Seg, GeometryRouter, Mesh};
+use ifc_lite_geometry::{GeometryRouter, Mesh};
 use normacore_core::{EntityId, GeometryQuality};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +35,10 @@ pub(crate) fn resolve_entity_pose(
         return bad;
     };
     let trans = DVec3::new(c[12] - rtc.x, c[13] - rtc.y, c[14] - rtc.z);
-    if !trans.is_finite() || !decoder.take_refused_record_ids().is_empty() {
+    if !c.iter().all(|v| v.is_finite())
+        || !trans.is_finite()
+        || !decoder.take_refused_record_ids().is_empty()
+    {
         return bad;
     }
     let rot_m = DMat3::from_mat4(DMat4::from_cols_array(&c));
@@ -265,90 +267,6 @@ pub(crate) fn resolve_aggregates_bottom_up(
     }
     Ok(())
 }
-/// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`.
-pub(crate) fn build_transitive_aggregate_pairs(
-    agg: &HashMap<u32, Vec<u32>>,
-    s2e: &HashMap<u32, EntityId>,
-) -> Vec<(EntityId, EntityId)> {
-    let mut ps: Vec<u32> = agg.keys().copied().collect();
-    ps.retain(|id| s2e.contains_key(id));
-    ps.sort_unstable();
-    let (mut out, mut stack) = (Vec::new(), Vec::new());
-    for anc in ps {
-        let Some(&anc_eid) = s2e.get(&anc) else {
-            continue;
-        };
-        stack.extend(agg.get(&anc).into_iter().flatten().rev().copied());
-        while let Some(desc) = stack.pop() {
-            if let Some(&desc_eid) = s2e.get(&desc) {
-                out.push((anc_eid, desc_eid));
-            }
-            stack.extend(agg.get(&desc).into_iter().flatten().rev().copied());
-        }
-    }
-    out
-}
-/// Выбирает наибольшую координатную полуось вектора `h` и её величину.
-fn dominant_axis(h: DVec3) -> (DVec3, f64) {
-    let a = if h.x >= h.y {
-        (DVec3::X, h.x)
-    } else {
-        (DVec3::Y, h.y)
-    };
-    if a.1 >= h.z { a } else { (DVec3::Z, h.z) }
-}
-/// Записывает пару торцов `PortEndpoint` вдоль оси `ax` на расстоянии `half` для линейной трассы.
-fn push_endpoints(
-    entity_id: EntityId,
-    kind: GeoElementKind,
-    system_id: Option<SystemId>,
-    geom: (DVec3, DVec3, f64),
-    out: &mut Vec<PortEndpoint>,
-) {
-    use GeoElementKind as K;
-    let (c, ax, half) = geom;
-    if !matches!(kind, K::Pipe | K::Duct | K::CableTray) || system_id.is_none() || half <= 1e-6 {
-        return;
-    }
-    for s in [-1.0, 1.0] {
-        let (position, axis) = (c + ax * (s * half), Some(ax * s));
-        out.push(PortEndpoint {
-            entity_id,
-            position,
-            axis,
-            system_id,
-        });
-    }
-}
-/// Извлекает пару торцов `PortEndpoint` из `Cylinder` или `Cuboid` Tier A для линейного элемента.
-pub(crate) fn maybe_push_tier_a_endpoints(
-    id: EntityId,
-    kind: GeoElementKind,
-    sys: Option<SystemId>,
-    part: &TlasPart,
-    out: &mut Vec<PortEndpoint>,
-) {
-    if let TlasPartKind::Analytic(p) = part.kind
-        && let Some((la, h)) = p
-            .as_cylinder()
-            .map(|(h, _)| (DVec3::Y, h))
-            .or_else(|| p.as_cuboid().map(dominant_axis))
-    {
-        let ax = (part.world_pose.rotation * la).normalize_or_zero();
-        push_endpoints(id, kind, sys, (part.world_pose.translation, ax, h), out);
-    }
-}
-/// Извлекает пару крайних торцов `PortEndpoint` по длинной оси `Aabb3` для инженерной трассы Tier B.
-pub(crate) fn maybe_push_tier_b_endpoints(
-    id: EntityId,
-    kind: GeoElementKind,
-    sys: Option<SystemId>,
-    aabb: &Aabb3,
-    out: &mut Vec<PortEndpoint>,
-) {
-    let (ax, half) = dominant_axis(aabb.extents() * 0.5);
-    push_endpoints(id, kind, sys, (aabb.center(), ax, half), out);
-}
 /// Карты соответствия `step_id -> EntityId` и `step_id -> индекс записи`.
 pub(crate) type EntityIndexMaps = (HashMap<u32, EntityId>, HashMap<u32, usize>);
 /// Выделяет сквозные `EntityId` и индексы записей шарда без мутации `ModelFederation`.
@@ -433,62 +351,4 @@ pub(crate) fn storey_for_z_slice(sorted: &[(f64, StoreyId)], z: f64) -> StoreyId
         return StoreyId(0);
     }
     sorted[sorted.partition_point(|&(e, _)| e <= z).saturating_sub(1)].1
-}
-/// Вычисляет верхнюю оценку растяжения линейной `3×3` части матрицы `m` (`>= 1.0`, норма Фробениуса при сдвиге).
-pub(crate) fn linear_scale(m: &DMat4) -> Option<f64> {
-    let [c0, c1, c2] = [m.x_axis, m.y_axis, m.z_axis].map(DVec4::truncate);
-    let [l0, l1, l2] = [c0.length(), c1.length(), c2.length()];
-    let orth = |a: DVec3, b: DVec3, la: f64, lb: f64| {
-        (la * lb).is_finite() && a.dot(b).abs() <= 1e-6 * la * lb
-    };
-    let raw = if orth(c0, c1, l0, l1) && orth(c0, c2, l0, l2) && orth(c1, c2, l1, l2) {
-        l0.max(l1).max(l2)
-    } else {
-        (l0 * l0 + l1 * l1 + l2 * l2).sqrt()
-    };
-    let fin = l0.is_finite() && l1.is_finite() && l2.is_finite() && raw.is_finite();
-    fin.then_some(raw.max(1.0))
-}
-/// Проверяет аффинную жёсткость (`SO(3)`: `|R^T R - I| <= 1e-5`, `det ∈ (0.999, 1.001)`).
-pub(crate) fn rigid_rot(m: &DMat4) -> Option<DMat3> {
-    (m.is_finite() && (m.row(3) - DVec4::W).abs().max_element() <= 1e-9).then_some(())?;
-    let r = DMat3::from_mat4(*m);
-    let g = r.transpose() * r - DMat3::IDENTITY;
-    let err = g.x_axis.abs().max(g.y_axis.abs()).max(g.z_axis.abs());
-    (err.max_element() <= 1e-5 && (0.999..1.001).contains(&r.determinant())).then_some(r)
-}
-/// Проверяет 4 отрезка профиля на замкнутый ортогональный прямоугольник и строит `Cuboid` Tier A.
-pub(crate) fn rect_cuboid(
-    segs: &[Seg],
-    d: (f64, f64, f64),
-    m: &DMat4,
-    r3: &DMat3,
-) -> Option<(Prim, DPose3)> {
-    let (s, h, sign) = d;
-    (segs.len() == 4).then_some(())?;
-    let (mut pts, mut ends) = ([DVec3::ZERO; 4], [DVec3::ZERO; 4]);
-    for (i, seg) in segs.iter().enumerate() {
-        let &Seg::Line { start, end } = seg else {
-            return None;
-        };
-        (pts[i], ends[i]) = (DVec3::from_array(start) * s, DVec3::from_array(end) * s);
-    }
-    let (eu, ev) = (pts[1] - pts[0], pts[3] - pts[0]);
-    let (lu, lv) = (eu.length(), ev.length());
-    let (z0, zt) = (pts[0].z, 1e-6 * lu.min(lv).min(1.0));
-    let closed = (0..4).all(|i| {
-        let fin = pts[i].is_finite() && ends[i].is_finite();
-        fin && (pts[i].z - z0).abs() <= zt && (ends[i] - pts[(i + 1) % 4]).length() <= 1e-5
-    });
-    let ok = closed && lu > 1e-6 && lv > 1e-6 && lu.is_finite() && lv.is_finite();
-    // Абсолютный допуск 1e-5 м (0.01 мм) на замыкание параллелограмма и ортогональность рёбер.
-    (ok && (pts[2] - pts[1] - ev).length() <= 1e-5
-        && lu.max(lv) * (eu / lu).dot(ev / lv).abs() <= 1e-5)
-        .then_some(())?;
-    let ax_u = DVec3::new(eu.x, eu.y, 0.0).try_normalize()?;
-    let ax_v = DVec3::Z.cross(ax_u).normalize();
-    let quat = DQuat::from_mat3(&(*r3 * DMat3::from_cols(ax_u, ax_v, DVec3::Z))).normalize();
-    let cw = m.transform_point3(pts[0] + (eu + ev) * 0.5 + DVec3::Z * (sign * 0.5 * h));
-    let prim = Prim::try_cuboid(DVec3::new(0.5 * lu, 0.5 * lv, 0.5 * h)).ok()?;
-    Some((prim, DPose3::from_parts(cw, quat)))
 }

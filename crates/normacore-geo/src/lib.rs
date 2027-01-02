@@ -9,6 +9,7 @@ pub mod clash_matrix;
 pub mod footprint;
 pub mod gwn;
 pub mod ifc_analytic;
+mod ifc_geometry_utils;
 pub mod ifc_ingest;
 mod ifc_ingest_helpers;
 pub mod ifc_relations;

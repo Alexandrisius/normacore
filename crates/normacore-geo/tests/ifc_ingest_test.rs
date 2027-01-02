@@ -6665,3 +6665,303 @@ fn multi_frame_mapped_dag_bounded_by_work_limit() -> TestResult {
     );
     Ok(())
 }
+
+/// Проверяет Fail-Closed обработку derived-токена `*` в `IfcBuildingStorey.Elevation`,
+/// недопустимого `IfcProductRepresentation` на `IfcWall` и не-ссылочного токена `*` в `Items`:
+/// (а) `IfcBuildingStorey(..., $, $, $, .ELEMENT., *)` -> `Err(GeoError::InvalidGeometry(_))` в
+///     `scan_ifc_relations` и `ingest_ifc_shard` без мутации `ModelFederation`;
+/// (б) `IfcWall` со ссылкой слота `6` на `IfcProductRepresentation` (не `IfcProductDefinitionShape`)
+///     -> `Err(GeoError::InvalidGeometry(_))` в `try_extract_tier_a_and_meta`;
+/// (в) `IfcWall` с `IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34,*))` ->
+///     `try_extract_tier_a_and_meta` не возвращает Tier A (`tier_a_parts.is_empty()` и
+///     `has_unbounded_curvature == true`).
+#[test]
+fn derived_star_elevation_and_invalid_shape_representation_tokens_fail_closed() -> TestResult {
+    // (а) Derived-токен `*` в слоте `9` (`Elevation`) у `IfcBuildingStorey`.
+    let derived_elev_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#25=IFCBUILDINGSTOREY('0NormaCoreElv0000025',$,'Этаж-DerivedElev',$,$,$,$,$,.ELEMENT.,*);\n\
+         #26=IFCRELAGGREGATES('0NormaCoreElv0000026',$,$,$,#14,(#25));\n",
+    );
+    let scan_res = scan_ifc_relations(derived_elev_ifc.as_bytes());
+    assert!(
+        matches!(scan_res, Err(GeoError::InvalidGeometry(_))),
+        "Elevation = * в IfcBuildingStorey обязан возвращать Err(GeoError::InvalidGeometry(_)) в scan_ifc_relations, получено: {scan_res:?}"
+    );
+    let mut federation = ModelFederation::new("derived-storey-elevation", DVec3::ZERO)?;
+    let snapshot_before = federation.clone();
+    let mut blas_store = BlasStore::in_memory(MemoryBudget::default_workstation());
+    let meta = make_shard_meta(
+        "AR_DerivedStoreyElevation",
+        FederationDiscipline::Architecture,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let ingest_res = run_ingest_shared(
+        derived_elev_ifc.as_bytes(),
+        &meta,
+        &mut federation,
+        &mut blas_store,
+        &IngestConfig::default(),
+    );
+    assert!(
+        matches!(ingest_res, Err(GeoError::InvalidGeometry(_))),
+        "Elevation = * в IfcBuildingStorey обязан возвращать Err(GeoError::InvalidGeometry(_)) в ingest_ifc_shard, получено: {ingest_res:?}"
+    );
+    assert_eq!(
+        federation, snapshot_before,
+        "при отказе по derived-токену Elevation федерация не должна мутировать"
+    );
+    assert_eq!(federation.shards(), []);
+
+    // (б) `IfcWall` со ссылкой слота `6` на `IfcProductRepresentation` вместо `IfcProductDefinitionShape`.
+    let product_rep_wall_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.2);\n\
+         #34=IFCEXTRUDEDAREASOLID(#33,$,#7,3.);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34));\n\
+         #36=IFCPRODUCTREPRESENTATION($,$,(#35));\n\
+         #37=IFCWALL('0NormaCorePrp0000037',$,'Стена-ProductRep',$,$,#32,#36,$,.NOTDEFINED.);\n\
+         #38=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCorePrp0000038',$,$,$,(#37),#16);\n",
+    );
+    let prod_rep_bytes = product_rep_wall_ifc.as_bytes();
+    let rels_rep = scan_ifc_relations(prod_rep_bytes)?;
+    let mut decoder_rep = EntityDecoder::new(prod_rep_bytes);
+    let router_rep = GeometryRouter::from_config(RouterConfig {
+        unit_scale: 1.0,
+        rtc_offset: (0.0, 0.0, 0.0),
+        local_frame: Some(true),
+        ..RouterConfig::default()
+    });
+    let &(start_rep, end_rep) = rels_rep
+        .entity_spans
+        .get(&37)
+        .ok_or_else(|| fail("отсутствует IfcWall #37 в entity_spans"))?;
+    let wall_ent = decoder_rep
+        .decode_at_uncached(start_rep, end_rep)
+        .map_err(|err| fail(format!("ошибка декодирования стены #37: {err}")))?;
+    let ctx_rep = AnalyticExtractContext {
+        has_voids: false,
+        rtc: DVec3::ZERO,
+        chord_segments: 36,
+        capture_brep: false,
+        max_brep_bytes_remaining: 0,
+        content: prod_rep_bytes,
+        project_id: rels_rep.project_id,
+        spans: &rels_rep.entity_spans,
+    };
+    let prod_rep_res =
+        try_extract_tier_a_and_meta(&wall_ent, &mut decoder_rep, &router_rep, &ctx_rep);
+    assert!(
+        matches!(prod_rep_res, Err(GeoError::InvalidGeometry(_))),
+        "IfcProductRepresentation на IfcWall обязан возвращать Err(GeoError::InvalidGeometry(_)), получено: {prod_rep_res:?}"
+    );
+
+    // (в) `IfcWall` с не-ссылочным токеном `*` в списке `Items` `IFCSHAPEREPRESENTATION` рядом с валидным блоком.
+    let star_item_wall_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((0.,0.,0.));\n\
+         #31=IFCAXIS2PLACEMENT3D(#30,$,$);\n\
+         #32=IFCLOCALPLACEMENT(#15,#31);\n\
+         #33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.2);\n\
+         #34=IFCEXTRUDEDAREASOLID(#33,$,#7,3.);\n\
+         #35=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#34,*));\n\
+         #36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\n\
+         #37=IFCWALL('0NormaCoreItm0000037',$,'Стена-StarItem',$,$,#32,#36,$,.NOTDEFINED.);\n\
+         #38=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreItm0000038',$,$,$,(#37),#16);\n",
+    );
+    let star_item_res =
+        run_analytic_extract_for_step(star_item_wall_ifc.as_bytes(), 37, false, true, 65_536)?;
+    assert!(
+        star_item_res.tier_a_parts.is_empty(),
+        "токен * в Items IFCSHAPEREPRESENTATION обязан запрещать Tier A (Fail-Closed)"
+    );
+    assert!(
+        star_item_res.has_unbounded_curvature,
+        "токен * в Items IFCSHAPEREPRESENTATION обязан выставлять has_unbounded_curvature == true"
+    );
+    assert!(
+        star_item_res.chord_error_m >= COMPLEX_CURVE_CHORD_ERROR_M,
+        "токен * в Items обязан выставлять консервативную chord_error_m >= COMPLEX_CURVE_CHORD_ERROR_M, получено {}",
+        star_item_res.chord_error_m
+    );
+    Ok(())
+}
+
+/// Проверяет учёт miter-растяжения (`MAX_STRETCH = 4.0`) в `chord_error_m` для 2-сегментной
+/// ломаной `IfcSweptDiskSolid` (`r = 0.05 м`, излом `90°`): ошибка хорды обязана быть
+/// `>= circle_chord_error(4.0 * 0.05, 24) - 1e-12` и строго превышать ошибку прямой трубы.
+#[test]
+fn multisegment_swept_disk_miter_chord_error_exceeds_straight_cylinder() -> TestResult {
+    // 2-сегментная ломаная трасса `IfcPolyline`: `(0,0,0) -> (2,0,0) -> (2,2,0)` с изломом `90°` и `r = 0.05 м`.
+    let miter_pipe_ifc = build_minimal_ifc(
+        DEFAULT_METRE_UNITS,
+        "#30=IFCCARTESIANPOINT((2.,0.,0.));\n\
+         #31=IFCCARTESIANPOINT((2.,2.,0.));\n\
+         #32=IFCPOLYLINE((#4,#30,#31));\n\
+         #33=IFCSWEPTDISKSOLID(#32,0.05,$,$,$);\n\
+         #34=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#33));\n\
+         #35=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));\n\
+         #36=IFCPIPESEGMENT('0NormaCoreMtr0000036',$,'Труба-Ломаная90',$,$,#15,#35,$,.NOTDEFINED.);\n\
+         #37=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NormaCoreMtr0000037',$,$,$,(#36),#16);\n",
+    );
+    let expected_miter_chord = circle_chord_error(4.0 * 0.05, 24);
+    let straight_tube_chord = circle_chord_error(0.05, 24);
+    assert!(
+        expected_miter_chord > straight_tube_chord,
+        "оценка ошибки хорды на митре обязана строго превышать ошибку прямого сечения"
+    );
+
+    // Прямая проверка аналитического анализатора `try_extract_tier_a_and_meta`.
+    let analytic =
+        run_analytic_extract_for_step(miter_pipe_ifc.as_bytes(), 36, false, true, 65_536)?;
+    assert!(
+        analytic.tier_a_parts.is_empty(),
+        "2-сегментная ломаная IfcSweptDiskSolid не должна упрощаться в одиночный Tier A Cylinder"
+    );
+    assert!(
+        analytic.chord_error_m >= expected_miter_chord - 1e-12,
+        "chord_error_m из try_extract_tier_a_and_meta ({}) обязана быть >= {expected_miter_chord} - 1e-12",
+        analytic.chord_error_m
+    );
+
+    // Сквозной инжест и проверка `chord_error_m` в меш-частях `TlasEntry`.
+    let meta = make_shard_meta(
+        "MEP_MiterPipe",
+        FederationDiscipline::Plumbing,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(
+        miter_pipe_ifc.as_bytes(),
+        DVec3::ZERO,
+        &meta,
+        &IngestConfig::default(),
+    )?;
+    assert_eq!(bundle.output.diagnostics.failed_count, 0);
+    assert_eq!(bundle.output.diagnostics.tier_b_count, 1);
+
+    let entry = find_entry_by_step(&bundle.tlas, 36)?;
+    assert_eq!(entry.kind, GeoElementKind::Pipe);
+    assert_eq!(entry.quality, GeometryQuality::Approximate);
+    let parts = bundle.tlas.parts_of(entry);
+    assert!(
+        !parts.is_empty(),
+        "2-сегментная труба обязана иметь непустой набор частей Tier B"
+    );
+    for part in parts {
+        let TlasPartKind::Mesh { chord_error_m, .. } = part.kind else {
+            return Err(fail(
+                "2-сегментная ломаная IfcSweptDiskSolid обязана быть Tier B (Mesh)",
+            ));
+        };
+        assert!(
+            chord_error_m >= expected_miter_chord - 1e-12,
+            "chord_error_m части ({chord_error_m}) обязана учитывать miter MAX_STRETCH = 4.0 (>= {expected_miter_chord} - 1e-12)"
+        );
+        assert!(
+            chord_error_m > straight_tube_chord,
+            "chord_error_m части ({chord_error_m}) обязана строго превышать ошибку прямой трубы ({straight_tube_chord})"
+        );
+    }
+    Ok(())
+}
+
+/// Проверяет, что дуговой отвод `#121` (`Отвод-В1-2`, `SweptArc`) из `clean-office-floor.ifc`
+/// порождает ровно 2 `PortEndpoint` строго на реальных торцах дуги `(5.0, 5.0, 2.6)` и
+/// `(5.5, 5.5, 2.6)` с единичными внешними касательными `(-1, 0, 0)` и `(0, 1, 0)`,
+/// без фантомных AABB-торцов `(4.95, 5.25, 2.6)` / `(5.55, 5.25, 2.6)`.
+#[test]
+fn swept_arc_elbow_emits_exact_arc_endpoints_and_no_phantom_aabb_endpoints() -> TestResult {
+    let raw_bytes = fs::read(fixture_path("clean-office-floor.ifc"))?;
+    let meta = make_shard_meta(
+        "MEP_ElbowEndpoints",
+        FederationDiscipline::Plumbing,
+        ShardCoordMode::GeoreferencedWorld,
+        DVec3::ZERO,
+    );
+    let bundle = ingest_single_bundle(&raw_bytes, DVec3::ZERO, &meta, &IngestConfig::default())?;
+    let elbow_entry = find_entry_by_step(&bundle.tlas, 121)?;
+
+    // Отбираем все `PortEndpoint`, принадлежащие отводу `#121`.
+    let elbow_endpoints: Vec<_> = bundle
+        .output
+        .port_endpoints
+        .iter()
+        .filter(|ep| ep.entity_id == elbow_entry.entity_id)
+        .copied()
+        .collect();
+    assert_eq!(
+        elbow_endpoints.len(),
+        2,
+        "дуговой отвод #121 обязан иметь ровно 2 PortEndpoint, получено: {elbow_endpoints:?}"
+    );
+
+    // Ожидаемые пары `(позиция_торца, внешняя_касательная_ось)` для дуги `r = 0.5 м` из `synthetic.rs`:
+    // центр `(5.0, 5.5, 2.6)`, `ex = (0, -1, 0)`, `ey = (1, 0, 0)`, угол `[0, pi/2]`.
+    let expected_pairs = [
+        (DVec3::new(5.0, 5.0, 2.6), DVec3::new(-1.0, 0.0, 0.0)),
+        (DVec3::new(5.5, 5.5, 2.6), DVec3::new(0.0, 1.0, 0.0)),
+    ];
+    let phantom_aabb_points = [DVec3::new(4.95, 5.25, 2.6), DVec3::new(5.55, 5.25, 2.6)];
+
+    let mut matched = [false; 2];
+    for ep in &elbow_endpoints {
+        let axis = ep.axis.ok_or_else(|| {
+            fail(format!(
+                "PortEndpoint отвода #121 в {:?} обязан иметь заданную ось",
+                ep.position
+            ))
+        })?;
+        assert_near(
+            axis.length(),
+            1.0,
+            1e-6,
+            "длина оси PortEndpoint отвода #121",
+        );
+        // Проверяем, что торец не совпадает ни с одним фантомным AABB-торцом.
+        for phantom in phantom_aabb_points {
+            let dist = ep.position.distance(phantom);
+            assert!(
+                dist > 0.1,
+                "PortEndpoint {:?} слишком близок к фантомному AABB-торцу {:?} (расстояние {dist})",
+                ep.position,
+                phantom
+            );
+        }
+        // Сопоставляем с одной из двух ожидаемых пар `(позиция, ось)`.
+        let mut found_slot = None;
+        for (idx, &(exp_pos, exp_axis)) in expected_pairs.iter().enumerate() {
+            if !matched[idx] && (ep.position - exp_pos).abs().max_element() <= 1e-5 {
+                assert_vec3_near(
+                    ep.position,
+                    exp_pos,
+                    1e-5,
+                    &format!("позиция торца #{idx} отвода #121"),
+                );
+                assert_vec3_near(
+                    axis,
+                    exp_axis,
+                    1e-5,
+                    &format!("внешняя касательная ось торца #{idx} отвода #121"),
+                );
+                matched[idx] = true;
+                found_slot = Some(idx);
+                break;
+            }
+        }
+        assert!(
+            found_slot.is_some(),
+            "PortEndpoint отвода #121 {:?} (ось {axis:?}) не совпал ни с одним реальным торцом дуги {expected_pairs:?}",
+            ep.position
+        );
+    }
+    assert!(
+        matched.into_iter().all(|ok| ok),
+        "должны быть найдены оба реальных торца дуги отвода #121"
+    );
+    Ok(())
+}

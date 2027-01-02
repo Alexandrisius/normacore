@@ -237,7 +237,7 @@ fn record_relation(
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| format!("Storey #{id}"), str::to_owned);
             let elev = match ent.get(9) {
-                None | Some(AttributeValue::Null | AttributeValue::Derived) => 0.0,
+                None | Some(AttributeValue::Null) => 0.0,
                 Some(attr) => match attr.as_float() {
                     Some(v) if v.is_finite() => v,
                     _ => {

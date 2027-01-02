@@ -2,7 +2,7 @@
 //! ошибки хорды `chord_error_m` и захват источников локального уточнения Tier C (`IFC`).
 
 use std::collections::{HashMap, hash_map::RandomState};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::hash::BuildHasher;
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
@@ -13,7 +13,11 @@ use ifc_lite_geometry::{
     extract_swept_disk, representation::meshed_representations_with_context as meshed_reps,
 };
 
-use crate::ifc_ingest_helpers::{linear_scale, rect_cuboid, rigid_rot};
+pub use crate::ifc_geometry_utils::circle_chord_error;
+use crate::ifc_geometry_utils::{
+    ARC_CAP, ARC_SEGS, CIRCLE_SEGS, DISK_SEGS, arc_chord_error, fallback_radius, linear_scale,
+    rect_cuboid, rigid_rot,
+};
 use crate::ifc_relations::extract_minimal_step_subgraph as extract_step;
 use crate::model::{AnalyticRefineSource as Refine, TlasPart, TlasPartKind};
 use crate::primitives::AnalyticPrimitive as Prim;
@@ -28,10 +32,6 @@ pub const MAX_ANALYTIC_WALK_NODES: usize = 4_096;
 /// Максимальное число `IfcShapeRepresentation` у одного продукта `IFC` (защита от `OOM`/`DoS`).
 pub const MAX_REPS_PER_PRODUCT: usize = 64;
 const MAX_TIER_A_PARTS_PER_ENTITY: usize = 1_024; // лимит частей Tier A на продукт `IFC`
-const CIRCLE_SEGS: u32 = 36; // сегменты окружности `IfcCircle*`/`IfcEllipse*` (`ifc-lite Medium`)
-const DISK_SEGS: u32 = 24; // сегменты кольца `IfcSweptDiskSolid`, сферы и скруглений (`ifc-lite`)
-const ARC_SEGS: u32 = 32; // плотность дуг `2D`/`3D` на полный круг (8 на 90°, `ifc-lite`)
-const ARC_CAP: u32 = 16; // кап сегментов на дугу профиля/направляющей (`ifc-lite`, `16`)
 
 /// Результат анализа аналитической геометрии Tier A и метаданных криволинейности для Tier B/C.
 #[derive(Debug, Clone, Default)]
@@ -75,28 +75,6 @@ impl<S> Clone for AnalyticExtractContext<'_, S> {
     fn clone(&self) -> Self {
         *self
     }
-}
-
-/// Вычисляет верхнюю границу стрелы прогиба хорды `r * (1 - cos(PI / N))` в метрах.
-#[must_use]
-pub fn circle_chord_error(radius_m: f64, segments: u32) -> f64 {
-    let ok = radius_m.is_finite() && radius_m > 0.0;
-    let k = 1.0 - (PI / f64::from(segments.max(3))).cos();
-    if ok { (radius_m * k).max(0.0) } else { 0.0 }
-}
-
-/// Верхняя граница стрелы прогиба дуги с учётом фактической плотности и капа `ifc-lite`.
-fn arc_chord_error(r_m: f64, sweep_rad: f64, full_segs: u32, max_segs: u32) -> f64 {
-    let sw = sweep_rad.abs().min(TAU);
-    if !r_m.is_finite() || r_m <= 0.0 || !sweep_rad.is_finite() || sw <= 0.0 {
-        return 0.0;
-    }
-    if sw >= TAU - 1e-4 {
-        return circle_chord_error(r_m, full_segs.min(max_segs).max(3));
-    }
-    let raw = (f64::from(full_segs.max(3)) * (sw / TAU)).floor();
-    let half = (sw / (2.0 * raw.clamp(1.0, f64::from(max_segs.max(1))))).min(PI);
-    (r_m * (1.0 - half.cos())).max(0.0)
 }
 
 /// Распакованные поля `Seg::Arc`: `(центр, нормаль, ось X, радиус, start_angle, sweep_angle)`.
@@ -150,23 +128,35 @@ pub fn try_extract_tier_a_and_meta<S: BuildHasher>(
     let shape = decoder
         .decode_by_id(rep_id)
         .map_err(|e| E::IfcParse(e.to_string()))?;
+    let shape_ok = shape.ifc_type == IfcType::IfcProductDefinitionShape
+        || (shape.ifc_type == IfcType::IfcProductRepresentation
+            && product.ifc_type.is_subtype_of(IfcType::IfcStructuralMember));
+    if !shape_ok {
+        return Err(E::InvalidGeometry("некорректный тип Representation"));
+    }
     // Отбираем представления тем же правилом, что и тесселятор `ifc-lite-geometry 41.1`.
     let (mut all_reps, mut item_ids, mut err) = (Vec::new(), Vec::new(), false);
     if let Some(list) = shape.get_list(2) {
         if list.len() > MAX_REPS_PER_PRODUCT {
             return Err(E::BudgetExceeded("число представлений продукта > лимита"));
         }
-        for id in list.iter().filter_map(AttributeValue::as_entity_ref) {
-            decoder
-                .decode_by_id(id)
-                .map_or_else(|_| err = true, |v| all_reps.push(v));
+        for v in list {
+            match v
+                .as_entity_ref()
+                .and_then(|id| decoder.decode_by_id(id).ok())
+            {
+                Some(r) => all_reps.push(r),
+                None => err = true,
+            }
         }
     }
     for list in meshed_reps(product, &all_reps, decoder).filter_map(|r| r.get_list(3)) {
         if item_ids.len().saturating_add(list.len()) > MAX_ANALYTIC_WALK_NODES {
             return Err(E::BudgetExceeded("число элементов представления > лимита"));
         }
+        let n_before = item_ids.len();
         item_ids.extend(list.iter().filter_map(AttributeValue::as_entity_ref));
+        err |= item_ids.len() - n_before != list.len();
     }
     let mut w = AnalyticWalker {
         decoder,
@@ -362,9 +352,12 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
             return None;
         }
         let refs = rep.get_refs(3).unwrap_or_default();
-        let v = &mut self.st.visited_nodes;
-        *v = v.saturating_add(list.len().saturating_sub(refs.len()));
-        (!refs.is_empty()).then_some(())?;
+        if refs.len() != list.len() {
+            let v = &mut self.st.visited_nodes;
+            *v = v.saturating_add(list.len().saturating_sub(refs.len()));
+            self.drop_refine(true);
+            return None;
+        }
         self.st.active_mapped_ids.push(item.id);
         self.walk_ids(refs, &child, depth + 1);
         self.st.active_mapped_ids.pop();
@@ -429,7 +422,9 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         };
         let (r_m, cs) = (disk.radius * scale, self.ctx.chord_segments);
         let (lin, n_tube, n_dir) = (linear_scale(mat), cs.min(DISK_SEGS), cs.min(ARC_SEGS));
-        self.bump_arc_chord(r_m, TAU, n_tube, n_tube, mat);
+        // На изломах многосегментной трассы `ifc-lite` строит митры до `MAX_STRETCH = 4.0`.
+        let miter = if disk.segments.len() > 1 { 4.0 } else { 1.0 };
+        self.bump_arc_chord(r_m * miter, TAU, n_tube, n_tube, mat);
         for a in disk.segments.iter().filter_map(as_arc) {
             let e = lin.and_then(|ls| {
                 let (or, tr) = ((a.3 * scale + r_m) * ls, r_m * ls);
@@ -476,19 +471,4 @@ impl<S: BuildHasher> AnalyticWalker<'_, '_, S> {
         let q = DQuat::from_rotation_arc(DVec3::Y, delta / len).normalize();
         self.push_part(prim, DPose3::from_parts((p0 + p1) * 0.5, q))
     }
-}
-
-/// Читает характерный радиус (в единицах файла) и кап сегментов `ifc-lite` для профиля.
-fn fallback_radius(dec: &mut EntityDecoder, id: Option<u32>) -> Option<(f64, u32)> {
-    let a = dec.decode_by_id(id?).ok()?;
-    let (rad, segs) = match a.ifc_type {
-        IfcType::IfcCircleHollowProfileDef => (a.get_float(3)?, CIRCLE_SEGS),
-        IfcType::IfcRoundedRectangleProfileDef => (a.get_float(5)?, DISK_SEGS),
-        IfcType::IfcEllipseProfileDef => {
-            let (x, y) = (a.get_float(3)?, a.get_float(4)?);
-            (x.min(y) > 0.0 && x.is_finite() && y.is_finite()).then_some((x.max(y), CIRCLE_SEGS))?
-        }
-        _ => return None,
-    };
-    (rad.is_finite() && rad > 0.0).then_some((rad, segs))
 }

@@ -9,11 +9,14 @@ use crate::ifc_analytic::{
     AnalyticExtractContext, COMPLEX_CURVE_CHORD_ERROR_M, circle_chord_error,
     try_extract_tier_a_and_meta,
 };
+use crate::ifc_geometry_utils::{
+    build_system_remap, build_transitive_aggregate_pairs, maybe_push_tier_a_endpoints,
+    maybe_push_tier_b_endpoints,
+};
 use crate::ifc_ingest_helpers::{
-    AggregateResolveState, allocate_entity_maps, build_shard_storeys,
-    build_transitive_aggregate_pairs, ingest_mesh_to_part, max_mesh_local_diag,
-    maybe_push_tier_a_endpoints, maybe_push_tier_b_endpoints, resolve_aggregates_bottom_up,
-    resolve_entity_pose, storey_for_z_slice, union_parts_aabb,
+    AggregateResolveState, allocate_entity_maps, build_shard_storeys, ingest_mesh_to_part,
+    max_mesh_local_diag, resolve_aggregates_bottom_up, resolve_entity_pose, storey_for_z_slice,
+    union_parts_aabb,
 };
 use crate::ifc_relations::scan_ifc_relations;
 use crate::ingest_types::{
@@ -22,7 +25,7 @@ use crate::ingest_types::{
 };
 use crate::model::{AnalyticRefineSource, TlasEntry};
 use crate::primitives::Aabb3;
-use crate::types::{GeoError, SystemId, compute_shard_rtc};
+use crate::types::{GeoError, compute_shard_rtc};
 use ifc_lite_core::{AttributeValue, EntityDecoder, EntityIndex};
 use ifc_lite_geometry::resource::{ExecutionAccount, ExecutionPolicy, ResourceLimits};
 use ifc_lite_geometry::{GeometryRouter, Mesh, RouterConfig, TessellationQuality, kernel};
@@ -39,9 +42,13 @@ use twox_hash::XxHash3_64;
 const DECODER_CACHE_CLEAR_INTERVAL: usize = 4_096;
 /// Интервал полной очистки всех кэшей `EntityDecoder` (включая `placement_transform_cache`).
 const DECODER_FULL_CACHE_CLEAR_INTERVAL: usize = 16_384;
-/// Лимиты `ExecutionAccount` на один Tier B продукт (анти-DAG-бомба по RAM и `O(N^2)` CPU).
+/// Порог кэшированных `DecodedEntity` для принудительного сброса (защита от «толстых» B-Rep).
+const DECODER_MAX_CACHED_ENTITIES: usize = 65_536;
+/// Порог прироста кэшированных точек `IfcCartesianPoint` для принудительного сброса.
+const DECODER_MAX_CACHED_POINTS: u64 = 131_072;
+/// Лимиты `ExecutionAccount` на один Tier B продукт (согласовано с `MAX_BLAS_UNCOMPRESSED_BYTES`).
 const PRODUCT_RESOURCE_LIMITS: ResourceLimits = ResourceLimits {
-    work: Some(2_000_000),
+    work: Some(64_000_000),
     occurrences: Some(100_000),
     live_bytes: Some(256 * 1024 * 1024),
     copy_bytes: Some(256 * 1024 * 1024),
@@ -140,17 +147,24 @@ pub fn ingest_ifc_shard(
     let (s2e, s2i) = allocate_entity_maps(&rel.product_ids, off)?;
     // `own_rep_failed` защищает родителя со сломанным `Representation` от перезаписи детьми.
     let (mut entries, mut own_rep_failed) = (Vec::with_capacity(prod_n), vec![false; prod_n]);
-    let (mut parts, mut refine_sources) = (Vec::new(), HashMap::new());
-    let (mut port_endpoints, mut open_cache) = (Vec::new(), HashMap::new());
+    let (mut parts, mut refine_sources, mut port_endpoints) =
+        (Vec::new(), HashMap::new(), Vec::new());
     let (mut diag, mut brep_rem) = (IngestDiagnostics::default(), c.max_shard_brep_bytes);
     let (sys_of, st_of) = (&rel.system_of_product, &rel.storey_of_product);
+    let mut pts_base = decoder.point_cache_stats().1;
 
     for (prod_idx, &(step_id, kind)) in rel.product_ids.iter().enumerate() {
+        let pts_delta = decoder.point_cache_stats().1.saturating_sub(pts_base);
         if prod_idx > 0 && prod_idx.is_multiple_of(DECODER_FULL_CACHE_CLEAR_INTERVAL) {
             decoder.clear_cache();
-        } else if prod_idx > 0 && prod_idx.is_multiple_of(DECODER_CACHE_CLEAR_INTERVAL) {
+            pts_base = decoder.point_cache_stats().1;
+        } else if (prod_idx > 0 && prod_idx.is_multiple_of(DECODER_CACHE_CLEAR_INTERVAL))
+            || decoder.cache_size() >= DECODER_MAX_CACHED_ENTITIES
+            || pts_delta >= DECODER_MAX_CACHED_POINTS
+        {
             decoder.clear_entity_cache();
             decoder.clear_point_cache();
+            pts_base = decoder.point_cache_stats().1;
         }
         let _ = decoder.take_refused_record_ids();
         let Some(&entity_id) = s2e.get(&step_id) else {
@@ -193,11 +207,14 @@ pub fn ingest_ifc_shard(
             part_count,
         };
 
-        // Элемент без собственного `Representation`: при битом слоте `5` блокируем перезапись детьми.
+        // Битый слот `5` (`ObjectPlacement`) закрывается Fail-Closed до ветвления по `Representation`.
+        if !placement_ok {
+            own_rep_failed[entry_idx] = true;
+            entries.push(make_entry(Q::Failed, point_aabb, 0));
+            continue;
+        }
+        // Элемент без собственного `Representation`: всегда `Failed` до пост-прохода `IfcRelAggregates`.
         if !has_rep {
-            if !placement_ok {
-                own_rep_failed[entry_idx] = true;
-            }
             entries.push(make_entry(Q::Failed, point_aabb, 0));
             continue;
         }
@@ -236,9 +253,7 @@ pub fn ingest_ifc_shard(
 
         // Ветка Tier B: учёт кривизны/бюджета проёмов ДО тесселяции и ограниченный `ExecutionAccount`.
         if let Some(vids) = voids {
-            let Ok((ve, vu)) =
-                max_voids_chord_error(vids, &mut decoder, &base_router, &ctx, &mut open_cache)
-            else {
+            let Ok((ve, vu)) = max_voids_chord_error(vids, &mut decoder, &base_router, &ctx) else {
                 own_rep_failed[entry_idx] = true;
                 entries.push(make_entry(Q::Failed, point_aabb, 0));
                 continue;
@@ -296,7 +311,14 @@ pub fn ingest_ifc_shard(
                 refine_sources.insert(idx, Arc::clone(src));
             }
         }
-        maybe_push_tier_b_endpoints(entity_id, kind, sys_id, &aabb, &mut port_endpoints);
+        maybe_push_tier_b_endpoints(
+            entity_id,
+            kind,
+            sys_id,
+            &aabb,
+            attach_refine.as_deref(),
+            &mut port_endpoints,
+        );
         let qual = if effective_chord > 0.0 {
             Q::Approximate
         } else {
@@ -425,13 +447,12 @@ fn run_mesh_scope(
     })
 }
 /// Вычисляет максимальную ошибку хорды и флаг неограниченной кривизны среди проёмов элемента.
-/// Кэширует разбор `opening_id` на время шарда (`Err(true)` = `BudgetExceeded`).
+/// Каждый `opening_id` уникален в шарде благодаря инварианту `1:1` `IfcRelVoidsElement`.
 fn max_voids_chord_error<S: BuildHasher>(
     void_ids: &[u32],
     decoder: &mut EntityDecoder,
     base_router: &GeometryRouter,
     base_ctx: &AnalyticExtractContext<'_, S>,
-    cache: &mut HashMap<u32, Result<(f64, bool), bool>>,
 ) -> Result<(f64, bool), GeoError> {
     let ctx = AnalyticExtractContext {
         has_voids: false,
@@ -441,40 +462,21 @@ fn max_voids_chord_error<S: BuildHasher>(
     };
     let (mut max_err, mut unbounded) = (0.0_f64, false);
     for &oid in void_ids {
-        let entry = if let Some(&cached) = cache.get(&oid) {
-            cached
-        } else {
-            let res = decoder
-                .decode_by_id(oid)
-                .map_err(|_| GeoError::InvalidGeometry("ошибка проёма"))
-                .and_then(|ent| try_extract_tier_a_and_meta(&ent, decoder, base_router, &ctx));
-            let val = match res {
-                Ok(meta) => Ok((meta.chord_error_m, meta.has_unbounded_curvature)),
-                Err(GeoError::BudgetExceeded(_)) => Err(true),
-                Err(_) => Ok((COMPLEX_CURVE_CHORD_ERROR_M, true)),
-            };
-            cache.insert(oid, val);
-            val
-        };
-        let (err, unb) = entry.map_err(|_| GeoError::BudgetExceeded("бюджет проёма IFC"))?;
-        max_err = max_err.max(err);
-        unbounded |= unb;
+        let res = decoder
+            .decode_by_id(oid)
+            .map_err(|_| GeoError::InvalidGeometry("ошибка проёма"))
+            .and_then(|ent| try_extract_tier_a_and_meta(&ent, decoder, base_router, &ctx));
+        match res {
+            Ok(meta) => {
+                max_err = max_err.max(meta.chord_error_m);
+                unbounded |= meta.has_unbounded_curvature;
+            }
+            Err(err @ GeoError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {
+                max_err = max_err.max(COMPLEX_CURVE_CHORD_ERROR_M);
+                unbounded = true;
+            }
+        }
     }
     Ok((max_err, unbounded))
-}
-/// Перенумеровывает локальные `SystemId` шарда в уникальные федеративные `(shard_id << 16) | seq`.
-fn build_system_remap(
-    next_shard_id: usize,
-    system_of_product: &HashMap<u32, SystemId>,
-) -> Result<HashMap<u32, SystemId>, GeoError> {
-    let ovf = |_| GeoError::BudgetExceeded("превышен лимит систем/шардов для SystemId");
-    let hi = u32::from(u16::try_from(next_shard_id).map_err(ovf)?) << 16;
-    let mut uniq: Vec<u32> = system_of_product.values().map(|s| s.0).collect();
-    uniq.sort_unstable();
-    uniq.dedup();
-    let _ = u16::try_from(uniq.len()).map_err(ovf)?;
-    uniq.into_iter()
-        .enumerate()
-        .map(|(i, gid)| Ok((gid, SystemId(hi | u32::try_from(i + 1).map_err(ovf)?))))
-        .collect()
 }

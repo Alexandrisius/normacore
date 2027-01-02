@@ -1,0 +1,266 @@
+//! Вспомогательные геометрические и топологические утилиты `IFC`-инжеста:
+//! расчёт верхней границы `chord_error_m`, проверка жёстких матриц и прямоугольников Tier A,
+//! извлечение торцов `PortEndpoint`, транзитивные пары агрегатов и перенумерация `SystemId`.
+
+use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
+
+use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
+use glamx::DPose3;
+use ifc_lite_core::{EntityDecoder, IfcType};
+use ifc_lite_geometry::AnalyticCurveSegment as Seg;
+use normacore_core::EntityId;
+
+use crate::ingest_types::PortEndpoint;
+use crate::model::{AnalyticRefineSource, TlasPart, TlasPartKind};
+use crate::primitives::{Aabb3, AnalyticPrimitive as Prim};
+use crate::types::{GeoElementKind, GeoError, SystemId};
+
+/// Сегменты полной окружности `IfcCircle*`/`IfcEllipse*` в `ifc-lite-geometry 41.1` (`Medium`).
+pub(crate) const CIRCLE_SEGS: u32 = 36;
+/// Сегменты кольца `IfcSweptDiskSolid`, сферы и скруглений углов в `ifc-lite-geometry 41.1`.
+pub(crate) const DISK_SEGS: u32 = 24;
+/// Плотность `2D`/`3D`-дуг на полный круг (`8` на `90°`) в `ifc-lite-geometry 41.1`.
+pub(crate) const ARC_SEGS: u32 = 32;
+/// Консервативный кап сегментов на одну дугу профиля/направляющей (`IfcIndexedPolyCurve`).
+pub(crate) const ARC_CAP: u32 = 16;
+
+/// Вычисляет верхнюю границу стрелы прогиба хорды `r * (1 - cos(PI / N))` в метрах.
+#[must_use]
+pub fn circle_chord_error(radius_m: f64, segments: u32) -> f64 {
+    let ok = radius_m.is_finite() && radius_m > 0.0;
+    let k = 1.0 - (PI / f64::from(segments.max(3))).cos();
+    if ok { (radius_m * k).max(0.0) } else { 0.0 }
+}
+
+/// Верхняя граница стрелы прогиба дуги с учётом фактической плотности и капа `ifc-lite`.
+pub(crate) fn arc_chord_error(r_m: f64, sweep_rad: f64, full_segs: u32, max_segs: u32) -> f64 {
+    let sw = sweep_rad.abs().min(TAU);
+    if !r_m.is_finite() || r_m <= 0.0 || !sweep_rad.is_finite() || sw <= 0.0 {
+        return 0.0;
+    }
+    if sw >= TAU - 1e-4 {
+        return circle_chord_error(r_m, full_segs.min(max_segs).max(3));
+    }
+    let raw = (f64::from(full_segs.max(3)) * (sw / TAU)).floor();
+    let half = (sw / (2.0 * raw.clamp(1.0, f64::from(max_segs.max(1))))).min(PI);
+    (r_m * (1.0 - half.cos())).max(0.0)
+}
+
+/// Читает характерный радиус (в единицах файла) и кап сегментов `ifc-lite` для профиля.
+pub(crate) fn fallback_radius(dec: &mut EntityDecoder, id: Option<u32>) -> Option<(f64, u32)> {
+    let a = dec.decode_by_id(id?).ok()?;
+    let (rad, segs) = match a.ifc_type {
+        IfcType::IfcCircleHollowProfileDef => (a.get_float(3)?, CIRCLE_SEGS),
+        IfcType::IfcRoundedRectangleProfileDef => (a.get_float(5)?, DISK_SEGS),
+        IfcType::IfcEllipseProfileDef => {
+            let (x, y) = (a.get_float(3)?, a.get_float(4)?);
+            (x.min(y) > 0.0 && x.is_finite() && y.is_finite()).then_some((x.max(y), CIRCLE_SEGS))?
+        }
+        _ => return None,
+    };
+    (rad.is_finite() && rad > 0.0).then_some((rad, segs))
+}
+
+/// Вычисляет верхнюю оценку растяжения линейной `3×3` части матрицы `m` (`>= 1.0`).
+/// Для ортогональных столбцов возвращает точный `max ||c_i||_2`, иначе норму Фробениуса `||A||_F >= ||A||_2`.
+pub(crate) fn linear_scale(m: &DMat4) -> Option<f64> {
+    let [c0, c1, c2] = [m.x_axis, m.y_axis, m.z_axis].map(DVec4::truncate);
+    let [l0, l1, l2] = [c0.length(), c1.length(), c2.length()];
+    let orth = |a: DVec3, b: DVec3, la: f64, lb: f64| {
+        (la * lb).is_finite() && a.dot(b).abs() <= 1e-6 * la * lb
+    };
+    let raw = if orth(c0, c1, l0, l1) && orth(c0, c2, l0, l2) && orth(c1, c2, l1, l2) {
+        l0.max(l1).max(l2)
+    } else {
+        (l0 * l0 + l1 * l1 + l2 * l2).sqrt()
+    };
+    let fin = l0.is_finite() && l1.is_finite() && l2.is_finite() && raw.is_finite();
+    fin.then_some(raw.max(1.0))
+}
+
+/// Проверяет аффинную жёсткость (`SO(3)`: `|R^T R - I| <= 1e-5`, `det ∈ (0.999, 1.001)`).
+pub(crate) fn rigid_rot(m: &DMat4) -> Option<DMat3> {
+    (m.is_finite() && (m.row(3) - DVec4::W).abs().max_element() <= 1e-9).then_some(())?;
+    let r = DMat3::from_mat4(*m);
+    let g = r.transpose() * r - DMat3::IDENTITY;
+    let err = g.x_axis.abs().max(g.y_axis.abs()).max(g.z_axis.abs());
+    (err.max_element() <= 1e-5 && (0.999..1.001).contains(&r.determinant())).then_some(r)
+}
+
+/// Проверяет 4 отрезка профиля на замкнутый ортогональный прямоугольник и строит `Cuboid` Tier A.
+pub(crate) fn rect_cuboid(
+    segs: &[Seg],
+    d: (f64, f64, f64),
+    m: &DMat4,
+    r3: &DMat3,
+) -> Option<(Prim, DPose3)> {
+    let (s, h, sign) = d;
+    (segs.len() == 4).then_some(())?;
+    let (mut pts, mut ends) = ([DVec3::ZERO; 4], [DVec3::ZERO; 4]);
+    for (i, seg) in segs.iter().enumerate() {
+        let &Seg::Line { start, end } = seg else {
+            return None;
+        };
+        (pts[i], ends[i]) = (DVec3::from_array(start) * s, DVec3::from_array(end) * s);
+    }
+    let (eu, ev) = (pts[1] - pts[0], pts[3] - pts[0]);
+    let (lu, lv) = (eu.length(), ev.length());
+    let (z0, zt) = (pts[0].z, 1e-6 * lu.min(lv).min(1.0));
+    let closed = (0..4).all(|i| {
+        let fin = pts[i].is_finite() && ends[i].is_finite();
+        fin && (pts[i].z - z0).abs() <= zt && (ends[i] - pts[(i + 1) % 4]).length() <= 1e-5
+    });
+    let ok = closed && lu > 1e-6 && lv > 1e-6 && lu.is_finite() && lv.is_finite();
+    // Абсолютный допуск 1e-5 м (0.01 мм) на замыкание параллелограмма и ортогональность рёбер.
+    (ok && (pts[2] - pts[1] - ev).length() <= 1e-5
+        && lu.max(lv) * (eu / lu).dot(ev / lv).abs() <= 1e-5)
+        .then_some(())?;
+    let ax_u = DVec3::new(eu.x, eu.y, 0.0).try_normalize()?;
+    let ax_v = DVec3::Z.cross(ax_u).normalize();
+    let quat = DQuat::from_mat3(&(*r3 * DMat3::from_cols(ax_u, ax_v, DVec3::Z))).normalize();
+    let cw = m.transform_point3(pts[0] + (eu + ev) * 0.5 + DVec3::Z * (sign * 0.5 * h));
+    let prim = Prim::try_cuboid(DVec3::new(0.5 * lu, 0.5 * lv, 0.5 * h)).ok()?;
+    Some((prim, DPose3::from_parts(cw, quat)))
+}
+
+/// Выбирает наибольшую координатную полуось вектора `h` и её величину.
+fn dominant_axis(h: DVec3) -> (DVec3, f64) {
+    let a = if h.x >= h.y {
+        (DVec3::X, h.x)
+    } else {
+        (DVec3::Y, h.y)
+    };
+    if a.1 >= h.z { a } else { (DVec3::Z, h.z) }
+}
+
+/// Записывает пару торцов `PortEndpoint` вдоль оси `ax` на расстоянии `half` для линейной трассы.
+fn push_endpoints(
+    entity_id: EntityId,
+    kind: GeoElementKind,
+    system_id: Option<SystemId>,
+    geom: (DVec3, DVec3, f64),
+    out: &mut Vec<PortEndpoint>,
+) {
+    use GeoElementKind as K;
+    let (c, ax, half) = geom;
+    if !matches!(kind, K::Pipe | K::Duct | K::CableTray) || system_id.is_none() || half <= 1e-6 {
+        return;
+    }
+    for s in [-1.0, 1.0] {
+        let (position, axis) = (c + ax * (s * half), Some(ax * s));
+        out.push(PortEndpoint {
+            entity_id,
+            position,
+            axis,
+            system_id,
+        });
+    }
+}
+
+/// Извлекает пару торцов `PortEndpoint` из `Cylinder` или `Cuboid` Tier A для линейного элемента.
+pub(crate) fn maybe_push_tier_a_endpoints(
+    id: EntityId,
+    kind: GeoElementKind,
+    sys: Option<SystemId>,
+    part: &TlasPart,
+    out: &mut Vec<PortEndpoint>,
+) {
+    if let TlasPartKind::Analytic(p) = part.kind
+        && let Some((la, h)) = p
+            .as_cylinder()
+            .map(|(h, _)| (DVec3::Y, h))
+            .or_else(|| p.as_cuboid().map(dominant_axis))
+    {
+        let ax = (part.world_pose.rotation * la).normalize_or_zero();
+        push_endpoints(id, kind, sys, (part.world_pose.translation, ax, h), out);
+    }
+}
+
+/// Извлекает пару торцов `PortEndpoint` для Tier B трассы: точно по `SweptArc` или строго
+/// для вытянутых (`max_ext >= 3 * mid_ext`) осевых сегментов (без фантомных торцов фитингов).
+pub(crate) fn maybe_push_tier_b_endpoints(
+    id: EntityId,
+    kind: GeoElementKind,
+    sys: Option<SystemId>,
+    aabb: &Aabb3,
+    refine: Option<&AnalyticRefineSource>,
+    out: &mut Vec<PortEndpoint>,
+) {
+    use GeoElementKind as K;
+    if !matches!(kind, K::Pipe | K::Duct | K::CableTray) || sys.is_none() {
+        return;
+    }
+    if let Some(&AnalyticRefineSource::SweptArc {
+        directrix_radius_m: r,
+        start_angle: sa,
+        sweep_angle: sw,
+        world_pose: wp,
+        ..
+    }) = refine
+    {
+        let sg = sw.signum();
+        for (a, s) in [(sa, -sg), (sa + sw, sg)] {
+            let (s_a, c_a) = a.sin_cos();
+            let pos = wp.transform_point(DVec3::new(r * c_a, r * s_a, 0.0));
+            let ax = (wp.rotation * DVec3::new(-s_a * s, c_a * s, 0.0)).normalize_or_zero();
+            if pos.is_finite() && ax.length_squared() > 0.5 {
+                out.push(PortEndpoint {
+                    entity_id: id,
+                    position: pos,
+                    axis: Some(ax),
+                    system_id: sys,
+                });
+            }
+        }
+        return;
+    }
+    let ext = aabb.extents();
+    let mut dims = [ext.x, ext.y, ext.z];
+    dims.sort_by(f64::total_cmp);
+    if dims[2] >= 3.0 * dims[1] {
+        let (ax, half) = dominant_axis(ext * 0.5);
+        push_endpoints(id, kind, sys, (aabb.center(), ax, half), out);
+    }
+}
+
+/// Строит транзитивное замыкание пар `(предок, потомок)` дерева `IfcRelAggregates` для продуктов в `s2e`.
+pub(crate) fn build_transitive_aggregate_pairs(
+    agg: &HashMap<u32, Vec<u32>>,
+    s2e: &HashMap<u32, EntityId>,
+) -> Vec<(EntityId, EntityId)> {
+    let mut ps: Vec<u32> = agg.keys().copied().collect();
+    ps.retain(|id| s2e.contains_key(id));
+    ps.sort_unstable();
+    let (mut out, mut stack) = (Vec::new(), Vec::new());
+    for anc in ps {
+        let Some(&anc_eid) = s2e.get(&anc) else {
+            continue;
+        };
+        stack.extend(agg.get(&anc).into_iter().flatten().rev().copied());
+        while let Some(desc) = stack.pop() {
+            if let Some(&desc_eid) = s2e.get(&desc) {
+                out.push((anc_eid, desc_eid));
+            }
+            stack.extend(agg.get(&desc).into_iter().flatten().rev().copied());
+        }
+    }
+    out
+}
+
+/// Перенумеровывает локальные `SystemId` шарда в уникальные федеративные `(shard_id << 16) | seq`.
+pub(crate) fn build_system_remap(
+    next_shard_id: usize,
+    system_of_product: &HashMap<u32, SystemId>,
+) -> Result<HashMap<u32, SystemId>, GeoError> {
+    let ovf = |_| GeoError::BudgetExceeded("превышен лимит систем/шардов для SystemId");
+    let hi = u32::from(u16::try_from(next_shard_id).map_err(ovf)?) << 16;
+    let mut uniq: Vec<u32> = system_of_product.values().map(|s| s.0).collect();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let _ = u16::try_from(uniq.len()).map_err(ovf)?;
+    uniq.into_iter()
+        .enumerate()
+        .map(|(i, gid)| Ok((gid, SystemId(hi | u32::try_from(i + 1).map_err(ovf)?))))
+        .collect()
+}
