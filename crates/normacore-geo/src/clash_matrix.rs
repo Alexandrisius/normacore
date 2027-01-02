@@ -1,5 +1,4 @@
-//! Матрица геометрических проверок `ClashMatrix` (`SelectionSet A × SelectionSet B` на `RoaringBitmap`)
-//! с каноническим симметричным владением межтайловых пар без перебора `O(N²)`.
+//! Матрица проверок `ClashMatrix` (`RoaringBitmap`) с симметричным владением межтайловых пар.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -14,71 +13,56 @@ use crate::types::{Aabb3, GeoError, TileCoord};
 /// Множество выбранных элементов федерации поверх сжатого битового набора `RoaringBitmap`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionSet(RoaringBitmap);
-
 impl SelectionSet {
     /// Создаёт пустое множество `SelectionSet`.
     #[must_use]
     pub fn new() -> Self {
         Self(RoaringBitmap::new())
     }
-
     /// Оборачивает готовый `RoaringBitmap` в `SelectionSet`.
     #[must_use]
     pub const fn from_bitmap(bitmap: RoaringBitmap) -> Self {
         Self(bitmap)
     }
-
     /// Строит `SelectionSet` из произвольного итератора `EntityId`.
     #[must_use]
     pub fn from_entities(entities: impl IntoIterator<Item = EntityId>) -> Self {
-        let mut bitmap = RoaringBitmap::new();
-        for id in entities {
-            bitmap.insert(id.0);
-        }
-        Self(bitmap)
+        Self(entities.into_iter().map(|id| id.0).collect())
     }
-
     /// Добавляет элемент `id` в множество; возвращает `true`, если его раньше не было.
     pub fn insert(&mut self, id: EntityId) -> bool {
         self.0.insert(id.0)
     }
-
     /// Проверяет принадлежность элемента `id` данному множеству.
     #[must_use]
     pub fn contains(&self, id: EntityId) -> bool {
         self.0.contains(id.0)
     }
-
     /// Возвращает количество элементов в множестве.
     #[must_use]
     pub fn len(&self) -> u64 {
         self.0.len()
     }
-
     /// Возвращает `true`, если множество пусто.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
     /// Возвращает неизменяемую ссылку на внутренний `RoaringBitmap`.
     #[must_use]
     pub const fn bitmap(&self) -> &RoaringBitmap {
         &self.0
     }
-
     /// Возвращает объединение двух множеств (`self ∪ other`).
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
         Self(&self.0 | &other.0)
     }
-
     /// Возвращает пересечение двух множеств (`self ∩ other`).
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         Self(&self.0 & &other.0)
     }
-
     /// Возвращает разность двух множеств (`self \ other`).
     #[must_use]
     pub fn difference(&self, other: &Self) -> Self {
@@ -125,19 +109,14 @@ impl ClashMatrix {
             tile_size_m,
         })
     }
-
     /// Валидирует допуски правила и добавляет `rule` в матрицу `ClashMatrix`.
     pub fn add_rule(&mut self, rule: ClashRule) -> Result<(), GeoError> {
         validate_rule_margin(&rule)?;
         self.rules.push(rule);
         Ok(())
     }
-
-    /// Выполняет детерминированный потайловый обход всех кандидатных пар матрицы.
-    ///
-    /// Обходит меньшее из `(set_a, set_b)` и запрашивает соседей в `SpatialIndex` (без `O(N²)`).
-    /// Каждой паре `(a, b)` (`a < b`) назначается симметричный канонический тайл-владелец
-    /// по центру пересечения расширенных на `0.5 * (expansion_m + finish_allowance_m)` боксов.
+    /// Выполняет детерминированный потайловый обход всех кандидатных пар матрицы без `O(N²)`.
+    /// Назначает каждой паре `(a, b)` (`a < b`) симметричный тайл-владелец по расширенным `Aabb3`.
     pub fn for_each_tile_candidate_pairs(
         &self,
         tlas: &TlasTable,
@@ -146,65 +125,53 @@ impl ClashMatrix {
         mut on_tile: impl FnMut(TileCoord, &[(EntityId, EntityId)]),
     ) -> Result<(), GeoError> {
         validate_tile_size(self.tile_size_m)?;
+        // Корзины пар по каноническому тайлу-владельцу и дедупликатор между несколькими правилами.
         let mut tile_buckets: BTreeMap<TileCoord, Vec<(EntityId, EntityId)>> = BTreeMap::new();
         let dedup_across_rules = self.rules.len() > 1;
         let mut seen_pairs: HashSet<(EntityId, EntityId)> = HashSet::new();
-
+        // Переиспользуемый буфер результатов `RTree`-запроса без повторных heap-аллокаций.
+        let mut candidates = Vec::new();
         for rule in &self.rules {
             let total_margin = validate_rule_margin(rule)?;
             if rule.set_a.is_empty() || rule.set_b.is_empty() {
                 continue;
             }
-            let (outer_set, inner_set) = if rule.set_a.len() <= rule.set_b.len() {
-                (&rule.set_a, &rule.set_b)
-            } else {
-                (&rule.set_b, &rule.set_a)
-            };
+            let (a, b) = (&rule.set_a, &rule.set_b);
+            let (outer, inner) = if a.len() <= b.len() { (a, b) } else { (b, a) };
             let half_margin = 0.5 * total_margin;
-
-            for raw_outer in outer_set.bitmap() {
+            for raw_outer in outer.bitmap() {
                 let outer_id = EntityId(raw_outer);
-                let Some(outer_entry) = tlas.entry(outer_id) else {
+                let Some(outer_e) = tlas.entry(outer_id) else {
                     continue;
                 };
-                let query_box = outer_entry.aabb.expanded(total_margin)?;
-                for inner_id in index.query_aabb(&query_box) {
-                    if inner_id == outer_id || !inner_set.contains(inner_id) {
+                let query_box = outer_e.aabb.expanded(total_margin)?;
+                index.query_aabb_into(&query_box, &mut candidates);
+                for &inner_id in &candidates {
+                    if inner_id == outer_id || !inner.contains(inner_id) {
                         continue;
                     }
                     // В пересечении `set_a ∩ set_b` берём пару ровно один раз (`outer_id < inner_id`).
-                    if outer_id > inner_id
-                        && outer_set.contains(inner_id)
-                        && inner_set.contains(outer_id)
-                    {
+                    if outer_id > inner_id && outer.contains(inner_id) && inner.contains(outer_id) {
                         continue;
                     }
-                    let Some(inner_entry) = tlas.entry(inner_id) else {
+                    let Some(inner_e) = tlas.entry(inner_id) else {
                         continue;
                     };
-                    if outer_entry.aabb.min_distance_to(&inner_entry.aabb) > total_margin {
+                    if outer_e.aabb.min_distance_to(&inner_e.aabb) > total_margin {
                         continue;
                     }
-
-                    let pair = if outer_id < inner_id {
-                        (outer_id, inner_id)
-                    } else {
-                        (inner_id, outer_id)
-                    };
-                    let same_sys_mismatch = rule.same_system_only
-                        && (outer_entry.system_id != inner_entry.system_id
-                            || outer_entry.system_id.is_none());
-                    let filtered = (rule.ignore_aggregates
-                        && topology.is_aggregate_pair(pair.0, pair.1))
-                        || (rule.ignore_connected_ports && topology.are_connected(pair.0, pair.1))
-                        || same_sys_mismatch;
+                    let pair = (outer_id.min(inner_id), outer_id.max(inner_id));
+                    let sys_mismatch = rule.same_system_only
+                        && (outer_e.system_id != inner_e.system_id || outer_e.system_id.is_none());
+                    let filtered = sys_mismatch
+                        || (rule.ignore_aggregates && topology.is_aggregate_pair(pair.0, pair.1))
+                        || (rule.ignore_connected_ports && topology.are_connected(pair.0, pair.1));
                     if filtered || (dedup_across_rules && !seen_pairs.insert(pair)) {
                         continue;
                     }
-
                     let owner = canonical_owner_tile(
-                        &outer_entry.aabb,
-                        &inner_entry.aabb,
+                        &outer_e.aabb,
+                        &inner_e.aabb,
                         half_margin,
                         self.tile_size_m,
                         tlas.storeys(),
@@ -213,7 +180,6 @@ impl ClashMatrix {
                 }
             }
         }
-
         for (tile, mut pairs) in tile_buckets {
             pairs.sort_unstable();
             pairs.dedup();
@@ -223,7 +189,6 @@ impl ClashMatrix {
         }
         Ok(())
     }
-
     /// Собирает детерминированный отсортированный список уникальных кандидатных пар.
     pub fn collect_candidate_pairs(
         &self,
@@ -250,7 +215,6 @@ fn validate_tile_size(tile_size_m: f64) -> Result<(), GeoError> {
     }
     Ok(())
 }
-
 /// Проверяет неотрицательность и конечность допусков правила, возвращая `total_margin`.
 fn validate_rule_margin(rule: &ClashRule) -> Result<f64, GeoError> {
     if !rule.expansion_m.is_finite() || rule.expansion_m < 0.0 {
@@ -271,7 +235,6 @@ fn validate_rule_margin(rule: &ClashRule) -> Result<f64, GeoError> {
     }
     Ok(total_margin)
 }
-
 /// Вычисляет симметричный канонический тайл-владелец пары по центру пересечения расширенных `Aabb3`.
 fn canonical_owner_tile(
     aabb_a: &Aabb3,
@@ -280,13 +243,12 @@ fn canonical_owner_tile(
     tile_size_m: f64,
     storeys: &StoreyTable,
 ) -> Result<TileCoord, GeoError> {
-    let expanded_a = aabb_a.expanded(pad)?;
-    let expanded_b = aabb_b.expanded(pad)?;
-    let center = if let Some(inter) = expanded_a.intersection_box(&expanded_b) {
+    let (exp_a, exp_b) = (aabb_a.expanded(pad)?, aabb_b.expanded(pad)?);
+    let center = if let Some(inter) = exp_a.intersection_box(&exp_b) {
         inter.center()
     } else {
         // Симметричная средняя точка на случай `1 ULP` погрешности `f64` при `d == total_margin`.
-        (expanded_a.min().max(expanded_b.min()) + expanded_a.max().min(expanded_b.max())) * 0.5
+        (exp_a.min().max(exp_b.min()) + exp_a.max().min(exp_b.max())) * 0.5
     };
     let tx = floor_div_i32(center.x, tile_size_m)?;
     let ty = floor_div_i32(center.y, tile_size_m)?;
@@ -296,7 +258,6 @@ fn canonical_owner_tile(
         ty,
     })
 }
-
 /// Точно вычисляет `floor(coord / tile_size_m)` с переводом в `i32` без сужающих `as`-кастов.
 fn floor_div_i32(coord: f64, tile_size_m: f64) -> Result<i32, GeoError> {
     let floored = (coord / tile_size_m).floor();
@@ -313,7 +274,6 @@ fn floor_div_i32(coord: f64, tile_size_m: f64) -> Result<i32, GeoError> {
     if floored.abs() < 0.5 {
         return Ok(0);
     }
-
     // Декодируем целое `IEEE-754` `f64` в диапазоне `[i32::MIN, i32::MAX]` строго через `to_bits()`.
     let bits = floored.to_bits();
     let is_negative = (bits >> 63) != 0;
@@ -323,16 +283,10 @@ fn floor_div_i32(coord: f64, tile_size_m: f64) -> Result<i32, GeoError> {
     }
     let mantissa = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
     let magnitude = mantissa >> 52u64.saturating_sub(exponent_biased - 1023);
-
-    if is_negative {
-        if magnitude == (1u64 << 31) {
-            return Ok(i32::MIN);
-        }
-        let mag_i32 = i32::try_from(magnitude)
-            .map_err(|_| GeoError::BudgetExceeded("индекс тайла переполняет i32"))?;
-        Ok(-mag_i32)
-    } else {
-        i32::try_from(magnitude)
-            .map_err(|_| GeoError::BudgetExceeded("индекс тайла переполняет i32"))
+    if is_negative && magnitude == (1u64 << 31) {
+        return Ok(i32::MIN);
     }
+    let mag = i32::try_from(magnitude)
+        .map_err(|_| GeoError::BudgetExceeded("индекс тайла переполняет i32"))?;
+    Ok(if is_negative { -mag } else { mag })
 }

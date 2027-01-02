@@ -1,7 +1,7 @@
 //! Структуры этажей (`StoreyTable`), связей пошардового `IFC`-инжеста (`ShardIngestOutput`),
 //! портов (`PortEndpoint`) и макро-топологии здания (`MacroNode`/`MacroEdge`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::DVec3;
@@ -9,12 +9,17 @@ use normacore_core::{EntityId, FederationDiscipline, IfcSchemaVersion, ShardId};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AnalyticRefineSource, TlasEntry, TlasPart};
-use crate::types::{GeoError, ShardCoordMode, StoreyId, SystemId};
+use crate::types::{GeoError, MAX_STOREYS, ShardCoordMode, StoreyId, SystemId, validated_serde};
+
+/// Проверяет конечность и строгую положительность физического параметра в метрах/м².
+fn is_positive_finite(val: f64) -> bool {
+    val.is_finite() && val > 0.0
+}
 
 /// Сведения об одном этаже федерации в `StoreyTable`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoreyInfo {
-    /// Нормализованный идентификатор этажа (`0..n`, снизу вверх).
+    /// Непрозрачный стабильный идентификатор этажа (вертикальный порядок задаёт `StoreyTable`).
     pub id: StoreyId,
     /// Человекочитаемое имя этажа (`IfcBuildingStorey.Name`).
     pub name: String,
@@ -26,16 +31,44 @@ pub struct StoreyInfo {
 ///
 /// Разбивает ось Z на смежные неперекрывающиеся полуинтервалы `(-∞, z_1), [z_1, z_2), ..., [z_k, +∞)`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct StoreyTable {
     /// Этажи, строго отсортированные по возрастанию `elevation_m`.
     storeys: Vec<StoreyInfo>,
 }
+validated_serde!(StoreyTable);
 
 impl StoreyTable {
+    /// Валидирует инварианты `StoreyTable` при десериализации (лимит, конечность, уникальность, порядок).
+    fn validate(&self) -> Result<(), GeoError> {
+        if self.storeys.len() > MAX_STOREYS {
+            return Err(GeoError::BudgetExceeded("StoreyTable: лимит MAX_STOREYS"));
+        }
+        let mut seen = HashSet::with_capacity(self.storeys.len());
+        let mut prev_elev: Option<f64> = None;
+        for info in &self.storeys {
+            if !info.elevation_m.is_finite() {
+                return Err(GeoError::InvalidGeometry(
+                    "StoreyTable: неконечный elevation_m",
+                ));
+            }
+            if !seen.insert(info.id) {
+                return Err(GeoError::InvalidGeometry("StoreyTable: дубль StoreyId"));
+            }
+            if prev_elev.is_some_and(|prev| prev > info.elevation_m) {
+                return Err(GeoError::InvalidGeometry(
+                    "StoreyTable: порядок elevation_m",
+                ));
+            }
+            prev_elev = Some(info.elevation_m);
+        }
+        Ok(())
+    }
     /// Допуск сшивки отметок этажей между разными шардами (АР/КР/ОВ) в метрах.
     pub const MERGE_TOLERANCE_M: f64 = 0.15;
 
-    /// Регистрирует этаж или возвращает существующий `StoreyId` в пределах `±0.15 м`.
+    /// Регистрирует этаж или возвращает ближайший существующий `StoreyId` в пределах `±0.15 м`.
+    /// При равном расстоянии выбирается этаж с меньшей отметкой `elevation_m`.
     pub fn register_or_merge(
         &mut self,
         name: impl Into<String>,
@@ -47,18 +80,32 @@ impl StoreyTable {
         if let Some(existing) = self
             .storeys
             .iter()
-            .find(|s| (s.elevation_m - elevation_m).abs() <= Self::MERGE_TOLERANCE_M)
+            .filter(|s| (s.elevation_m - elevation_m).abs() <= Self::MERGE_TOLERANCE_M)
+            .min_by(|a, b| {
+                (a.elevation_m - elevation_m)
+                    .abs()
+                    .total_cmp(&(b.elevation_m - elevation_m).abs())
+                    .then_with(|| a.elevation_m.total_cmp(&b.elevation_m))
+            })
         {
             return Ok(existing.id);
         }
-        let next_idx = i32::try_from(self.storeys.len())
-            .map_err(|_| GeoError::BudgetExceeded("переполнение числа этажей"))?;
+        if self.storeys.len() >= MAX_STOREYS {
+            return Err(GeoError::BudgetExceeded("превышен лимит MAX_STOREYS"));
+        }
+        let next_idx = match self.storeys.iter().map(|s| s.id.0).max() {
+            Some(max_id) => max_id
+                .checked_add(1)
+                .ok_or(GeoError::BudgetExceeded("переполнение числа этажей"))?,
+            None => 0,
+        };
         let id = StoreyId(next_idx);
-        self.storeys.push(StoreyInfo {
+        let info = StoreyInfo {
             id,
             name: name.into(),
             elevation_m,
-        });
+        };
+        self.storeys.push(info);
         self.storeys
             .sort_by(|a, b| a.elevation_m.total_cmp(&b.elevation_m));
         Ok(id)
@@ -97,7 +144,7 @@ impl StoreyTable {
         let z_max = self
             .storeys
             .get(pos + 1)
-            .map_or(f64::INFINITY, |next| next.elevation_m);
+            .map_or(f64::INFINITY, |n| n.elevation_m);
         (z_min, z_max)
     }
 
@@ -117,6 +164,7 @@ impl StoreyTable {
 
 /// Геометрическая точка подключения (торец/порт) инженерного элемента для fallback-стыковки.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PortEndpoint {
     /// Владелец торца/порта.
     pub entity_id: EntityId,
@@ -126,6 +174,19 @@ pub struct PortEndpoint {
     pub axis: Option<DVec3>,
     /// Инженерная система элемента (`IfcSystem`).
     pub system_id: Option<SystemId>,
+}
+validated_serde!(PortEndpoint);
+
+impl PortEndpoint {
+    /// Проверяет конечность позиции и оси торца при десериализации.
+    fn validate(&self) -> Result<(), GeoError> {
+        if !self.position.is_finite() || !self.axis.is_none_or(DVec3::is_finite) {
+            return Err(GeoError::InvalidGeometry(
+                "PortEndpoint: неконечные position/axis",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Связь границы помещения с ограждающей конструкцией (`IfcRelSpaceBoundary`).
@@ -152,6 +213,7 @@ pub struct DoorFillingLink {
 
 /// Узел макро-топологического графа здания (`MacroTopologyGraph` на `petgraph::StableGraph`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum MacroNode {
     /// Этаж здания.
     Storey {
@@ -188,9 +250,27 @@ pub enum MacroNode {
         slope_length_3d_m: f64,
     },
 }
+validated_serde!(MacroNode);
+
+impl MacroNode {
+    /// Проверяет конечность и положительность числовых параметров узла `MacroNode`.
+    fn validate(&self) -> Result<(), GeoError> {
+        let ok = match *self {
+            Self::Storey { elevation_m, .. } => elevation_m.is_finite(),
+            Self::Space { .. } => true,
+            Self::Door { clear_width_m, .. } => is_positive_finite(clear_width_m),
+            Self::StairFlight {
+                slope_length_3d_m, ..
+            } => is_positive_finite(slope_length_3d_m),
+        };
+        ok.then_some(())
+            .ok_or(GeoError::InvalidGeometry("MacroNode: невалидный параметр"))
+    }
+}
 
 /// Направленное/связующее ребро макро-топологического графа здания.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum MacroEdge {
     /// Смежность двух помещений через общую ограждающую конструкцию (для `FireBarrier`).
     AdjacentSpace {
@@ -214,6 +294,21 @@ pub enum MacroEdge {
         /// Площадь горизонтального перекрытия в м².
         overlap_area_m2: f64,
     },
+}
+validated_serde!(MacroEdge);
+
+impl MacroEdge {
+    /// Проверяет конечность и положительность числовых параметров ребра `MacroEdge`.
+    fn validate(&self) -> Result<(), GeoError> {
+        let ok = match *self {
+            Self::AdjacentSpace { .. } => true,
+            Self::DoorPortal { clear_width_m, .. } => is_positive_finite(clear_width_m),
+            Self::StairConnection { slope_length_3d_m } => is_positive_finite(slope_length_3d_m),
+            Self::VerticalOverlap { overlap_area_m2 } => is_positive_finite(overlap_area_m2),
+        };
+        ok.then_some(())
+            .ok_or(GeoError::InvalidGeometry("MacroEdge: невалидный параметр"))
+    }
 }
 
 /// Метаданные входного `IFC`-шарда для пошардового инжеста в `ModelFederation`.

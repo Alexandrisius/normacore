@@ -2,8 +2,9 @@
 //! бюджет памяти `MemoryBudget` и координатный канон `ShardCoordMode` (`normacore-geo`).
 
 use glam::DVec3;
+use glamx::DPose3;
 use normacore_core::{EntityId, FederationError, GeometryQuality};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::primitives::{Aabb3, AnalyticPrimitive};
@@ -28,6 +29,26 @@ pub const MAX_OBJ_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STEP_SUBGRAPH_BYTES: usize = 2 * 1024 * 1024;
 /// Максимальное число вершин одного `2D`-полигона в `i_overlay`.
 pub const MAX_FOOTPRINT_VERTICES: usize = 16_384;
+/// Максимальное число записей в бинарном индексе `BlasStore` (защита от `DoS`).
+pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
+/// Максимальный размер файла индекса `BlasStore` в байтах (64 МБ).
+pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Максимальное число геометрических торцов в `PortTopology` (защита от `DoS`).
+pub const MAX_PORT_ENDPOINTS: usize = 2_000_000;
+/// Максимальное число соседних стыков на один торец в `PortTopology`.
+pub const MAX_PORT_NEIGHBORS_PER_ENDPOINT: usize = 64;
+/// Максимальное число этажей в таблице `StoreyTable` федерации.
+pub const MAX_STOREYS: usize = 1_024;
+/// Верхний защитный предел объёма кэша `MemoryBudget` в байтах (64 ГБ).
+pub const MAX_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024 * 1024;
+/// Верхний защитный предел числа записей `MemoryBudget`.
+pub const MAX_MEMORY_BUDGET_ENTRIES: usize = 10_000_000;
+
+/// Проверяет конечность всех компонент `DPose3` и нормированность кватерниона поворота.
+#[must_use]
+pub fn is_valid_pose(pose: &DPose3) -> bool {
+    pose.is_finite() && pose.rotation.is_normalized()
+}
 
 /// Трёхмерная точка в двойной точности (`f64`) в локальной системе модели (метры).
 ///
@@ -79,7 +100,11 @@ pub struct BlasId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SystemId(pub u32);
 
-/// Плотный идентификатор этажа федерации (`StoreyTable`), упорядоченный снизу вверх по отметке Z.
+/// Непрозрачный стабильный идентификатор этажа федерации (`StoreyTable`) при инкрементальном
+/// добавлении шардов.
+///
+/// Вертикальный порядок этажей снизу вверх задаётся исключительно методами `StoreyTable`
+/// (`storeys()`, `storey_above()`, `z_interval_for()`), а не сравнением `StoreyId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct StoreyId(pub i32);
 
@@ -191,34 +216,68 @@ impl<T> GeoResult<T> {
     }
 }
 
+/// Макрос валидирующей сериализации поверх `#[serde(remote = "Self")]` без дублирования DTO.
+macro_rules! validated_serde {
+    ($ty:ty) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, s)
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let val = Self::deserialize(d)?;
+                val.validate().map_err(serde::de::Error::custom)?;
+                Ok(val)
+            }
+        }
+    };
+    (map $ty:ty, $f:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, s)
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let raw = Self::deserialize(d)?;
+                ($f)(raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+pub(crate) use validated_serde;
+
 /// Адаптивный бюджет оперативной памяти LRU-кэша `BlasStore` (`ADR-0002`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+///
+/// Параметр конфигурации хоста с верхним защитным пределом (`MAX_MEMORY_BUDGET_BYTES` = 64 ГБ,
+/// `MAX_MEMORY_BUDGET_ENTRIES` = 10 000 000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct MemoryBudget {
     /// Максимальный суммарный объём кэшированных `BlasMesh` в байтах.
     max_bytes: usize,
     /// Максимальное число кэшированных шаблонов `BlasMesh`.
     max_entries: usize,
 }
-
-/// Непроверенный DTO для валидирующей десериализации `MemoryBudget`.
-#[derive(Deserialize)]
-struct RawMemoryBudget {
-    /// Максимум байт.
-    max_bytes: usize,
-    /// Максимум записей.
-    max_entries: usize,
-}
-
-impl<'de> Deserialize<'de> for MemoryBudget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawMemoryBudget::deserialize(deserializer)?;
-        Self::try_new(raw.max_bytes, raw.max_entries).map_err(serde::de::Error::custom)
-    }
-}
+validated_serde!(map MemoryBudget, |b: Self| Self::try_new(b.max_bytes, b.max_entries));
 
 impl MemoryBudget {
     /// Создаёт бюджет памяти LRU (`0` допускается для режима без кэширования).
+    ///
+    /// Параметр конфигурации хоста: значения выше `MAX_MEMORY_BUDGET_BYTES` (64 ГБ) или
+    /// `MAX_MEMORY_BUDGET_ENTRIES` отклоняются с `GeoError::BudgetExceeded`.
     pub const fn try_new(max_bytes: usize, max_entries: usize) -> Result<Self, GeoError> {
+        if max_bytes > MAX_MEMORY_BUDGET_BYTES {
+            return Err(GeoError::BudgetExceeded(
+                "превышен верхний предел MemoryBudget::max_bytes (64 ГБ)",
+            ));
+        }
+        if max_entries > MAX_MEMORY_BUDGET_ENTRIES {
+            return Err(GeoError::BudgetExceeded(
+                "превышен верхний предел MemoryBudget::max_entries",
+            ));
+        }
         Ok(Self {
             max_bytes,
             max_entries,

@@ -15,7 +15,7 @@ pub use crate::ingest_types::{
 };
 use crate::types::{
     Aabb3, AnalyticPrimitive, BlasId, GeoElementKind, GeoError, MAX_COMPONENTS_PER_MESH, StoreyId,
-    SystemId,
+    SystemId, is_valid_pose, validated_serde,
 };
 
 /// Инстанцированный дедуплицированный треугольный меш `BLAS` в локальной системе части (`f64`).
@@ -150,10 +150,12 @@ impl BlasMesh {
         self.estimated_bytes
     }
 
-    /// Вычисляет мировой `Aabb3` меша под заданной позой `pose` (`DPose3`).
+    /// Вычисляет мировой `Aabb3` меша под валидной позой `pose` (`DPose3`).
     pub fn world_aabb(&self, pose: &DPose3) -> Result<Aabb3, GeoError> {
-        if !pose.is_finite() {
-            return Err(GeoError::InvalidGeometry("неконечная поза DPose3"));
+        if !is_valid_pose(pose) {
+            return Err(GeoError::InvalidGeometry(
+                "неконечная или ненормированная поза DPose3",
+            ));
         }
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = DVec3::splat(f64::NEG_INFINITY);
@@ -236,6 +238,7 @@ pub trait ExternalBrepFallback: Send + Sync {
 
 /// Геометрическое представление одной части элемента в `TlasTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum TlasPartKind {
     /// Аналитический примитив Tier A (0,000 мм ошибки хорды).
     Analytic(AnalyticPrimitive),
@@ -247,12 +250,31 @@ pub enum TlasPartKind {
         chord_error_m: f64,
     },
 }
+validated_serde!(TlasPartKind);
+
+impl TlasPartKind {
+    /// Проверяет инварианты вида части: для `Mesh` требуется конечный `chord_error_m >= 0`.
+    pub fn validate(&self) -> Result<(), GeoError> {
+        match self {
+            Self::Analytic(_) => Ok(()),
+            Self::Mesh { chord_error_m, .. }
+                if chord_error_m.is_finite() && *chord_error_m >= 0.0 =>
+            {
+                Ok(())
+            }
+            Self::Mesh { .. } => Err(GeoError::InvalidGeometry(
+                "TlasPartKind::Mesh требует конечный chord_error_m >= 0",
+            )),
+        }
+    }
+}
 
 /// Одна геометрическая часть элемента в плоском `CSR`-пуле `TlasTable::parts_pool`.
 ///
 /// Геометрия части всегда задаётся напрямую через `world_pose` (без повторного умножения на `entry.pose`),
 /// что исключает двойные сдвиги при агрегации `IfcRelAggregates`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct TlasPart {
     /// Вид геометрии части (Tier A или ссылка на Tier B).
     pub kind: TlasPartKind,
@@ -261,9 +283,24 @@ pub struct TlasPart {
     /// Мировой ограничивающий параллелепипед части в локальной системе федерации.
     pub world_aabb: Aabb3,
 }
+validated_serde!(TlasPart);
+
+impl TlasPart {
+    /// Проверяет инварианты части: валидность `kind` и конечную нормированную `world_pose`.
+    pub fn validate(&self) -> Result<(), GeoError> {
+        self.kind.validate()?;
+        if !is_valid_pose(&self.world_pose) {
+            return Err(GeoError::InvalidGeometry(
+                "TlasPart содержит неконечную или ненормированную world_pose",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Компактная запись элемента в `TlasTable` (0 отдельных heap-аллокаций `Vec` на элемент!).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct TlasEntry {
     /// Сквозной идентификатор элемента в `ModelFederation`.
     pub entity_id: EntityId,
@@ -287,4 +324,17 @@ pub struct TlasEntry {
     pub part_offset: u32,
     /// Число частей элемента в `TlasTable::parts_pool` (`0` для `Failed` / бестелесных).
     pub part_count: u16,
+}
+validated_serde!(TlasEntry);
+
+impl TlasEntry {
+    /// Проверяет инварианты записи `TLAS`: конечность и нормированность опорной позы `pose`.
+    pub fn validate(&self) -> Result<(), GeoError> {
+        if !is_valid_pose(&self.pose) {
+            return Err(GeoError::InvalidGeometry(
+                "TlasEntry содержит неконечную или ненормированную pose",
+            ));
+        }
+        Ok(())
+    }
 }

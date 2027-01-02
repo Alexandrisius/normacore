@@ -8,12 +8,15 @@ use std::fmt::{Debug, Display};
 
 use glam::{DQuat, DVec3, EulerRot};
 use glamx::DPose3;
+use normacore_core::{EntityId, GeometryQuality};
 use normacore_geo::{
-    Aabb3, AnalyticPrimitive, BlasMesh, Footprint2D, GWN_INSIDE_THRESHOLD, GWN_OUTSIDE_THRESHOLD,
-    GeoError, GeoResult, GwnClass, GwnEval, HollowShape, IndeterminateReason,
-    MAX_COMPONENTS_PER_MESH, MAX_FOOTPRINT_VERTICES, MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY,
-    ShardCoordMode, check_hollow_containment, classify_gwn, compute_shard_rtc, contour_signed_area,
-    extract_component_samples, horizontal_footprint_distance, overlay_intersection_area,
+    Aabb3, AnalyticPrimitive, BlasId, BlasMesh, Footprint2D, GWN_INSIDE_THRESHOLD,
+    GWN_OUTSIDE_THRESHOLD, GeoElementKind, GeoError, GeoResult, GwnClass, GwnEval, HollowShape,
+    IndeterminateReason, MAX_COMPONENTS_PER_MESH, MAX_FOOTPRINT_VERTICES, MAX_MEMORY_BUDGET_BYTES,
+    MAX_MEMORY_BUDGET_ENTRIES, MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY, MemoryBudget,
+    ShardCoordMode, StoreyId, TlasEntry, TlasPart, TlasPartKind, check_hollow_containment,
+    classify_gwn, compute_shard_rtc, contour_signed_area, extract_component_samples,
+    horizontal_footprint_distance, is_valid_pose, overlay_intersection_area,
     project_trimesh_footprint, volumetric_penetration_lower_bound, winding_number_eval,
     winding_number_point,
 };
@@ -982,7 +985,7 @@ fn footprint_l_shaped_room_projection_non_convex_area_and_cutout() -> TestResult
     assert_eq!(footprints.len(), 1);
 
     let l_room = &footprints[0];
-    assert_eq!(l_room.holes.len(), 0);
+    assert_eq!(l_room.holes().len(), 0);
     // Площадь буквы `Г` равна `3.0 м²` (у `convex hull` было бы `3.5 м²`, у `AABB` — `4.0 м²`).
     assert_near(l_room.area(), 3.0, 1e-6, "L-room area")?;
 
@@ -1247,7 +1250,7 @@ fn footprint_try_new_enforces_max_footprint_vertices_limit() -> TestResult {
     let max_u32 = u32::try_from(MAX_FOOTPRINT_VERTICES)?;
     let exact_ring = make_regular_polygon(max_u32, 10.0);
     let ok_fp = Footprint2D::try_new(exact_ring, Vec::new())?;
-    assert_eq!(ok_fp.outer.len(), MAX_FOOTPRINT_VERTICES);
+    assert_eq!(ok_fp.outer().len(), MAX_FOOTPRINT_VERTICES);
 
     // Превышение на 1 вершину во внешнем контуре -> `GeoError::BudgetExceeded`.
     let too_many_outer = make_regular_polygon(max_u32 + 1, 10.0);
@@ -2383,4 +2386,624 @@ proptest! {
             "distance(TriMesh×Cylinder) нарушил SO(3)+RTC инвариантность: ref={dist_ref}, rot={dist_rot}, |Δ|={delta}"
         );
     }
+}
+
+// =================================================================================================
+// 7. Регрессионные тесты Волны 1 ревью PR 3A-1 (ориентация, NonZero, позы, 0-ULP, serde, GWN)
+// =================================================================================================
+
+/// Кортеж вершин и треугольников синтетического меша в тестах.
+type MeshGeometry = (Vec<DVec3>, Vec<[u32; 3]>);
+
+/// Строит замкнутый подразделённый параллелепипед `[min, max]` с `divs` разбиениями на ребро (`6 * divs^2 + 2` вершин).
+fn make_subdivided_box_mesh(
+    min: DVec3,
+    max: DVec3,
+    divs: u32,
+) -> Result<MeshGeometry, Box<dyn Error>> {
+    let side = usize::try_from(divs)? + 1;
+    let mut grid_idx: Vec<Option<u32>> = vec![None; side * side * side];
+    let mut vertices = Vec::new();
+    let denom = f64::from(divs);
+    let span = max - min;
+
+    // Нумеруем только поверхностные узлы сетки в детерминированном лексикографическом порядке.
+    for ix in 0_u32..=divs {
+        for iy in 0_u32..=divs {
+            for iz in 0_u32..=divs {
+                let on_boundary =
+                    ix == 0 || ix == divs || iy == 0 || iy == divs || iz == 0 || iz == divs;
+                if !on_boundary {
+                    continue;
+                }
+                let idx = u32::try_from(vertices.len())?;
+                let flat = (usize::try_from(ix)? * side + usize::try_from(iy)?) * side
+                    + usize::try_from(iz)?;
+                grid_idx[flat] = Some(idx);
+                let frac = DVec3::new(
+                    f64::from(ix) / denom,
+                    f64::from(iy) / denom,
+                    f64::from(iz) / denom,
+                );
+                vertices.push(min + span * frac);
+            }
+        }
+    }
+
+    let lookup = |(gx, gy, gz): (u32, u32, u32)| -> Result<u32, Box<dyn Error>> {
+        let flat =
+            (usize::try_from(gx)? * side + usize::try_from(gy)?) * side + usize::try_from(gz)?;
+        grid_idx
+            .get(flat)
+            .copied()
+            .flatten()
+            .ok_or_else(|| "отсутствует поверхностная вершина подразделённой сетки".into())
+    };
+
+    let mut indices = Vec::with_capacity(usize::try_from(divs)? * usize::try_from(divs)? * 12);
+    // Для каждой из 6 граней задаём обход `(u, v)` так, чтобы `u × v` смотрел наружу (`CCW`).
+    let mut push_face = |coord: fn(u32, u32, u32) -> (u32, u32, u32)| -> TestResult {
+        for u in 0_u32..divs {
+            for v in 0_u32..divs {
+                let v0 = lookup(coord(u, v, divs))?;
+                let v1 = lookup(coord(u + 1, v, divs))?;
+                let v2 = lookup(coord(u + 1, v + 1, divs))?;
+                let v3 = lookup(coord(u, v + 1, divs))?;
+                indices.push([v0, v1, v2]);
+                indices.push([v0, v2, v3]);
+            }
+        }
+        Ok(())
+    };
+    push_face(|u, v, d| (u, v, d))?;
+    push_face(|u, v, _| (v, u, 0))?;
+    push_face(|u, v, d| (d, u, v))?;
+    push_face(|u, v, _| (0, v, u))?;
+    push_face(|u, v, d| (v, d, u))?;
+    push_face(|u, v, _| (u, 0, v))?;
+    Ok((vertices, indices))
+}
+
+/// Проверяет, что все геометрические методы с невалидной позой `bad_pose` отрабатывают `Fail-Closed` без паник.
+fn assert_invalid_pose_guards_fail_closed(
+    bad_pose: &DPose3,
+    mesh: &BlasMesh,
+    prim: AnalyticPrimitive,
+    label: &str,
+) -> TestResult {
+    // Все 4 метода `AnalyticPrimitive`: `world_aabb`, `contains`, `surface_distance`, `sample_world_points`.
+    assert_invalid_geometry(prim.world_aabb(bad_pose), label)?;
+    assert!(
+        !prim.contains_world_point(bad_pose, DVec3::ZERO),
+        "{label}: contains_world_point обязан возвращать false"
+    );
+    let surf_dist = prim.surface_distance_to_world_point(bad_pose, DVec3::ZERO);
+    assert!(
+        surf_dist.is_nan(),
+        "{label}: surface_distance_to_world_point обязан возвращать NaN, получено {surf_dist}"
+    );
+    assert!(
+        prim.sample_world_points(bad_pose).is_empty(),
+        "{label}: sample_world_points обязан возвращать пустой вектор"
+    );
+
+    // `BlasMesh::world_aabb` и двусторонние GWN-проверки на обоих аргументах.
+    assert_invalid_geometry(mesh.world_aabb(bad_pose), label)?;
+    for (pa, pb) in [(bad_pose, &DPose3::IDENTITY), (&DPose3::IDENTITY, bad_pose)] {
+        assert_eq!(
+            check_hollow_containment(HollowShape::Mesh(mesh), pa, HollowShape::Analytic(prim), pb),
+            GeoResult::Indeterminate(IndeterminateReason::NonFiniteInput)
+        );
+        assert_eq!(
+            volumetric_penetration_lower_bound(
+                HollowShape::Mesh(mesh),
+                pa,
+                HollowShape::Analytic(prim),
+                pb,
+                0.0,
+            ),
+            GeoResult::Indeterminate(IndeterminateReason::NonFiniteInput)
+        );
+    }
+    Ok(())
+}
+
+/// Проверяет нормализацию ориентации (`outer -> CCW`, `hole -> CW`) и валидирующую `serde_json`-десериализацию `Footprint2D`.
+#[test]
+fn footprint_try_new_normalizes_orientation_and_serde_validates() -> TestResult {
+    // Вход с `CW` внешним контуром и `CCW` дырой обязан нормализоваться к `CCW outer` и `CW hole`.
+    let cw_outer = vec![[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
+    let ccw_hole = vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0]];
+    assert!(contour_signed_area(&cw_outer) < 0.0);
+    assert!(contour_signed_area(&ccw_hole) > 0.0);
+
+    let normalized = Footprint2D::try_new(cw_outer, vec![ccw_hole])?;
+    assert!(contour_signed_area(normalized.outer()) > 0.0);
+    assert_near(
+        contour_signed_area(normalized.outer()),
+        100.0,
+        1e-12,
+        "normalized outer CCW area",
+    )?;
+    assert_eq!(normalized.holes().len(), 1);
+    assert!(contour_signed_area(&normalized.holes()[0]) < 0.0);
+    assert_near(
+        contour_signed_area(&normalized.holes()[0]),
+        -16.0,
+        1e-12,
+        "normalized hole CW area",
+    )?;
+    assert_near(normalized.area(), 84.0, 1e-12, "normalized polygon area")?;
+
+    // `serde_json` round-trip валидного `Footprint2D` и нормализация `CW`-контура из сырого JSON.
+    let encoded = serde_json::to_string(&normalized)?;
+    let decoded: Footprint2D = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, normalized);
+
+    let raw_cw_json = r#"{"outer":[[0.0,0.0],[0.0,4.0],[4.0,4.0],[4.0,0.0]],"holes":[[[1.0,1.0],[2.0,1.0],[2.0,2.0],[1.0,2.0]]]}"#;
+    let parsed_cw: Footprint2D = serde_json::from_str(raw_cw_json)?;
+    assert!(contour_signed_area(parsed_cw.outer()) > 0.0);
+    assert!(contour_signed_area(&parsed_cw.holes()[0]) < 0.0);
+    assert_near(parsed_cw.area(), 15.0, 1e-12, "deserialized CW JSON area")?;
+
+    // Невалидные JSON-входы (`< 3` вершин, `NaN`/строка/null) обязаны отклоняться.
+    for broken_json in [
+        r#"{"outer":[[0.0,0.0],[1.0,0.0]],"holes":[]}"#,
+        r#"{"outer":[[0.0,0.0],[4.0,0.0],[4.0,4.0]],"holes":[[[1.0,1.0],[2.0,1.0]]]}"#,
+        r#"{"outer":[[0.0,0.0],["NaN",0.0],[1.0,1.0]],"holes":[]}"#,
+        r#"{"outer":[[0.0,0.0],[NaN,0.0],[1.0,1.0]],"holes":[]}"#,
+        r#"{"outer":[[0.0,0.0],[null,0.0],[1.0,1.0]],"holes":[]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Footprint2D>(broken_json).is_err(),
+            "невалидный JSON {broken_json} обязан отклоняться десериализатором Footprint2D"
+        );
+    }
+
+    // Контур с `MAX_FOOTPRINT_VERTICES + 1` вершинами в JSON обязан отклоняться лимитом бюджета.
+    let oversized_ring = make_regular_polygon(u32::try_from(MAX_FOOTPRINT_VERTICES)? + 1, 10.0);
+    let oversized_json = format!(
+        r#"{{"outer":{},"holes":[]}}"#,
+        serde_json::to_string(&oversized_ring)?
+    );
+    assert!(
+        serde_json::from_str::<Footprint2D>(&oversized_json).is_err(),
+        "JSON с MAX_FOOTPRINT_VERTICES + 1 вершинами обязан отклоняться"
+    );
+    Ok(())
+}
+
+/// Проверяет `FillRule::NonZero` в `overlay_intersection_area`: дублирующиеся и перекрывающиеся полигоны не аннигилируют.
+#[test]
+fn footprint_overlay_intersection_overlapping_subjects_nonzero() -> TestResult {
+    let base_rect = make_rect_footprint(0.0, 0.0, 4.0, 3.0)?;
+    assert_near(base_rect.area(), 12.0, 1e-12, "base rect area")?;
+
+    // Два одинаковых контура в `subj` при `FillRule::EvenOdd` давали `0.0`, а при `NonZero` — `fp.area()`.
+    let dup_subj_area = overlay_intersection_area(
+        &[base_rect.clone(), base_rect.clone()],
+        std::slice::from_ref(&base_rect),
+    )?;
+    assert_near(
+        dup_subj_area,
+        base_rect.area(),
+        1e-6,
+        "duplicate subject under NonZero",
+    )?;
+
+    let dup_both_area = overlay_intersection_area(
+        &[base_rect.clone(), base_rect.clone()],
+        &[base_rect.clone(), base_rect.clone()],
+    )?;
+    assert_near(
+        dup_both_area,
+        base_rect.area(),
+        1e-6,
+        "duplicate subject and clip under NonZero",
+    )?;
+
+    // Два частично перекрывающихся прямоугольника `[0,4]×[0,3]` и `[2,6]×[1,4]` (пересечение `2×2 = 4 м²`):
+    // точная площадь их объединения `12 + 12 - 4 = 20 м²` (при `EvenOdd` было бы `16 м²`).
+    let first_rect = make_rect_footprint(0.0, 0.0, 4.0, 3.0)?;
+    let second_rect = make_rect_footprint(2.0, 1.0, 6.0, 4.0)?;
+    let enclosing_clip = make_rect_footprint(-1.0, -1.0, 7.0, 5.0)?;
+    let union_area = overlay_intersection_area(&[first_rect, second_rect], &[enclosing_clip])?;
+    assert_near(
+        union_area,
+        20.0,
+        1e-6,
+        "partially overlapping subjects union area",
+    )?;
+    Ok(())
+}
+
+/// Проверяет отказ `project_trimesh_footprint` на `NaN`/`Inf` вершинах и нулевом/ненормированном кватернионе.
+#[test]
+fn footprint_project_rejects_nan_vertices_and_unnormalized_pose() -> TestResult {
+    let valid_verts = [
+        DVec3::new(0.0, 0.0, 0.0),
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(0.0, 2.0, 0.0),
+    ];
+    let tris = [[0_u32, 1, 2]];
+
+    // Вершины с `NaN`, `+Inf` и `-Inf` обязаны давать `GeoError::InvalidGeometry`.
+    let nan_verts = [
+        DVec3::new(f64::NAN, 0.0, 0.0),
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(0.0, 2.0, 0.0),
+    ];
+    let pos_inf_verts = [
+        DVec3::new(0.0, f64::INFINITY, 0.0),
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(0.0, 2.0, 0.0),
+    ];
+    let neg_inf_verts = [
+        DVec3::new(0.0, 0.0, f64::NEG_INFINITY),
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(0.0, 2.0, 0.0),
+    ];
+    assert_invalid_geometry(
+        project_trimesh_footprint(&nan_verts, &tris, &DPose3::IDENTITY),
+        "NaN vertex",
+    )?;
+    assert_invalid_geometry(
+        project_trimesh_footprint(&pos_inf_verts, &tris, &DPose3::IDENTITY),
+        "+Inf vertex",
+    )?;
+    assert_invalid_geometry(
+        project_trimesh_footprint(&neg_inf_verts, &tris, &DPose3::IDENTITY),
+        "-Inf vertex",
+    )?;
+
+    // Нулевой и ненормированный кватернионы обязаны отклоняться без `glam_assert!`-паники.
+    let zero_quat_pose = DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0));
+    let scaled_quat_pose = DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(2.0, 0.0, 0.0, 0.0));
+    assert_invalid_geometry(
+        project_trimesh_footprint(&valid_verts, &tris, &zero_quat_pose),
+        "zero quaternion pose",
+    )?;
+    assert_invalid_geometry(
+        project_trimesh_footprint(&valid_verts, &tris, &scaled_quat_pose),
+        "unnormalized quaternion pose",
+    )?;
+    Ok(())
+}
+
+/// Проверяет побитовую точность крайних граней `Aabb3::split_long_axis` (0 ULP) в госкоординатах и отказ при переполнении размаха.
+#[test]
+fn aabb3_split_long_axis_exact_right_edge_at_state_coords_and_overflow() -> TestResult {
+    // Вертикальный стояк длиной `123.456789 м` в госкоординатах `(500_000, 6_000_000, 150)`.
+    let riser_aabb = Aabb3::try_new(
+        STATE_ORIGIN,
+        STATE_ORIGIN + DVec3::new(0.25, 0.25, 123.456_789),
+    )?;
+    let segments = riser_aabb.split_long_axis(MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY)?;
+    assert_eq!(segments.len(), 13);
+
+    let first_seg = segments.first().ok_or("пустой список сегментов")?;
+    let last_seg = segments.last().ok_or("пустой список сегментов")?;
+    assert_eq!(
+        first_seg.min().z.to_bits(),
+        riser_aabb.min().z.to_bits(),
+        "левая граница первого сегмента обязана совпадать побитово (0 ULP)"
+    );
+    assert_eq!(
+        last_seg.max().z.to_bits(),
+        riser_aabb.max().z.to_bits(),
+        "правая граница последнего сегмента обязана совпадать побитово (0 ULP)"
+    );
+    for (idx, pair) in segments.windows(2).enumerate() {
+        assert_eq!(
+            pair[0].max().z.to_bits(),
+            pair[1].min().z.to_bits(),
+            "стык сегментов #{idx} обязан совпадать побитово (0 ULP)"
+        );
+    }
+
+    // Дополнительно проверяем побитовое совпадение вдоль оси `Y` на отметке `6_000_000 м`.
+    let horiz_aabb = Aabb3::try_new(
+        STATE_ORIGIN,
+        STATE_ORIGIN + DVec3::new(0.25, 123.456_789, 0.25),
+    )?;
+    let horiz_segs = horiz_aabb.split_long_axis(MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY)?;
+    let horiz_first = horiz_segs.first().ok_or("пустой список сегментов Y")?;
+    let horiz_last = horiz_segs.last().ok_or("пустой список сегментов Y")?;
+    assert_eq!(horiz_first.min().y.to_bits(), horiz_aabb.min().y.to_bits());
+    assert_eq!(horiz_last.max().y.to_bits(), horiz_aabb.max().y.to_bits());
+
+    // Переполнение размаха `[-1e308, 1e308]` (`span == Inf`) обязано возвращать `InvalidGeometry` без `NaN`.
+    let huge_axis_box = Aabb3::try_new(DVec3::new(0.0, 0.0, -1e308), DVec3::new(1.0, 1.0, 1e308))?;
+    let huge_cube_box = Aabb3::try_new(DVec3::splat(-1e308), DVec3::splat(1e308))?;
+    assert_invalid_geometry(
+        huge_axis_box.split_long_axis(MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY),
+        "1D span overflow [-1e308, 1e308]",
+    )?;
+    assert_invalid_geometry(
+        huge_cube_box.split_long_axis(MAX_SEGMENT_LEN_M, MAX_SEGMENTS_PER_ENTITY),
+        "3D span overflow [-1e308, 1e308]",
+    )?;
+    Ok(())
+}
+
+/// Проверяет `serde_json`-стражи десериализации `TlasPartKind`, `TlasPart`, `TlasEntry` и `MemoryBudget`.
+fn assert_tlas_and_budget_serde_guards(valid_pose: &DPose3, bad_poses: &[DPose3]) -> TestResult {
+    // `TlasPartKind::Mesh`: валидный round-trip и отказ на отрицательном `chord_error_m`.
+    let valid_kind = TlasPartKind::Mesh {
+        blas_id: BlasId(1),
+        chord_error_m: 0.001,
+    };
+    let kind_decoded: TlasPartKind = serde_json::from_str(&serde_json::to_string(&valid_kind)?)?;
+    assert_eq!(kind_decoded, valid_kind);
+
+    let bad_kind_json = serde_json::to_string(&TlasPartKind::Mesh {
+        blas_id: BlasId(1),
+        chord_error_m: -0.01,
+    })?;
+    match serde_json::from_str::<TlasPartKind>(&bad_kind_json) {
+        Err(err) => assert!(
+            err.to_string().contains("chord_error_m"),
+            "неожиданная ошибка: {err}"
+        ),
+        Ok(val) => return Err(format!("ожидалась ошибка chord_error_m, получено {val:?}").into()),
+    }
+
+    // `TlasPart` и `TlasEntry`: валидный round-trip и отказ на ненормированном/нулевом кватернионе.
+    let unit_box = Aabb3::try_new(DVec3::ZERO, DVec3::ONE)?;
+    let valid_part = TlasPart {
+        kind: valid_kind,
+        world_pose: *valid_pose,
+        world_aabb: unit_box,
+    };
+    let part_decoded: TlasPart = serde_json::from_str(&serde_json::to_string(&valid_part)?)?;
+    assert_eq!(part_decoded.kind, valid_part.kind);
+    assert_eq!(part_decoded.world_aabb, valid_part.world_aabb);
+    assert_eq!(
+        part_decoded.world_pose.translation,
+        valid_part.world_pose.translation
+    );
+    assert!(
+        part_decoded
+            .world_pose
+            .rotation
+            .angle_between(valid_part.world_pose.rotation)
+            <= 1e-14
+    );
+
+    let valid_entry = TlasEntry {
+        entity_id: EntityId(7),
+        quality: GeometryQuality::Exact,
+        kind: GeoElementKind::Wall,
+        pose: *valid_pose,
+        aabb: unit_box,
+        storey: StoreyId(0),
+        class_id: None,
+        system_id: None,
+        step_id: 42,
+        part_offset: 0,
+        part_count: 1,
+    };
+    let entry_decoded: TlasEntry = serde_json::from_str(&serde_json::to_string(&valid_entry)?)?;
+    assert_eq!(entry_decoded.entity_id, valid_entry.entity_id);
+    assert_eq!(entry_decoded.aabb, valid_entry.aabb);
+    assert_eq!(entry_decoded.pose.translation, valid_entry.pose.translation);
+    assert!(
+        entry_decoded
+            .pose
+            .rotation
+            .angle_between(valid_entry.pose.rotation)
+            <= 1e-14
+    );
+
+    for &bad_pose in bad_poses {
+        let bad_part_json = serde_json::to_string(&TlasPart {
+            world_pose: bad_pose,
+            ..valid_part
+        })?;
+        match serde_json::from_str::<TlasPart>(&bad_part_json) {
+            Err(err) => assert!(
+                err.to_string().contains("world_pose"),
+                "ошибка TlasPart: {err}"
+            ),
+            Ok(val) => {
+                return Err(format!("TlasPart обязан отклонить позу, получено {val:?}").into());
+            }
+        }
+        let bad_entry_json = serde_json::to_string(&TlasEntry {
+            pose: bad_pose,
+            ..valid_entry
+        })?;
+        match serde_json::from_str::<TlasEntry>(&bad_entry_json) {
+            Err(err) => assert!(err.to_string().contains("pose"), "ошибка TlasEntry: {err}"),
+            Ok(val) => {
+                return Err(format!("TlasEntry обязан отклонить позу, получено {val:?}").into());
+            }
+        }
+    }
+
+    // `MemoryBudget`: лимиты `MAX_MEMORY_BUDGET_BYTES` и `MAX_MEMORY_BUDGET_ENTRIES` (`BudgetExceeded`).
+    let max_budget = MemoryBudget::try_new(MAX_MEMORY_BUDGET_BYTES, MAX_MEMORY_BUDGET_ENTRIES)?;
+    let budget_decoded: MemoryBudget = serde_json::from_str(&serde_json::to_string(&max_budget)?)?;
+    assert_eq!(budget_decoded, max_budget);
+    assert!(matches!(
+        MemoryBudget::try_new(MAX_MEMORY_BUDGET_BYTES.saturating_add(1), 1024),
+        Err(GeoError::BudgetExceeded(_))
+    ));
+    assert!(matches!(
+        MemoryBudget::try_new(1024, MAX_MEMORY_BUDGET_ENTRIES.saturating_add(1)),
+        Err(GeoError::BudgetExceeded(_))
+    ));
+
+    let over_bytes_json = format!(
+        r#"{{"max_bytes":{},"max_entries":1024}}"#,
+        MAX_MEMORY_BUDGET_BYTES.saturating_add(1)
+    );
+    let over_entries_json = format!(
+        r#"{{"max_bytes":1024,"max_entries":{}}}"#,
+        MAX_MEMORY_BUDGET_ENTRIES.saturating_add(1)
+    );
+    for (label, raw) in [
+        ("max_bytes", over_bytes_json),
+        ("max_entries", over_entries_json),
+    ] {
+        match serde_json::from_str::<MemoryBudget>(&raw) {
+            Err(err) => assert!(
+                err.to_string().contains("превышен защитный лимит ресурса"),
+                "{label}: ожидалась BudgetExceeded, получено {err}"
+            ),
+            Ok(val) => return Err(format!("{label}: ожидалась ошибка, получено {val:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет `is_valid_pose`, `Fail-Closed` защиту всех геометрических методов без паник и `serde_json`-стражи `TLAS`/`MemoryBudget`.
+#[test]
+fn invalid_pose_and_serde_guards_fail_closed_without_panic() -> TestResult {
+    // 1. Валидация поз `is_valid_pose`.
+    let valid_rot_pose = DPose3::from_parts(
+        DVec3::new(1.0, -2.0, 3.0),
+        DQuat::from_rotation_y(0.75).normalize(),
+    );
+    let zero_quat_pose = DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0));
+    let scaled_quat_pose = DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(2.0, 0.0, 0.0, 0.0));
+    let nan_shift_pose = DPose3::from_translation(DVec3::new(f64::NAN, 0.0, 0.0));
+    let inf_quat_pose =
+        DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(f64::INFINITY, 0.0, 0.0, 1.0));
+
+    assert!(is_valid_pose(&DPose3::IDENTITY));
+    assert!(is_valid_pose(&valid_rot_pose));
+    assert!(!is_valid_pose(&zero_quat_pose));
+    assert!(!is_valid_pose(&scaled_quat_pose));
+    assert!(!is_valid_pose(&nan_shift_pose));
+    assert!(!is_valid_pose(&inf_quat_pose));
+
+    // 2. Все методы `AnalyticPrimitive`, `BlasMesh::world_aabb` и GWN-функции без паник в debug.
+    let unit_mesh = make_box_blas(DVec3::splat(-0.5), DVec3::splat(0.5))?;
+    let cyl = AnalyticPrimitive::try_cylinder(1.0, 0.5)?;
+    let cub = AnalyticPrimitive::try_cuboid(DVec3::splat(0.5))?;
+    for (label, bad_pose) in [
+        ("zero quat", zero_quat_pose),
+        ("scaled quat len=2", scaled_quat_pose),
+    ] {
+        assert_invalid_pose_guards_fail_closed(&bad_pose, &unit_mesh, cyl, label)?;
+        assert_invalid_pose_guards_fail_closed(&bad_pose, &unit_mesh, cub, label)?;
+    }
+
+    // 3. `serde_json`-стражи для `TlasPartKind::Mesh`, `TlasPart`, `TlasEntry` и `MemoryBudget`.
+    assert_tlas_and_budget_serde_guards(&valid_rot_pose, &[zero_quat_pose, scaled_quat_pose])
+}
+
+/// Проверяет два регрессионных случая `volumetric_penetration_lower_bound`: неоднозначный `ibox.center()` дырявого меша и локальное проникновение плотного меша (`> 300` вершин).
+#[test]
+fn gwn_volumetric_penetration_leaky_center_and_dense_local_collision() -> TestResult {
+    // 1. Дырявый куб `[-2, 2]^3` без верхней грани `+Z` и крупная плита `[-3, 30] × [-30, 3] × [2, 4]`:
+    // все пробы вершин/рёбер лежат снаружи или строго на грани (`OnSurface`), но `ibox.center() = (0, 0, 2)`
+    // попадает в центр дыры (`GWN == 0.5`, `IndeterminateBand`) -> обязан вернуть `AmbiguousWindingNumber`.
+    let (leaky_verts, mut leaky_tris) = make_box_mesh(DVec3::splat(-2.0), DVec3::splat(2.0));
+    leaky_tris.drain(0..2);
+    let leaky_samples = extract_component_samples(&leaky_verts, &leaky_tris)?;
+    let leaky_mesh = BlasMesh::try_from_parts(0.0, leaky_verts, leaky_tris, leaky_samples)?;
+    let wide_slab = make_box_blas(DVec3::new(-3.0, -30.0, 2.0), DVec3::new(30.0, 3.0, 4.0))?;
+
+    let overlap_box = leaky_mesh
+        .local_aabb()
+        .intersection_box(&wide_slab.local_aabb())
+        .ok_or("ожидалось непустое касание AABB дырявого куба и плиты")?;
+    let center_eval = winding_number_eval(
+        overlap_box.center(),
+        leaky_mesh.vertices(),
+        leaky_mesh.indices(),
+    );
+    assert!(matches!(center_eval, GwnEval::Value(_)));
+    assert_eq!(classify_gwn(center_eval), GwnClass::IndeterminateBand);
+
+    for (first_shape, second_shape) in [
+        (
+            HollowShape::Mesh(&leaky_mesh),
+            HollowShape::Mesh(&wide_slab),
+        ),
+        (
+            HollowShape::Mesh(&wide_slab),
+            HollowShape::Mesh(&leaky_mesh),
+        ),
+    ] {
+        assert_eq!(
+            volumetric_penetration_lower_bound(
+                first_shape,
+                &DPose3::IDENTITY,
+                second_shape,
+                &DPose3::IDENTITY,
+                0.0,
+            ),
+            GeoResult::Indeterminate(IndeterminateReason::AmbiguousWindingNumber)
+        );
+    }
+
+    // 2. Высокополигональный замкнутый меш (`divs = 10` -> `602` вершины > 300) с локальным выступом
+    // одного углового узла `#10` (`(0, 0, 10) -> (-0.35, 0, 10)`), который при прореживании до фильтрации
+    // по `ibox` пропускался шагом `601 / 255`: фильтрация вершин внутри `ibox` обязана дать точную глубину `0.30 м`.
+    let (mut dense_verts, dense_tris) =
+        make_subdivided_box_mesh(DVec3::ZERO, DVec3::splat(10.0), 10)?;
+    assert!(
+        dense_verts.len() > 300,
+        "меш обязан содержать > 300 вершин, получено {}",
+        dense_verts.len()
+    );
+    let corner_idx = 10_usize;
+    assert_vec_near(
+        dense_verts[corner_idx],
+        DVec3::new(0.0, 0.0, 10.0),
+        1e-12,
+        "target corner vertex before protrusion",
+    )?;
+    dense_verts[corner_idx].x = -0.35;
+
+    let dense_samples = extract_component_samples(&dense_verts, &dense_tris)?;
+    assert_eq!(dense_samples.len(), 1);
+    let dense_mesh = BlasMesh::try_from_parts(0.0, dense_verts, dense_tris, dense_samples)?;
+    assert_near(
+        winding_number_point(
+            DVec3::splat(5.0),
+            dense_mesh.vertices(),
+            dense_mesh.indices(),
+        ),
+        1.0,
+        1e-9,
+        "subdivided dense mesh remains watertight",
+    )?;
+
+    // Стена `[-2.05, -0.05] × [-10, 20] × [-10, 20]` захватывает только угловой выступ на глубину `0.30 м`.
+    let wall_cuboid = AnalyticPrimitive::try_cuboid(DVec3::new(1.0, 15.0, 15.0))?;
+    let wall_pose = DPose3::from_translation(DVec3::new(-1.05, 5.0, 5.0));
+
+    let forward_depth = expect_exact(
+        volumetric_penetration_lower_bound(
+            HollowShape::Mesh(&dense_mesh),
+            &DPose3::IDENTITY,
+            HollowShape::Analytic(wall_cuboid),
+            &wall_pose,
+            0.0,
+        ),
+        "dense mesh local corner penetration",
+    )?;
+    assert_near(forward_depth, 0.30, 1e-6, "dense local corner depth")?;
+
+    let reversed_depth = expect_exact(
+        volumetric_penetration_lower_bound(
+            HollowShape::Analytic(wall_cuboid),
+            &wall_pose,
+            HollowShape::Mesh(&dense_mesh),
+            &DPose3::IDENTITY,
+            0.0,
+        ),
+        "dense mesh local corner penetration (reversed)",
+    )?;
+    assert_near(
+        reversed_depth,
+        0.30,
+        1e-6,
+        "dense local corner depth (reversed)",
+    )?;
+    Ok(())
 }

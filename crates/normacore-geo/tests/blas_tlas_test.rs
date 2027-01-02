@@ -3,25 +3,27 @@
 //! и `MacroTopologyGraph` крейта `normacore-geo`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use glamx::DPose3;
 use normacore_core::{EntityId, GeometryQuality, ShardId};
 use normacore_geo::{
     Aabb3, AnalyticPrimitive, AnalyticRefineSource, BLAS_FORMAT_VERSION, BLAS_MAGIC, BlasId,
     BlasMesh, BlasStore, ClashMatrix, ClashRule, DoorFillingLink, GeoElementKind, GeoError,
-    INDEX_FORMAT_VERSION, INDEX_MAGIC, IngestDiagnostics, MAX_BLAS_UNCOMPRESSED_BYTES, MacroEdge,
-    MacroNode, MacroTopologyGraph, MemoryBudget, PackIndexEntry, PortEndpoint, PortTopology,
-    SelectionSet, ShardIngestOutput, SpaceBoundaryLink, SpatialIndex, StoreyId, StoreyInfo,
-    StoreyTable, SystemId, TileCoord, TlasEntry, TlasPart, TlasPartKind, TlasTable, decode_blas,
-    decode_index, encode_blas, encode_index,
+    INDEX_FORMAT_VERSION, INDEX_MAGIC, IngestDiagnostics, MAX_BLAS_UNCOMPRESSED_BYTES,
+    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_PORT_NEIGHBORS_PER_ENDPOINT, MacroEdge, MacroNode,
+    MacroTopologyGraph, MemoryBudget, PackIndexEntry, PortEndpoint, PortTopology, SelectionSet,
+    ShardIngestOutput, SpaceBoundaryLink, SpatialIndex, StoreyId, StoreyInfo, StoreyTable,
+    SystemId, TileCoord, TlasEntry, TlasPart, TlasPartKind, TlasTable, decode_blas, decode_index,
+    encode_blas, encode_index,
 };
-use petgraph::visit::IntoEdgeReferences;
+use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use twox_hash::XxHash3_64;
@@ -195,6 +197,35 @@ fn tetra_mesh(shift_x: f64) -> (Vec<DVec3>, Vec<[u32; 3]>, Vec<DVec3>) {
     (vertices, indices, samples)
 }
 
+/// Вершины, индексы и опорные точки компонент многокомпонентного тестового меша.
+type MultiCubeGeometry = (Vec<DVec3>, Vec<[u32; 3]>, Vec<DVec3>);
+
+/// Строит валидный 3-компонентный меш из непересекающихся кубов с уникальными дробными
+/// координатами для надёжного превышения малого лимита pack-файла после сжатия `zstd`.
+fn multi_cube_mesh(seed: u32) -> TestResult<MultiCubeGeometry> {
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    let mut samples = Vec::with_capacity(3);
+    for comp in 0u32..3 {
+        let salt = f64::from(seed * 11 + comp * 3 + 1);
+        let origin = DVec3::new(
+            salt * 1.137_913_451,
+            salt * 0.719_283_647 + f64::from(comp) * 2.318_471_293,
+            salt * 0.431_827_365,
+        );
+        let size =
+            0.613_928_471 + f64::from(comp) * 0.173_918_245 + f64::from(seed) * 0.031_415_926;
+        let (cube_verts, cube_tris, cube_samples) = cube_mesh(origin, size);
+        let base_idx = u32::try_from(vertices.len())?;
+        vertices.extend(cube_verts);
+        for tri in cube_tris {
+            indices.push([tri[0] + base_idx, tri[1] + base_idx, tri[2] + base_idx]);
+        }
+        samples.extend(cube_samples);
+    }
+    Ok((vertices, indices, samples))
+}
+
 /// Создаёт `Aabb3` из координат минимального и максимального углов.
 fn make_aabb(lo: [f64; 3], hi: [f64; 3]) -> Result<Aabb3, GeoError> {
     Aabb3::try_new(DVec3::from_array(lo), DVec3::from_array(hi))
@@ -266,7 +297,7 @@ fn empty_shard(shard_id: u16) -> ShardIngestOutput {
 }
 
 // ============================================================================
-// Раздел 1: Кодек `blas_codec` (17 тестов)
+// Раздел 1: Кодек `blas_codec` (18 тестов)
 // ============================================================================
 
 /// Проверяет полный цикл `encode_blas` / `decode_blas` на двукомпонентном меше.
@@ -708,8 +739,36 @@ fn codec_index_rejects_invalid_magic_version_and_length() {
     ));
 }
 
+/// Проверяет отклонение индекса `NCIX` при превышении `MAX_INDEX_BYTES` и `MAX_INDEX_ENTRIES`
+/// до аллокации буфера записей `Vec::with_capacity`.
+#[test]
+fn codec_decode_index_rejects_oversized_bytes_and_entry_count() -> TestResult {
+    // 1. Компактный подписанный заголовок `NCIX` с `count = MAX_INDEX_ENTRIES + 1`:
+    // проверка лимита `count > MAX_INDEX_ENTRIES` срабатывает после `xxh3`, но ДО `Vec::with_capacity`.
+    let oversized_count = u32::try_from(MAX_INDEX_ENTRIES + 1)?;
+    let mut forged_header = Vec::with_capacity(18);
+    forged_header.extend_from_slice(&INDEX_MAGIC);
+    forged_header.extend_from_slice(&INDEX_FORMAT_VERSION.to_le_bytes());
+    forged_header.extend_from_slice(&oversized_count.to_le_bytes());
+    let checksum = XxHash3_64::oneshot(&forged_header);
+    forged_header.extend_from_slice(&checksum.to_le_bytes());
+
+    let Err(err_count) = decode_index(&forged_header) else {
+        return Err("ожидалась ошибка BudgetExceeded при count = MAX_INDEX_ENTRIES + 1".into());
+    };
+    assert!(matches!(err_count, GeoError::BudgetExceeded(_)));
+
+    // 2. Буфер длиннее `MAX_INDEX_BYTES` отклоняется немедленно на входе `decode_index`.
+    let oversized_buf = vec![0u8; MAX_INDEX_BYTES + 1];
+    let Err(err_bytes) = decode_index(&oversized_buf) else {
+        return Err("ожидалась ошибка BudgetExceeded при длине > MAX_INDEX_BYTES".into());
+    };
+    assert!(matches!(err_bytes, GeoError::BudgetExceeded(_)));
+    Ok(())
+}
+
 // ============================================================================
-// Раздел 2: Хранилище `BlasStore` (12 тестов)
+// Раздел 2: Хранилище `BlasStore` (14 тестов)
 // ============================================================================
 
 /// Проверяет вставку, дедупликацию (`-0.0` vs `+0.0`), `chord_error_m` и `BlasNotFound` в памяти.
@@ -1116,8 +1175,115 @@ fn store_memory_budget_serde_round_trip() -> TestResult {
     Ok(())
 }
 
+/// Проверяет ротацию pack-файлов по `open_dir_with_pack_limit`, ленивый `flush` `BufWriter`
+/// при `get()` до `save_index()`, двойной атомарный `save_index()` на Windows и переоткрытие.
+#[test]
+fn store_disk_pack_rotation_lazy_flush_atomic_save_and_reopen() -> TestResult {
+    let dir = TempDir::new("pack_rotation")?;
+    let budget = MemoryBudget::default_workstation();
+    let mut store = BlasStore::open_dir_with_pack_limit(dir.path(), budget, 512)?;
+
+    let mut expected = Vec::with_capacity(4);
+    let mut ids = Vec::with_capacity(4);
+    for idx in 0u32..4 {
+        let (verts, tris, samples) = multi_cube_mesh(idx)?;
+        let chord = f64::from(idx) * 0.0015;
+        let id = store.insert_mesh(&verts, &tris, chord, &samples)?;
+        ids.push(id);
+        expected.push((verts, tris, samples, chord));
+    }
+
+    assert!(store.stats().pack_count >= 2);
+    assert!(dir.path().join("pack_0000.ncblas").exists());
+    assert!(dir.path().join("pack_0001.ncblas").exists());
+
+    // Чтение последнего меша ДО `save_index()` проверяет ленивый `flush` активного `BufWriter`.
+    let &last_id = ids.last().ok_or("список идентификаторов BLAS пуст")?;
+    let last_mesh = store.get(last_id)?;
+    let (exp_last_verts, exp_last_tris, _exp_last_samples, exp_last_chord) = &expected[3];
+    assert_eq!(last_mesh.indices(), exp_last_tris.as_slice());
+    assert_eq!(
+        last_mesh.chord_error_m().to_bits(),
+        exp_last_chord.to_bits()
+    );
+    for (&actual, &exp) in last_mesh.vertices().iter().zip(exp_last_verts) {
+        assert_vec3_bits_eq(actual, exp);
+    }
+
+    // Двойной `save_index()` подряд проверяет атомарную замену `index.ncidx.tmp -> index.ncidx`.
+    store.save_index()?;
+    store.save_index()?;
+    assert!(dir.path().join("index.ncidx").exists());
+    assert!(!dir.path().join("index.ncidx.tmp").exists());
+    drop(store);
+
+    // Переоткрытие штатным `open_dir` обязано прочитать все 4 шаблона из всех pack-файлов.
+    let reopened = BlasStore::open_dir(dir.path(), budget)?;
+    assert_eq!(reopened.len(), 4);
+    assert!(reopened.stats().pack_count >= 2);
+    for (slot, &id) in ids.iter().enumerate() {
+        let mesh = reopened.get(id)?;
+        let (exp_verts, exp_tris, exp_samples, exp_chord) = &expected[slot];
+        assert_eq!(mesh.indices(), exp_tris.as_slice());
+        assert_eq!(mesh.chord_error_m().to_bits(), exp_chord.to_bits());
+        for (&actual, &exp) in mesh.vertices().iter().zip(exp_verts) {
+            assert_vec3_bits_eq(actual, exp);
+        }
+        for (&actual, &exp) in mesh.component_samples().iter().zip(exp_samples) {
+            assert_vec3_bits_eq(actual, exp);
+        }
+    }
+
+    drop(reopened);
+    dir.remove_and_verify()?;
+    Ok(())
+}
+
+/// Проверяет, что `impl Drop for BlasStore` детерминированно закрывает все read-only файловые
+/// хэндлы потоков `rayon` на Windows без ручного `rayon::broadcast` и `drop_thread_handles`.
+#[test]
+fn store_disk_drop_releases_windows_handles_without_manual_broadcast() -> TestResult {
+    let dir = TempDir::new("drop_windows_handles")?;
+    let dir_path = dir.path().to_path_buf();
+    // Нулевой бюджет кэша гарантирует, что каждое параллельное чтение открывает pack-файл с диска.
+    let zero_budget = MemoryBudget::try_new(0, 0)?;
+    let mut store = BlasStore::open_dir(dir.path(), zero_budget)?;
+
+    let mut expected_chords = Vec::with_capacity(8);
+    for idx in 0u32..8 {
+        let (verts, tris, samples) = cube_mesh(DVec3::new(f64::from(idx) * 2.0, 0.0, 0.0), 1.0);
+        let chord = f64::from(idx) * 0.001;
+        let id = store.insert_mesh(&verts, &tris, chord, &samples)?;
+        assert_eq!(id, BlasId(idx));
+        expected_chords.push(chord);
+    }
+    store.save_index()?;
+
+    (0u32..200)
+        .into_par_iter()
+        .try_for_each(|step| -> Result<(), String> {
+            let tpl = step % 8;
+            let mesh = store
+                .get(BlasId(tpl))
+                .map_err(|err| format!("ошибка параллельного чтения BLAS #{tpl}: {err}"))?;
+            let slot = usize::try_from(tpl)
+                .map_err(|err| format!("ошибка преобразования индекса #{tpl}: {err}"))?;
+            if mesh.chord_error_m().to_bits() != expected_chords[slot].to_bits() {
+                return Err(format!("неверный chord_error_m для BLAS #{tpl}"));
+            }
+            Ok(())
+        })?;
+
+    assert_eq!(store.stats().misses, 200);
+    // Освобождаем `BlasStore` БЕЗ ручного `rayon::broadcast(|_| BlasStore::drop_thread_handles())`.
+    drop(store);
+    dir.remove_and_verify()?;
+    assert!(!dir_path.exists());
+    Ok(())
+}
+
 // ============================================================================
-// Раздел 3: Таблица этажей `StoreyTable` и `TlasTable` (7 тестов)
+// Раздел 3: Таблица этажей `StoreyTable` и `TlasTable` (9 тестов)
 // ============================================================================
 
 /// Проверяет сшивку этажей 2 шардов в пределах `±0.15 м`, разделение вне допуска и сортировку.
@@ -1524,6 +1690,259 @@ fn tlas_append_shard_rejects_invalid_shards_atomically() -> TestResult {
     // Таблица осталась в исходном неповреждённом состоянии.
     assert_eq!(table.len(), 1);
     assert_eq!(table.parts_pool().len(), 1);
+    Ok(())
+}
+
+/// Проверяет валидацию `serde_json` для `PortEndpoint`, `MacroNode` и `MacroEdge`.
+fn assert_serde_rejects_invalid_topology_contracts() -> TestResult {
+    let valid_ep = PortEndpoint {
+        entity_id: EntityId(1),
+        position: DVec3::new(1.0, 2.0, 3.0),
+        axis: Some(DVec3::X),
+        system_id: Some(SystemId(7)),
+    };
+    assert_eq!(
+        serde_json::from_str::<PortEndpoint>(&serde_json::to_string(&valid_ep)?)?,
+        valid_ep
+    );
+    let bad_ep_pos = PortEndpoint {
+        position: DVec3::new(f64::NAN, 0.0, 0.0),
+        ..valid_ep
+    };
+    let bad_ep_axis = PortEndpoint {
+        axis: Some(DVec3::new(0.0, f64::NAN, 0.0)),
+        ..valid_ep
+    };
+    assert!(serde_json::from_str::<PortEndpoint>(&serde_json::to_string(&bad_ep_pos)?).is_err());
+    assert!(serde_json::from_str::<PortEndpoint>(&serde_json::to_string(&bad_ep_axis)?).is_err());
+
+    let valid_node = MacroNode::Door {
+        entity_id: EntityId(9),
+        storey: StoreyId(0),
+        clear_width_m: 0.9,
+    };
+    assert_eq!(
+        serde_json::from_str::<MacroNode>(&serde_json::to_string(&valid_node)?)?,
+        valid_node
+    );
+    let bad_nodes = [
+        MacroNode::Storey {
+            storey: StoreyId(0),
+            elevation_m: f64::NAN,
+        },
+        MacroNode::Door {
+            entity_id: EntityId(10),
+            storey: StoreyId(0),
+            clear_width_m: 0.0,
+        },
+        MacroNode::Door {
+            entity_id: EntityId(11),
+            storey: StoreyId(0),
+            clear_width_m: -0.9,
+        },
+        MacroNode::StairFlight {
+            entity_id: EntityId(12),
+            from_storey: StoreyId(0),
+            to_storey: StoreyId(1),
+            slope_length_3d_m: 0.0,
+        },
+        MacroNode::StairFlight {
+            entity_id: EntityId(13),
+            from_storey: StoreyId(0),
+            to_storey: StoreyId(1),
+            slope_length_3d_m: -3.5,
+        },
+    ];
+    for bad_node in bad_nodes {
+        assert!(serde_json::from_str::<MacroNode>(&serde_json::to_string(&bad_node)?).is_err());
+    }
+
+    let valid_edge = MacroEdge::VerticalOverlap {
+        overlap_area_m2: 12.5,
+    };
+    assert_eq!(
+        serde_json::from_str::<MacroEdge>(&serde_json::to_string(&valid_edge)?)?,
+        valid_edge
+    );
+    let bad_edges = [
+        MacroEdge::DoorPortal {
+            door_entity: EntityId(20),
+            clear_width_m: 0.0,
+        },
+        MacroEdge::DoorPortal {
+            door_entity: EntityId(21),
+            clear_width_m: -0.5,
+        },
+        MacroEdge::DoorPortal {
+            door_entity: EntityId(22),
+            clear_width_m: f64::NAN,
+        },
+        MacroEdge::StairConnection {
+            slope_length_3d_m: 0.0,
+        },
+        MacroEdge::StairConnection {
+            slope_length_3d_m: -1.2,
+        },
+        MacroEdge::VerticalOverlap {
+            overlap_area_m2: 0.0,
+        },
+        MacroEdge::VerticalOverlap {
+            overlap_area_m2: -4.0,
+        },
+    ];
+    for bad_edge in bad_edges {
+        assert!(serde_json::from_str::<MacroEdge>(&serde_json::to_string(&bad_edge)?).is_err());
+    }
+    Ok(())
+}
+
+/// Проверяет сшивку к ближайшему этажу в `StoreyTable` и валидацию инвариантов `serde_json`
+/// для `StoreyTable`, `PortEndpoint`, `MacroNode` и `MacroEdge`.
+#[test]
+fn storey_table_merges_nearest_and_serde_validates_invariants() -> TestResult {
+    let mut table = StoreyTable::default();
+    let storey_zero = table.register_or_merge("Отметка 0.00", 0.0)?;
+    let storey_quarter = table.register_or_merge("Отметка 0.25", 0.25)?;
+    assert_ne!(storey_zero, storey_quarter);
+
+    // `0.18` и `0.14` ближе к `0.25` (при `0.14` оба этажа в пределах `±0.15 м`), `0.07` и `0.11` — к `0.0`.
+    assert_eq!(
+        table.register_or_merge("Отметка 0.18", 0.18)?,
+        storey_quarter
+    );
+    assert_eq!(
+        table.register_or_merge("Отметка 0.14", 0.14)?,
+        storey_quarter
+    );
+    assert_eq!(table.register_or_merge("Отметка 0.07", 0.07)?, storey_zero);
+    assert_eq!(table.register_or_merge("Отметка 0.11", 0.11)?, storey_zero);
+    assert_eq!(table.storeys().len(), 2);
+
+    // Валидный `StoreyTable` проходит `serde_json` round-trip.
+    let valid_table_json = serde_json::to_string(&table)?;
+    let decoded_table: StoreyTable = serde_json::from_str(&valid_table_json)?;
+    assert_eq!(decoded_table, table);
+
+    // `StoreyTable` отклоняет неотсортированные этажи, дубликат `StoreyId` и `NaN`.
+    let unsorted_json = r#"{"storeys":[{"id":0,"name":"Верх","elevation_m":3.0},{"id":1,"name":"Низ","elevation_m":0.0}]}"#;
+    let duplicate_id_json = r#"{"storeys":[{"id":0,"name":"А","elevation_m":0.0},{"id":0,"name":"Б","elevation_m":3.0}]}"#;
+    let nan_token_json = r#"{"storeys":[{"id":0,"name":"NaN","elevation_m":NaN}]}"#;
+    let nan_null_json = r#"{"storeys":[{"id":0,"name":"Null","elevation_m":null}]}"#;
+    for bad_json in [
+        unsorted_json,
+        duplicate_id_json,
+        nan_token_json,
+        nan_null_json,
+    ] {
+        assert!(serde_json::from_str::<StoreyTable>(bad_json).is_err());
+    }
+
+    assert_serde_rejects_invalid_topology_contracts()
+}
+
+/// Проверяет отказ `TlasTable::push_entry`/`append_shard` на ненормированном кватернионе
+/// и отрицательном `chord_error_m`, а также переиспользование буфера `SpatialIndex::query_aabb_into`.
+#[test]
+fn tlas_rejects_unnormalized_pose_and_negative_chord_error_and_query_into() -> TestResult {
+    let mut tlas = TlasTable::new();
+    let box_valid = make_aabb([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+    let part_valid = make_cuboid_part(box_valid)?;
+    tlas.push_entry(
+        make_tlas_entry(1, GeoElementKind::Wall, box_valid, StoreyId(0), None),
+        &[part_valid],
+        &[],
+    )?;
+
+    let mut bad_pose = DPose3::IDENTITY;
+    bad_pose.rotation = DQuat::from_xyzw(1.0, 2.0, 3.0, 4.0);
+    let bad_pose_part = TlasPart {
+        world_pose: bad_pose,
+        ..part_valid
+    };
+    let neg_chord_part = TlasPart {
+        kind: TlasPartKind::Mesh {
+            blas_id: BlasId(0),
+            chord_error_m: -0.001,
+        },
+        world_pose: DPose3::IDENTITY,
+        world_aabb: box_valid,
+    };
+
+    // `push_entry` отклоняет ненормированный кватернион записи/части и отрицательный `chord_error_m`.
+    let mut bad_entry = make_tlas_entry(2, GeoElementKind::Wall, box_valid, StoreyId(0), None);
+    bad_entry.pose = bad_pose;
+    assert!(matches!(
+        tlas.push_entry(bad_entry, &[part_valid], &[]),
+        Err(GeoError::InvalidGeometry(_))
+    ));
+    let ok_entry = make_tlas_entry(3, GeoElementKind::Wall, box_valid, StoreyId(0), None);
+    assert!(matches!(
+        tlas.push_entry(ok_entry, &[bad_pose_part], &[]),
+        Err(GeoError::InvalidGeometry(_))
+    ));
+    assert!(matches!(
+        tlas.push_entry(ok_entry, &[neg_chord_part], &[]),
+        Err(GeoError::InvalidGeometry(_))
+    ));
+
+    // `append_shard` атомарно отклоняет те же нарушения без порчи таблицы.
+    let mut shard_bad_entry = empty_shard(1);
+    shard_bad_entry.parts.push(part_valid);
+    bad_entry.part_count = 1;
+    shard_bad_entry.entries.push(bad_entry);
+    assert!(matches!(
+        tlas.append_shard(shard_bad_entry),
+        Err(GeoError::InvalidGeometry(_))
+    ));
+
+    for (shard_id, bad_part) in [(2u16, bad_pose_part), (3u16, neg_chord_part)] {
+        let mut shard = empty_shard(shard_id);
+        shard.parts.push(bad_part);
+        let mut entry = make_tlas_entry(
+            u32::from(shard_id) + 10,
+            GeoElementKind::Pipe,
+            box_valid,
+            StoreyId(0),
+            None,
+        );
+        entry.part_count = 1;
+        shard.entries.push(entry);
+        assert!(matches!(
+            tlas.append_shard(shard),
+            Err(GeoError::InvalidGeometry(_))
+        ));
+    }
+
+    assert_eq!(tlas.len(), 1);
+    assert_eq!(tlas.parts_pool().len(), 1);
+
+    // Добавляем второй валидный элемент и проверяем переиспользование буфера `query_aabb_into`.
+    let box_far = make_aabb([10.0, 0.0, 0.0], [11.0, 1.0, 1.0])?;
+    tlas.push_entry(
+        make_tlas_entry(2, GeoElementKind::Column, box_far, StoreyId(0), None),
+        &[make_cuboid_part(box_far)?],
+        &[],
+    )?;
+    let index = SpatialIndex::build(&tlas)?;
+
+    let mut reusable = vec![EntityId(999), EntityId(888)];
+    index.query_aabb_into(
+        &make_aabb([-0.5, -0.5, -0.5], [1.5, 1.5, 1.5])?,
+        &mut reusable,
+    );
+    assert_eq!(reusable, vec![EntityId(1)]);
+
+    index.query_aabb_into(
+        &make_aabb([9.5, -0.5, -0.5], [11.5, 1.5, 1.5])?,
+        &mut reusable,
+    );
+    assert_eq!(reusable, vec![EntityId(2)]);
+
+    index.query_aabb_into(
+        &make_aabb([50.0, 50.0, 50.0], [51.0, 51.0, 51.0])?,
+        &mut reusable,
+    );
+    assert_eq!(reusable, Vec::<EntityId>::new());
     Ok(())
 }
 
@@ -2300,7 +2719,7 @@ fn clash_matrix_negative_tile_coordinates_handled_cleanly() -> TestResult {
 }
 
 // ============================================================================
-// Раздел 6: Топология `PortTopology` и `MacroTopologyGraph` (10 тестов)
+// Раздел 6: Топология `PortTopology` и `MacroTopologyGraph` (12 тестов)
 // ============================================================================
 
 /// Проверяет явные стыки `add_explicit_connection`, дедупликацию и отсортированный `neighbors`.
@@ -2552,6 +2971,80 @@ fn port_topology_ingest_shard_and_validation_errors() -> TestResult {
     Ok(())
 }
 
+/// Проверяет пакетное накопление `push_shard_topology` + `finalize_endpoint_index` на 2 шардах
+/// и защиту от взрыва клики `K_500` при 500 совпадающих торцах в одной точке `(0, 0, 0)`.
+#[test]
+fn port_topology_batch_ingest_and_anti_clique_500_coincident_endpoints() -> TestResult {
+    // 1. Пакетное накопление 2 шардов без промежуточной перестройки `RTree`.
+    let mut batch = PortTopology::new(0.02)?;
+    batch.push_shard_topology(
+        &[(EntityId(1), EntityId(2))],
+        &[(EntityId(100), EntityId(101))],
+        vec![PortEndpoint {
+            entity_id: EntityId(2),
+            position: DVec3::new(10.0, 0.0, 0.0),
+            axis: Some(DVec3::X),
+            system_id: Some(SystemId(3)),
+        }],
+    )?;
+    batch.push_shard_topology(
+        &[(EntityId(3), EntityId(4))],
+        &[(EntityId(200), EntityId(201))],
+        vec![PortEndpoint {
+            entity_id: EntityId(3),
+            position: DVec3::new(10.01, 0.0, 0.0),
+            axis: Some(DVec3::X),
+            system_id: Some(SystemId(3)),
+        }],
+    )?;
+
+    // До `finalize_endpoint_index` явные стыки и агрегаты активны, а геометрический стык ещё нет.
+    assert!(batch.are_connected(EntityId(1), EntityId(2)));
+    assert!(batch.are_connected(EntityId(3), EntityId(4)));
+    assert!(batch.is_aggregate_pair(EntityId(100), EntityId(101)));
+    assert!(batch.is_aggregate_pair(EntityId(200), EntityId(201)));
+    assert!(!batch.are_connected(EntityId(2), EntityId(3)));
+
+    batch.finalize_endpoint_index();
+    assert!(batch.are_connected(EntityId(2), EntityId(3)));
+    let mut target_four = RoaringBitmap::new();
+    target_four.insert(4);
+    assert!(batch.is_connected_to_any(EntityId(1), &target_four, 3));
+
+    // 2. Стресс-тест анти-клики: 500 торцов одной системы в точке `(0.0, 0.0, 0.0)`.
+    let total_nodes = 500usize;
+    let endpoints: Vec<PortEndpoint> = (0u32..500)
+        .map(|idx| PortEndpoint {
+            entity_id: EntityId(idx),
+            position: DVec3::ZERO,
+            axis: Some(DVec3::X),
+            system_id: Some(SystemId(1)),
+        })
+        .collect();
+
+    let mut clique_guard = PortTopology::new(0.02)?;
+    clique_guard.build_endpoint_index(endpoints)?;
+
+    let degree_sum: usize = (0u32..500)
+        .map(|idx| clique_guard.neighbors(EntityId(idx)).len())
+        .sum();
+    assert!(degree_sum.is_multiple_of(2));
+    let total_edges = degree_sum / 2;
+    let full_clique_edges = total_nodes * (total_nodes - 1) / 2;
+    assert!(total_edges > 0);
+    assert!(total_edges <= total_nodes * MAX_PORT_NEIGHBORS_PER_ENDPOINT);
+    assert!(total_edges < full_clique_edges / 3);
+
+    // Подавляющее большинство вершин имеют степень не выше `MAX_PORT_NEIGHBORS_PER_ENDPOINT`.
+    let bounded_count = (0u32..500)
+        .filter(|&idx| {
+            clique_guard.neighbors(EntityId(idx)).len() <= MAX_PORT_NEIGHBORS_PER_ENDPOINT
+        })
+        .count();
+    assert!(bounded_count >= total_nodes - MAX_PORT_NEIGHBORS_PER_ENDPOINT - 1);
+    Ok(())
+}
+
 /// Проверяет `populate_from_boundaries`: общая стена (`AdjacentSpace`) и дверь (`DoorPortal`).
 #[test]
 fn macro_topology_populate_from_boundaries_wall_and_door() -> TestResult {
@@ -2720,12 +3213,14 @@ fn macro_topology_direct_door_boundary_and_distant_door_ignored() -> TestResult 
     Ok(())
 }
 
-/// Проверяет `add_stair_flight` с 3D-длиной уклона, идемпотентность и отказ при `<= 0` / `NaN`.
+/// Проверяет `add_stair_flight` с половинными весами полурёбер `0.5 * slope_length_3d_m`,
+/// обновление целевого этажа `to_storey` с удалением старого ребра и отказ при `<= 0` / `NaN`.
 #[test]
 fn macro_topology_stair_flight_valid_and_invalid_slope() -> TestResult {
     let mut graph = MacroTopologyGraph::new();
     graph.add_storey(StoreyId(0), 0.0);
     graph.add_storey(StoreyId(1), 3.0);
+    graph.add_storey(StoreyId(2), 6.0);
 
     let stair_id = EntityId(77);
     let node_idx = graph.add_stair_flight(stair_id, StoreyId(0), StoreyId(1), 5.40)?;
@@ -2740,16 +3235,47 @@ fn macro_topology_stair_flight_valid_and_invalid_slope() -> TestResult {
         }) if *entity_id == stair_id
     ));
 
-    // Повторное обновление длины уклона не создаёт дублирующих рёбер.
-    let node_idx_2 = graph.add_stair_flight(stair_id, StoreyId(0), StoreyId(1), 5.85)?;
-    assert_eq!(node_idx, node_idx_2);
+    // Повторное обновление длины уклона не создаёт дублирующих рёбер; каждое полуребро = `0.5 * 5.85`.
+    let updated_idx = graph.add_stair_flight(stair_id, StoreyId(0), StoreyId(1), 5.85)?;
+    assert_eq!(node_idx, updated_idx);
     assert_eq!(graph.edge_count(), 2);
+    let mut half_sum = 0.0_f64;
+    let mut edge_total = 0usize;
     for edge in graph.inner().edge_references() {
         let MacroEdge::StairConnection { slope_length_3d_m } = *edge.weight() else {
             return Err("ожидалось ребро MacroEdge::StairConnection".into());
         };
-        assert_f64_near(slope_length_3d_m, 5.85, 1e-12);
+        assert_f64_near(slope_length_3d_m, 2.925, 1e-12);
+        half_sum += slope_length_3d_m;
+        edge_total += 1;
     }
+    assert_eq!(edge_total, 2);
+    assert_f64_near(half_sum, 5.85, 1e-12);
+
+    // Повторный вызов с новым `to_storey` удаляет старое ребро к `StoreyId(1)` и оставляет ровно 2.
+    let relinked_idx = graph.add_stair_flight(stair_id, StoreyId(0), StoreyId(2), 6.40)?;
+    assert_eq!(node_idx, relinked_idx);
+    assert_eq!(graph.edge_count(), 2);
+    let mut relinked_sum = 0.0_f64;
+    let mut linked_storeys = Vec::new();
+    for edge in graph.inner().edge_references() {
+        let MacroEdge::StairConnection { slope_length_3d_m } = *edge.weight() else {
+            return Err("ожидалось ребро MacroEdge::StairConnection после смены этажа".into());
+        };
+        assert_f64_near(slope_length_3d_m, 3.20, 1e-12);
+        relinked_sum += slope_length_3d_m;
+        let other = if edge.source() == node_idx {
+            edge.target()
+        } else {
+            edge.source()
+        };
+        if let Some(&MacroNode::Storey { storey, .. }) = graph.inner().node_weight(other) {
+            linked_storeys.push(storey);
+        }
+    }
+    linked_storeys.sort_unstable();
+    assert_eq!(linked_storeys, vec![StoreyId(0), StoreyId(2)]);
+    assert_f64_near(relinked_sum, 6.40, 1e-12);
 
     // Некорректные значения длины уклона отклоняются.
     for bad_slope in [0.0, -2.5, f64::NAN, f64::INFINITY] {
@@ -2808,4 +3334,326 @@ fn macro_topology_vertical_overlap_and_deterministic_adjacent_spaces() {
         .collect();
     assert_eq!(overlaps.len(), 1);
     assert_f64_near(overlaps[0], 14.25, 1e-12);
+}
+
+/// Проверяет отсутствие одноэтажной клики на общей плите `IfcSlab` (40 помещений на 2 этажах).
+fn verify_slab_no_same_storey_clique() -> TestResult {
+    let mut tlas = TlasTable::new();
+    let lower_storey = tlas.storeys_mut().register_or_merge("Этаж 1", 0.0)?;
+    let upper_storey = tlas.storeys_mut().register_or_merge("Этаж 2", 3.2)?;
+
+    let slab_id = EntityId(900);
+    let slab_box = make_aabb([0.0, 0.0, 3.0], [80.0, 4.0, 3.2])?;
+    tlas.push_entry(
+        make_tlas_entry(
+            slab_id.0,
+            GeoElementKind::Slab,
+            slab_box,
+            upper_storey,
+            None,
+        ),
+        &[make_cuboid_part(slab_box)?],
+        &[],
+    )?;
+
+    let mut boundaries = Vec::with_capacity(40);
+    for idx in 0u32..20 {
+        let x_lo = f64::from(idx) * 4.0;
+        let x_hi = x_lo + 3.8;
+        let low_id = EntityId(100 + idx);
+        let high_id = EntityId(200 + idx);
+        let low_box = make_aabb([x_lo, 0.0, 0.0], [x_hi, 4.0, 3.0])?;
+        let high_box = make_aabb([x_lo, 0.0, 3.2], [x_hi, 4.0, 6.2])?;
+        tlas.push_entry(
+            make_tlas_entry(low_id.0, GeoElementKind::Space, low_box, lower_storey, None),
+            &[make_cuboid_part(low_box)?],
+            &[],
+        )?;
+        tlas.push_entry(
+            make_tlas_entry(
+                high_id.0,
+                GeoElementKind::Space,
+                high_box,
+                upper_storey,
+                None,
+            ),
+            &[make_cuboid_part(high_box)?],
+            &[],
+        )?;
+        boundaries.push(SpaceBoundaryLink {
+            space_id: low_id,
+            element_id: slab_id,
+            is_external: false,
+        });
+        boundaries.push(SpaceBoundaryLink {
+            space_id: high_id,
+            element_id: slab_id,
+            is_external: false,
+        });
+    }
+
+    let mut graph = MacroTopologyGraph::new();
+    graph.populate_from_boundaries(&tlas, &boundaries, &[]);
+
+    assert_eq!(graph.edge_count(), 20);
+    for idx in 0u32..20 {
+        let low_id = EntityId(100 + idx);
+        let high_id = EntityId(200 + idx);
+        assert_eq!(graph.adjacent_spaces(low_id), vec![(high_id, slab_id)]);
+        assert_eq!(graph.adjacent_spaces(high_id), vec![(low_id, slab_id)]);
+    }
+    Ok(())
+}
+
+/// Проверяет локальность смежностей вдоль 60-метровой коридорной стены (20 комнат).
+fn verify_long_corridor_wall_locality() -> TestResult {
+    let mut tlas = TlasTable::new();
+    let storey = tlas.storeys_mut().register_or_merge("Этаж 1", 0.0)?;
+
+    let wall_id = EntityId(500);
+    let wall_box = make_aabb([0.0, 4.0, 0.0], [60.0, 4.2, 3.0])?;
+    tlas.push_entry(
+        make_tlas_entry(wall_id.0, GeoElementKind::Wall, wall_box, storey, None),
+        &[make_cuboid_part(wall_box)?],
+        &[],
+    )?;
+
+    let mut boundaries = Vec::with_capacity(20);
+    for idx in 0u32..20 {
+        let x_lo = f64::from(idx) * 3.0;
+        let room_id = EntityId(1_000 + idx);
+        let room_box = make_aabb([x_lo, 0.0, 0.0], [x_lo + 2.8, 4.0, 3.0])?;
+        tlas.push_entry(
+            make_tlas_entry(room_id.0, GeoElementKind::Space, room_box, storey, None),
+            &[make_cuboid_part(room_box)?],
+            &[],
+        )?;
+        boundaries.push(SpaceBoundaryLink {
+            space_id: room_id,
+            element_id: wall_id,
+            is_external: false,
+        });
+    }
+
+    let mut graph = MacroTopologyGraph::new();
+    graph.populate_from_boundaries(&tlas, &boundaries, &[]);
+
+    assert_eq!(graph.edge_count(), 19);
+    for idx in 0u32..19 {
+        let current = EntityId(1_000 + idx);
+        let next = EntityId(1_000 + idx + 1);
+        assert!(graph.adjacent_spaces(current).contains(&(next, wall_id)));
+    }
+    // Далёкие комнаты на расстоянии `>= 10 м` не соединены через общую коридорную стену.
+    assert!(
+        !graph
+            .adjacent_spaces(EntityId(1_000))
+            .contains(&(EntityId(1_005), wall_id))
+    );
+    assert!(
+        !graph
+            .adjacent_spaces(EntityId(1_000))
+            .contains(&(EntityId(1_019), wall_id))
+    );
+    Ok(())
+}
+
+/// Проверяет отсутствие ложного `DoorPortal` между `A` и `B` для двери в коридор в `0.25 м` от `B`.
+fn verify_corridor_door_near_partition_no_false_portal() -> TestResult {
+    let mut tlas = TlasTable::new();
+    let storey = tlas.storeys_mut().register_or_merge("Этаж 1", 0.0)?;
+
+    let room_left = EntityId(1);
+    let room_right = EntityId(2);
+    let corridor = EntityId(3);
+    let partition = EntityId(10);
+    let corridor_wall = EntityId(11);
+    let door = EntityId(20);
+
+    let items = [
+        (
+            room_left,
+            GeoElementKind::Space,
+            make_aabb([0.0, 0.0, 0.0], [4.0, 4.0, 3.0])?,
+        ),
+        (
+            partition,
+            GeoElementKind::Wall,
+            make_aabb([4.0, 0.0, 0.0], [4.15, 4.0, 3.0])?,
+        ),
+        (
+            room_right,
+            GeoElementKind::Space,
+            make_aabb([4.15, 0.0, 0.0], [8.15, 4.0, 3.0])?,
+        ),
+        (
+            corridor_wall,
+            GeoElementKind::Wall,
+            make_aabb([0.0, 4.0, 0.0], [8.15, 4.15, 3.0])?,
+        ),
+        (
+            corridor,
+            GeoElementKind::Space,
+            make_aabb([0.0, 4.15, 0.0], [8.15, 6.15, 3.0])?,
+        ),
+        // Правый край двери `x = 3.90` отстоит ровно на `0.25 м` от `room_right` (`x = 4.15`).
+        (
+            door,
+            GeoElementKind::Door,
+            make_aabb([3.00, 4.0, 0.0], [3.90, 4.15, 2.1])?,
+        ),
+    ];
+    for (id, kind, aabb) in items {
+        tlas.push_entry(
+            make_tlas_entry(id.0, kind, aabb, storey, None),
+            &[make_cuboid_part(aabb)?],
+            &[],
+        )?;
+    }
+
+    let boundaries = vec![
+        SpaceBoundaryLink {
+            space_id: room_left,
+            element_id: corridor_wall,
+            is_external: false,
+        },
+        SpaceBoundaryLink {
+            space_id: room_right,
+            element_id: corridor_wall,
+            is_external: false,
+        },
+        SpaceBoundaryLink {
+            space_id: corridor,
+            element_id: corridor_wall,
+            is_external: false,
+        },
+        SpaceBoundaryLink {
+            space_id: room_left,
+            element_id: partition,
+            is_external: false,
+        },
+        SpaceBoundaryLink {
+            space_id: room_right,
+            element_id: partition,
+            is_external: false,
+        },
+    ];
+    let fillings = vec![DoorFillingLink {
+        filling_id: door,
+        opening_id: EntityId(21),
+        host_id: corridor_wall,
+    }];
+
+    let mut graph = MacroTopologyGraph::new();
+    graph.populate_from_boundaries(&tlas, &boundaries, &fillings);
+
+    let mut portal_pairs = Vec::new();
+    for edge in graph.inner().edge_references() {
+        if let MacroEdge::DoorPortal { door_entity, .. } = *edge.weight() {
+            assert_eq!(door_entity, door);
+            let Some(&MacroNode::Space { entity_id: src, .. }) =
+                graph.inner().node_weight(edge.source())
+            else {
+                return Err("ожидался узел помещения на начале DoorPortal".into());
+            };
+            let Some(&MacroNode::Space { entity_id: dst, .. }) =
+                graph.inner().node_weight(edge.target())
+            else {
+                return Err("ожидался узел помещения на конце DoorPortal".into());
+            };
+            portal_pairs.push((src.min(dst), src.max(dst)));
+        }
+    }
+    assert_eq!(portal_pairs, vec![(room_left, corridor)]);
+    Ok(())
+}
+
+/// Проверяет расчёт `clear_width_m >= 0.85` для двери `0.90 × 0.05 × 2.10 м`, повёрнутой на `45°`
+/// (`TriMesh` и `Analytic(Cuboid)` с вертикальной осью `Y`).
+fn verify_rotated_45_deg_doors_clear_width() -> TestResult {
+    let mut tlas = TlasTable::new();
+    let storey = tlas.storeys_mut().register_or_merge("Этаж 1", 0.0)?;
+
+    // 1. Дверь `TriMesh` (`0.90 × 0.05 × 2.10 м`), повёрнутая вокруг мировой `+Z` на `45°`.
+    let mesh_door = EntityId(30);
+    let pose_mesh = DPose3::from_parts(
+        DVec3::new(2.0, 2.0, 1.05),
+        DQuat::from_rotation_z(FRAC_PI_4),
+    );
+    let aabb_mesh =
+        AnalyticPrimitive::try_cuboid(DVec3::new(0.45, 0.025, 1.05))?.world_aabb(&pose_mesh)?;
+    assert!(aabb_mesh.extents().x < 0.70);
+    let mut mesh_entry =
+        make_tlas_entry(mesh_door.0, GeoElementKind::Door, aabb_mesh, storey, None);
+    mesh_entry.pose = pose_mesh;
+    let mesh_part = TlasPart {
+        kind: TlasPartKind::Mesh {
+            blas_id: BlasId(0),
+            chord_error_m: 0.0,
+        },
+        world_pose: pose_mesh,
+        world_aabb: aabb_mesh,
+    };
+    tlas.push_entry(mesh_entry, &[mesh_part], &[])?;
+
+    // 2. Дверь `Analytic(Cuboid)` с вертикальной локальной осью `Y` (`hy = 1.05`), повёрнутой на `45°`.
+    let cuboid_door = EntityId(31);
+    let rot_yup_45 = DQuat::from_rotation_z(FRAC_PI_4) * DQuat::from_rotation_x(FRAC_PI_2);
+    let pose_cuboid = DPose3::from_parts(DVec3::new(6.0, 2.0, 1.05), rot_yup_45);
+    let prim_cuboid = AnalyticPrimitive::try_cuboid(DVec3::new(0.45, 1.05, 0.025))?;
+    let aabb_cuboid = prim_cuboid.world_aabb(&pose_cuboid)?;
+    assert!(aabb_cuboid.extents().x < 0.70);
+    assert_f64_near(aabb_cuboid.extents().z, 2.10, 1e-12);
+    let mut cuboid_entry = make_tlas_entry(
+        cuboid_door.0,
+        GeoElementKind::Door,
+        aabb_cuboid,
+        storey,
+        None,
+    );
+    cuboid_entry.pose = pose_cuboid;
+    let cuboid_part = TlasPart {
+        kind: TlasPartKind::Analytic(prim_cuboid),
+        world_pose: pose_cuboid,
+        world_aabb: aabb_cuboid,
+    };
+    tlas.push_entry(cuboid_entry, &[cuboid_part], &[])?;
+
+    let mut graph = MacroTopologyGraph::new();
+    graph.populate_from_boundaries(&tlas, &[], &[]);
+
+    let mut door_widths = HashMap::new();
+    for node in graph.inner().node_weights() {
+        if let MacroNode::Door {
+            entity_id,
+            clear_width_m,
+            ..
+        } = *node
+        {
+            door_widths.insert(entity_id, clear_width_m);
+        }
+    }
+
+    let &mesh_width = door_widths
+        .get(&mesh_door)
+        .ok_or("в графе не найден узел двери TriMesh под 45°")?;
+    assert!((0.85..=1.0).contains(&mesh_width));
+
+    let &cuboid_width = door_widths
+        .get(&cuboid_door)
+        .ok_or("в графе не найден узел двери Cuboid под 45°")?;
+    assert!(cuboid_width >= 0.85);
+    assert_f64_near(cuboid_width, 0.90, 1e-12);
+    Ok(())
+}
+
+/// Проверяет пространственную фильтрацию `MacroTopologyGraph`: отсутствие одноэтажных клик на
+/// плите `IfcSlab`, локальность 60-метровой стены, точность `DoorPortal` у перегородки (`0.25 м`)
+/// и неискажённую ширину двери под `45°` (`TriMesh` и `Analytic(Cuboid)` с вертикальной осью `Y`).
+#[test]
+fn macro_topology_slab_no_same_storey_clique_long_wall_and_door_45_deg() -> TestResult {
+    verify_slab_no_same_storey_clique()?;
+    verify_long_corridor_wall_locality()?;
+    verify_corridor_door_near_partition_no_false_portal()?;
+    verify_rotated_45_deg_doors_clear_width()
 }

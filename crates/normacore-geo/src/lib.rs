@@ -9,6 +9,7 @@ pub mod clash_matrix;
 pub mod footprint;
 pub mod gwn;
 pub mod ingest_types;
+pub mod macro_topology;
 pub mod model;
 pub mod primitives;
 pub mod tlas;
@@ -34,17 +35,20 @@ pub use ingest_types::{
     DoorFillingLink, IngestConfig, IngestDiagnostics, MacroEdge, MacroNode, PortEndpoint,
     ShardIngestOutput, ShardMeta, SpaceBoundaryLink, StoreyInfo, StoreyTable,
 };
+pub use macro_topology::MacroTopologyGraph;
 pub use model::{
     AnalyticRefineSource, BlasMesh, BrepRefineRequest, ExternalBrepFallback, RefinedPart,
     TlasEntry, TlasPart, TlasPartKind,
 };
 pub use primitives::{Aabb3, AnalyticPrimitive};
 pub use tlas::{SpatialIndex, TlasTable};
-pub use topology::{MacroTopologyGraph, PortTopology};
+pub use topology::PortTopology;
 pub use types::{
     BlasId, ElementGeometryMeta, GeoElementKind, GeoError, GeoResult, IndeterminateReason,
     LocalPoint3, MAX_BLAS_COMPRESSED_BYTES, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_COMPONENTS_PER_MESH,
-    MAX_FOOTPRINT_VERTICES, MAX_OBJ_BYTES, MAX_PACK_BYTES, MAX_REFINE_SEGMENTS, MAX_SEGMENT_LEN_M,
-    MAX_SEGMENTS_PER_ENTITY, MAX_STEP_SUBGRAPH_BYTES, MemoryBudget, ShardCoordMode, StoreyId,
-    SystemId, TileCoord, compute_shard_rtc,
+    MAX_FOOTPRINT_VERTICES, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MEMORY_BUDGET_BYTES,
+    MAX_MEMORY_BUDGET_ENTRIES, MAX_OBJ_BYTES, MAX_PACK_BYTES, MAX_PORT_ENDPOINTS,
+    MAX_PORT_NEIGHBORS_PER_ENDPOINT, MAX_REFINE_SEGMENTS, MAX_SEGMENT_LEN_M,
+    MAX_SEGMENTS_PER_ENTITY, MAX_STEP_SUBGRAPH_BYTES, MAX_STOREYS, MemoryBudget, ShardCoordMode,
+    StoreyId, SystemId, TileCoord, compute_shard_rtc, is_valid_pose,
 };

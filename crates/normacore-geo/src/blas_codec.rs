@@ -15,6 +15,7 @@ use crate::types::GeoError::{
 };
 use crate::types::{
     MAX_BLAS_COMPRESSED_BYTES, MAX_BLAS_UNCOMPRESSED_BYTES, MAX_COMPONENTS_PER_MESH,
+    MAX_INDEX_BYTES, MAX_INDEX_ENTRIES,
 };
 
 /// Сигнатура бинарного блока геометрии `BLAS`.
@@ -26,12 +27,13 @@ pub const INDEX_MAGIC: [u8; 4] = *b"NCIX";
 /// Текущая версия бинарного формата индекса `BlasStore`.
 pub const INDEX_FORMAT_VERSION: u16 = 1;
 
-// Размеры заголовков/записей форматов, уровень `zstd` и битовый образ `-0.0`.
+// Размеры заголовков/записей форматов, параметры `zstd` и битовый образ `-0.0`.
 const BLAS_HEADER_LEN: usize = 4 + 2 + 8 + 4 + 4 + 4;
 const INDEX_HEADER_LEN: usize = 4 + 2 + 4;
 const INDEX_ENTRY_LEN: usize = 4 + 8 + 4 + 8 + 16;
 const INDEX_CHECKSUM_LEN: usize = 8;
 const ZSTD_LEVEL: i32 = 3;
+const ZSTD_WINDOW_LOG_MAX: u32 = 26;
 const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
 
 /// Закодированный и сжатый шаблон `BLAS` с контрольной суммой и ключом дедупликации.
@@ -188,19 +190,28 @@ pub fn decode_blas(compressed: &[u8], expected_xxh3_64: u64) -> Result<BlasMesh,
     if compressed.len() > MAX_BLAS_COMPRESSED_BYTES {
         return Err(BudgetExceeded("сжатый блок BLAS превышает лимит"));
     }
-    // Потоковое ограничение чтения защищает от `zstd`-бомб с поддельным заголовком размера.
-    let limit =
-        u64::try_from(MAX_BLAS_UNCOMPRESSED_BYTES).map_or(u64::MAX, |n| n.saturating_add(1));
+    // Ограничиваем окно словаря `zstd` (64 МБ) и читаем чанками по 8 КБ до записи в `Vec`,
+    // чтобы исключить удвоение буфера сверх `MAX_BLAS_UNCOMPRESSED_BYTES`.
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|_| CorruptedBlas("ошибка создания zstd-декодера"))?;
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|_| CorruptedBlas("ошибка установки лимита окна zstd"))?;
     let mut raw = Vec::new();
-    zstd::stream::read::Decoder::new(compressed)
-        .map_err(|_| CorruptedBlas("ошибка создания zstd-декодера"))?
-        .take(limit)
-        .read_to_end(&mut raw)
-        .map_err(|_| CorruptedBlas("ошибка потоковой распаковки zstd"))?;
-    if raw.len() > MAX_BLAS_UNCOMPRESSED_BYTES {
-        return Err(BlasDecompressLimit {
-            max_bytes: MAX_BLAS_UNCOMPRESSED_BYTES,
-        });
+    let mut chunk = [0u8; 8_192];
+    loop {
+        let n = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(CorruptedBlas("ошибка потоковой распаковки zstd")),
+        };
+        if raw.len().saturating_add(n) > MAX_BLAS_UNCOMPRESSED_BYTES {
+            return Err(BlasDecompressLimit {
+                max_bytes: MAX_BLAS_UNCOMPRESSED_BYTES,
+            });
+        }
+        raw.extend_from_slice(&chunk[..n]);
     }
     if XxHash3_64::oneshot(&raw) != expected_xxh3_64 {
         return Err(CorruptedBlas("несовпадение контрольной суммы xxh3"));
@@ -274,6 +285,9 @@ pub fn encode_index(entries: &[PackIndexEntry]) -> Result<Vec<u8>, GeoError> {
 
 /// Проверяет контрольную сумму `XxHash3_64`, заголовок и точную длину индекса `NCIX`.
 pub fn decode_index(bytes: &[u8]) -> Result<Vec<PackIndexEntry>, GeoError> {
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err(BudgetExceeded("размер индекса BLAS превышает лимит"));
+    }
     let Some((body, tail)) = bytes.split_last_chunk::<INDEX_CHECKSUM_LEN>() else {
         return Err(CorruptedBlas("слишком короткий индекс BLAS"));
     };
@@ -292,6 +306,9 @@ pub fn decode_index(bytes: &[u8]) -> Result<Vec<PackIndexEntry>, GeoError> {
         return Err(CorruptedBlas("неподдерживаемая версия индекса"));
     }
     let count = count_to_usize(u32::from_le_bytes(read_bytes(&mut rest)?))?;
+    if count > MAX_INDEX_ENTRIES {
+        return Err(BudgetExceeded("число записей индекса BLAS превышает лимит"));
+    }
     let expected = count
         .checked_mul(INDEX_ENTRY_LEN)
         .and_then(|n| INDEX_HEADER_LEN.checked_add(n));
