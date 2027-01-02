@@ -29,6 +29,14 @@ normacore-ai = { path = "crates/normacore-ai" }
 
 # Единые проверенные версии внешних зависимостей ядра (без дублей в cargo-deny).
 glam = { version = "0.33", features = ["serde"] }
+glamx = { version = "0.3", features = ["serde"] }
+parry3d-f64 = { version = "0.31", default-features = false, features = ["std", "alloc", "required-features"] }
+rstar = "0.13"
+i_overlay = "9"
+petgraph = { version = "0.8", default-features = false, features = ["std", "stable_graph"] }
+zstd = "0.14"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64", "xxhash3_128"] }
+rayon = "1.10"
 roaring = { version = "0.12", features = ["serde"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint", "std"] }
 num-bigint = "0.4"

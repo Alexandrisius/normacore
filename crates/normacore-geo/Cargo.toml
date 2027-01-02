@@ -8,6 +8,22 @@ publish.workspace = true
 
 [dependencies]
 normacore-core.workspace = true
+glam.workspace = true
+glamx.workspace = true
+parry3d-f64.workspace = true
+rstar.workspace = true
+i_overlay.workspace = true
+petgraph.workspace = true
+zstd.workspace = true
+twox-hash.workspace = true
+rayon.workspace = true
+roaring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
