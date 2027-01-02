@@ -1,0 +1,1925 @@
+//! Комплексные интеграционные тесты конвейера локальной перетесселяции Tier C (`tier_c`):
+//! аналитическая перетесселяция `CircularExtrusion` и `SweptArc`, маршрутизация `RawBrepStep`,
+//! `f64`-парсер `.obj` (`parse_obj_to_blas_mesh`) и кроссплатформенный CLI-адаптер `IfcConvertFallback`.
+
+use std::error::Error;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::fmt::Debug;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use glam::{DQuat, DVec3, EulerRot};
+use glamx::DPose3;
+use normacore_geo::{
+    Aabb3, AnalyticRefineSource, BlasMesh, BrepRefineRequest, ExternalBrepFallback, GeoError,
+    IfcConvertFallback, MAX_OBJ_BYTES, MAX_REFINE_SEGMENTS, MAX_STEP_SUBGRAPH_BYTES, RefinedPart,
+    parse_obj_to_blas_mesh, refine_analytic_source, winding_number_point,
+};
+
+/// Тип результата интеграционных тестов без `unwrap`/`expect`/`panic!`.
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Типичные госкоординаты площадки федерации в двойной точности (`f64`, метры).
+const STATE_ORIGIN: DVec3 = DVec3::new(500_000.0, 6_000_000.0, 150.0);
+
+/// Лимит ячеек сетки `n_arc * n_tube` в `SweptArc` (защита от `OOM`).
+const MAX_SWEPT_GRID_CELLS: usize = 131_072;
+
+/// Эталонный текстовый `.obj` единичного замкнутого куба `[0, 1]^3` из 6 квадов (`CCW` наружу).
+const SAMPLE_CUBE_OBJ: &str = "\
+# Единичный куб из 6 квадов для веерной триангуляции
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+v 0.0 0.0 1.0
+v 1.0 0.0 1.0
+v 1.0 1.0 1.0
+v 0.0 1.0 1.0
+f 1 4 3 2
+f 5 6 7 8
+f 1 2 6 5
+f 4 8 7 3
+f 1 5 8 4
+f 2 3 7 6
+";
+
+/// Монотонный счётчик уникальных имён временных каталогов для изоляции параллельных тестов.
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// =================================================================================================
+// Общие вспомогательные проверки, математика, RAII-каталог и кроссплатформенные stub-скрипты
+// =================================================================================================
+
+/// Проверяет произвольный булев инвариант и возвращает диагностическую ошибку вместо `panic!`.
+fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into().into())
+    }
+}
+
+/// Проверяет равенство двух значений (`PartialEq + Debug`) без вызова `assert_eq!`.
+fn assert_eq_val<T: PartialEq + Debug + ?Sized>(
+    actual: &T,
+    expected: &T,
+    context: &str,
+) -> TestResult {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("{context}: ожидалось {expected:?}, получено {actual:?}").into())
+    }
+}
+
+/// Проверяет близость двух конечных `f64` с допуском `eps` (без `clippy::float_cmp`).
+fn assert_near(actual: f64, expected: f64, eps: f64, context: &str) -> TestResult {
+    if !actual.is_finite() || !expected.is_finite() {
+        return Err(
+            format!("{context}: неконечное значение actual={actual}, expected={expected}").into(),
+        );
+    }
+    let delta = (actual - expected).abs();
+    if delta > eps {
+        return Err(format!(
+            "{context}: ожидалось {expected}, получено {actual} (|Δ|={delta} > {eps})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Проверяет близость двух `DVec3` по евклидовой норме с допуском `eps`.
+fn assert_vec_near(actual: DVec3, expected: DVec3, eps: f64, context: &str) -> TestResult {
+    if !actual.is_finite() || !expected.is_finite() {
+        return Err(
+            format!("{context}: неконечный вектор actual={actual}, expected={expected}").into(),
+        );
+    }
+    let delta = (actual - expected).length();
+    if delta > eps {
+        return Err(format!(
+            "{context}: ожидался вектор {expected}, получен {actual} (|Δ|={delta} > {eps})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Проверяет точное сохранение позы `DPose3` (вектор сдвига и единичный кватернион поворота).
+fn assert_pose_near(actual: DPose3, expected: DPose3, eps: f64, context: &str) -> TestResult {
+    assert_vec_near(
+        actual.translation,
+        expected.translation,
+        eps,
+        &format!("{context} (translation)"),
+    )?;
+    assert_near(
+        actual.rotation.x,
+        expected.rotation.x,
+        eps,
+        &format!("{context} (rot.x)"),
+    )?;
+    assert_near(
+        actual.rotation.y,
+        expected.rotation.y,
+        eps,
+        &format!("{context} (rot.y)"),
+    )?;
+    assert_near(
+        actual.rotation.z,
+        expected.rotation.z,
+        eps,
+        &format!("{context} (rot.z)"),
+    )?;
+    assert_near(
+        actual.rotation.w,
+        expected.rotation.w,
+        eps,
+        &format!("{context} (rot.w)"),
+    )
+}
+
+/// Проверяет, что операция завершилась ошибкой `GeoError::InvalidGeometry`.
+fn assert_invalid_geometry<T: Debug>(result: Result<T, GeoError>, context: &str) -> TestResult {
+    match result {
+        Err(GeoError::InvalidGeometry(_)) => Ok(()),
+        other => Err(
+            format!("{context}: ожидалась GeoError::InvalidGeometry, получено {other:?}").into(),
+        ),
+    }
+}
+
+/// Проверяет, что операция завершилась ошибкой `GeoError::BudgetExceeded`.
+fn assert_budget_exceeded<T: Debug>(result: Result<T, GeoError>, context: &str) -> TestResult {
+    match result {
+        Err(GeoError::BudgetExceeded(_)) => Ok(()),
+        other => {
+            Err(format!("{context}: ожидалась GeoError::BudgetExceeded, получено {other:?}").into())
+        }
+    }
+}
+
+/// Проверяет, что операция завершилась ошибкой `GeoError::ExternalFallback`.
+fn assert_external_fallback<T: Debug>(result: Result<T, GeoError>, context: &str) -> TestResult {
+    match result {
+        Err(GeoError::ExternalFallback(_)) => Ok(()),
+        other => Err(format!(
+            "{context}: ожидалась GeoError::ExternalFallback, получено {other:?}"
+        )
+        .into()),
+    }
+}
+
+/// Вычисляет аналитическую ошибку хорды `2 * radius * sin²(sweep_abs / (4 * segments))`.
+fn analytic_chord_error(radius: f64, sweep_abs: f64, segments: u32) -> f64 {
+    let sin_quarter = (sweep_abs / (4.0 * f64::from(segments))).sin();
+    2.0 * radius * sin_quarter * sin_quarter
+}
+
+/// Вычисляет знаковый объём замкнутого меша (`> 0` при внешней `CCW`-ориентации нормалей).
+fn mesh_signed_volume(vertices: &[DVec3], indices: &[[u32; 3]]) -> Result<f64, Box<dyn Error>> {
+    let mut six_volume = 0.0_f64;
+    for &[i0, i1, i2] in indices {
+        let v0 = *vertices
+            .get(usize::try_from(i0)?)
+            .ok_or("индекс i0 вне буфера вершин")?;
+        let v1 = *vertices
+            .get(usize::try_from(i1)?)
+            .ok_or("индекс i1 вне буфера вершин")?;
+        let v2 = *vertices
+            .get(usize::try_from(i2)?)
+            .ok_or("индекс i2 вне буфера вершин")?;
+        six_volume += v0.dot(v1.cross(v2));
+    }
+    Ok(six_volume / 6.0)
+}
+
+/// Проверяет, что каждый треугольник выпуклого меша имеет ненулевую внешнюю `CCW`-нормаль
+/// относительно строго внутренней точки `inner_point`.
+fn assert_convex_outward_normals(
+    vertices: &[DVec3],
+    indices: &[[u32; 3]],
+    inner_point: DVec3,
+    context: &str,
+) -> TestResult {
+    for (tri_idx, &[i0, i1, i2]) in indices.iter().enumerate() {
+        let v0 = *vertices
+            .get(usize::try_from(i0)?)
+            .ok_or("индекс i0 вне буфера вершин")?;
+        let v1 = *vertices
+            .get(usize::try_from(i1)?)
+            .ok_or("индекс i1 вне буфера вершин")?;
+        let v2 = *vertices
+            .get(usize::try_from(i2)?)
+            .ok_or("индекс i2 вне буфера вершин")?;
+        let normal = (v1 - v0).cross(v2 - v0);
+        if normal.length_squared() <= 1e-24 {
+            return Err(format!("{context}: вырожденный треугольник #{tri_idx}").into());
+        }
+        let centroid = (v0 + v1 + v2) * (1.0 / 3.0);
+        if (centroid - inner_point).dot(normal) <= 0.0 {
+            return Err(format!(
+                "{context}: треугольник #{tri_idx} ориентирован внутрь (normal={normal})"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет, что `GWN` меша равен `+1.0 ± 1e-6` во всех внутренних точках и `0.0 ± 1e-6` во всех внешних.
+fn assert_watertight_gwn(
+    mesh: &BlasMesh,
+    inside_points: &[DVec3],
+    outside_points: &[DVec3],
+    context: &str,
+) -> TestResult {
+    let vertices = mesh.vertices();
+    let indices = mesh.indices();
+    for (idx, &point) in inside_points.iter().enumerate() {
+        let gwn = winding_number_point(point, vertices, indices);
+        assert_near(
+            gwn,
+            1.0,
+            1e-6,
+            &format!("{context}: GWN внутренней точки #{idx} ({point})"),
+        )?;
+    }
+    for (idx, &point) in outside_points.iter().enumerate() {
+        let gwn = winding_number_point(point, vertices, indices);
+        assert_near(
+            gwn,
+            0.0,
+            1e-6,
+            &format!("{context}: GWN внешней точки #{idx} ({point})"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Проверяет, что каталог кэша пуст (или ещё не создавался) после завершения вызова `IfcConvertFallback`.
+fn assert_dir_empty(dir: &Path, context: &str) -> TestResult {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut leftover = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        leftover.push(entry?.file_name());
+    }
+    if !leftover.is_empty() {
+        return Err(format!(
+            "{context}: каталог {} должен быть пуст, обнаружены остатки: {leftover:?}",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `RAII`-обёртка уникального временного каталога для файловых тестов `IfcConvertFallback`.
+struct TempTestDir {
+    /// Абсолютный путь к временному каталогу теста.
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    /// Создаёт новый уникальный каталог в `std::env::temp_dir()` (`PID` + счётчик).
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let pid = std::process::id();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("normacore_geo_tier_c_{pid}_{seq}_{label}");
+        let path = std::env::temp_dir().join(dir_name);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    /// Возвращает путь к временному каталогу.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Режим поведения кроссплатформенного stub-скрипта, имитирующего внешний `IfcConvert`.
+enum StubMode {
+    /// Проверяет наличие входного `.ifc`, записывает аргументы CLI в `log_path` и копирует `fixture_obj_path` в выход.
+    Success {
+        /// Путь к файлу, куда stub сохраняет переданные аргументы командной строки.
+        log_path: PathBuf,
+        /// Путь к эталонному `.obj`, копируемому на место выходного файла `%2`/`$2`.
+        fixture_obj_path: PathBuf,
+    },
+    /// Завершается с заданным ненулевым кодом возврата.
+    FailExit(u8),
+    /// Зависает на 5 секунд для проверки срабатывания таймаута и убийства процесса.
+    Timeout,
+    /// Создаёт каталог вместо обычного файла по пути выходного `.obj` (`symlink_metadata().is_file()`).
+    DirectoryAsOut,
+}
+
+/// Преобразует путь в безопасную строку для вставки внутрь двойных кавычек Windows `.cmd`.
+#[cfg(windows)]
+fn format_cmd_path(path: &Path) -> Result<String, Box<dyn Error>> {
+    let raw = path
+        .to_str()
+        .ok_or("путь stub-скрипта содержит невалидный UTF-8")?;
+    Ok(raw.replace('%', "%%"))
+}
+
+/// Создаёт исполняемый Windows `.cmd`-скрипт для заданного режима `StubMode`.
+#[cfg(windows)]
+fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf, Box<dyn Error>> {
+    let script_path = dir.join(format!("{name}.cmd"));
+    let lines: Vec<String> = match mode {
+        StubMode::Success {
+            log_path,
+            fixture_obj_path,
+        } => {
+            let log = format_cmd_path(log_path)?;
+            let fixture = format_cmd_path(fixture_obj_path)?;
+            vec![
+                "@echo off".to_string(),
+                "if not exist \"%~1\" exit /b 99".to_string(),
+                format!("> \"{log}\" echo.%~1"),
+                format!(">> \"{log}\" echo.%~2"),
+                format!(">> \"{log}\" echo.%~3"),
+                format!(">> \"{log}\" echo.%~4"),
+                format!(">> \"{log}\" echo.%~5"),
+                format!(">> \"{log}\" echo.%~6"),
+                format!(">> \"{log}\" echo.%~7"),
+                format!("if not \"%~8\"==\"\" >> \"{log}\" echo.%~8"),
+                format!("copy /y \"{fixture}\" \"%~2\" >nul"),
+                "exit /b 0".to_string(),
+            ]
+        }
+        StubMode::FailExit(code) => vec!["@echo off".to_string(), format!("exit /b {code}")],
+        StubMode::Timeout => vec![
+            "@echo off".to_string(),
+            "ping -n 6 127.0.0.1 >nul".to_string(),
+            "exit /b 0".to_string(),
+        ],
+        StubMode::DirectoryAsOut => vec![
+            "@echo off".to_string(),
+            "mkdir \"%~2\"".to_string(),
+            "exit /b 0".to_string(),
+        ],
+    };
+    let body = format!("{}\r\n", lines.join("\r\n"));
+    fs::write(&script_path, body)?;
+    Ok(script_path)
+}
+
+/// Экранирует путь для вставки в одинарные кавычки POSIX `sh`.
+#[cfg(unix)]
+fn format_sh_single_quoted(path: &Path) -> Result<String, Box<dyn Error>> {
+    let raw = path
+        .to_str()
+        .ok_or("путь stub-скрипта содержит невалидный UTF-8")?;
+    Ok(raw.replace('\'', "'\\''"))
+}
+
+/// Создаёт исполняемый POSIX `#!/bin/sh`-скрипт (`0o755`) для заданного режима `StubMode`.
+#[cfg(unix)]
+fn create_stub_script(dir: &Path, name: &str, mode: &StubMode) -> Result<PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_path = dir.join(format!("{name}.sh"));
+    let body = match mode {
+        StubMode::Success {
+            log_path,
+            fixture_obj_path,
+        } => {
+            let log = format_sh_single_quoted(log_path)?;
+            let fixture = format_sh_single_quoted(fixture_obj_path)?;
+            format!(
+                "#!/bin/sh\n[ -f \"$1\" ] || exit 99\nprintf '%s\\n' \"$@\" > '{log}'\ncp '{fixture}' \"$2\"\nexit 0\n"
+            )
+        }
+        StubMode::FailExit(code) => format!("#!/bin/sh\nexit {code}\n"),
+        StubMode::Timeout => "#!/bin/sh\nexec sleep 5\n".to_string(),
+        StubMode::DirectoryAsOut => "#!/bin/sh\nmkdir -p \"$2\"\nexit 0\n".to_string(),
+    };
+    fs::write(&script_path, body)?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    Ok(script_path)
+}
+
+/// Захваченный запрос `BrepRefineRequest` для проверки точной маршрутизации в `MockBrepFallback`.
+#[derive(Debug, Clone)]
+struct CapturedBrepRequest {
+    /// Захваченный `STEP` `#id`.
+    step_id: u32,
+    /// Захваченный `RTC`-сдвиг федерации.
+    model_offset_rtc: DVec3,
+    /// Захваченное целевое линейное отклонение хорды в метрах.
+    linear_deflection_m: f64,
+    /// Захваченные байты минимального `STEP`-подграфа.
+    minimal_ifc_bytes: Vec<u8>,
+}
+
+/// Тестовая заглушка `ExternalBrepFallback`, записывающая входящий запрос и возвращающая эталонный `RefinedPart`.
+struct MockBrepFallback {
+    /// Последний полученный запрос (или `None`, если fallback не вызывался).
+    captured: Mutex<Option<CapturedBrepRequest>>,
+    /// Эталонный `RefinedPart`, возвращаемый при вызове `refine_to_mesh`.
+    response: RefinedPart,
+}
+
+impl MockBrepFallback {
+    /// Создаёт `MockBrepFallback` с заданным эталонным ответом.
+    const fn new(response: RefinedPart) -> Self {
+        Self {
+            captured: Mutex::new(None),
+            response,
+        }
+    }
+
+    /// Извлекает копию последнего перехваченного запроса (без `unwrap`).
+    fn take_captured(&self) -> Result<Option<CapturedBrepRequest>, Box<dyn Error>> {
+        let guard = self
+            .captured
+            .lock()
+            .map_err(|_| "отравлен мьютекс MockBrepFallback")?;
+        Ok(guard.clone())
+    }
+}
+
+impl ExternalBrepFallback for MockBrepFallback {
+    fn refine_to_mesh(&self, req: &BrepRefineRequest) -> Result<RefinedPart, GeoError> {
+        let mut guard = self
+            .captured
+            .lock()
+            .map_err(|_| GeoError::ExternalFallback("отравлен мьютекс MockBrepFallback".into()))?;
+        *guard = Some(CapturedBrepRequest {
+            step_id: req.step_id,
+            model_offset_rtc: req.model_offset_rtc,
+            linear_deflection_m: req.linear_deflection_m,
+            minimal_ifc_bytes: req.minimal_ifc_bytes.to_vec(),
+        });
+        Ok(self.response.clone())
+    }
+}
+
+// =================================================================================================
+// 1. refine_analytic_source — CircularExtrusion
+// =================================================================================================
+
+/// Проверяет полный замкнутый цилиндр (`R = 0.5 м, H = 3.0 м, target = 0.05 мм`):
+/// точность хорды, водонепроницаемость (`GWN`), точное положение боковых вершин,
+/// сохранение `SO(3)`-позы и `world_aabb` в госкоординатах `(500_000, 6_000_000, 150)`.
+#[test]
+fn circular_extrusion_full_cylinder_precision_watertight_and_world_pose() -> TestResult {
+    let radius = 0.5;
+    let height = 3.0;
+    let target = 5e-5;
+    let rotation = DQuat::from_euler(EulerRot::XYZ, 0.7, -0.4, 1.2).normalize();
+    let world_pose = DPose3::from_parts(STATE_ORIGIN, rotation);
+    let source = AnalyticRefineSource::CircularExtrusion {
+        radius_m: radius,
+        height_m: height,
+        start_angle: 0.0,
+        sweep_angle: TAU,
+        world_pose,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() > 0.0 && part.mesh.chord_error_m() <= target,
+        format!(
+            "фактическая ошибка хорды {} должна лежать в (0, {target}]",
+            part.mesh.chord_error_m()
+        ),
+    )?;
+    assert_pose_near(part.world_pose, world_pose, 1e-12, "world_pose цилиндра")?;
+
+    // Проверяем водонепроницаемость `GWN` внутри и снаружи локального цилиндра.
+    assert_watertight_gwn(
+        &part.mesh,
+        &[
+            DVec3::new(0.0, 0.0, 1.5),
+            DVec3::new(0.25, -0.2, 0.5),
+            DVec3::new(-0.3, 0.25, 2.5),
+        ],
+        &[
+            DVec3::new(0.6, 0.0, 1.5),
+            DVec3::new(0.0, 0.0, -0.1),
+            DVec3::new(0.0, 0.0, 3.1),
+            DVec3::new(-0.55, 0.55, 1.5),
+        ],
+        "полный цилиндр",
+    )?;
+
+    // Все боковые вершины лежат строго на окружности `R = 0.5 ± 1e-12`, ровно 2 центра на оси, `z ∈ [0, 3]`.
+    let mut axis_count = 0_usize;
+    let mut rim_count = 0_usize;
+    for &vert in part.mesh.vertices() {
+        let z_coord = vert.z;
+        ensure(
+            z_coord >= -1e-12 && z_coord <= height + 1e-12,
+            format!("координата z={z_coord} вне [0.0, {height}]"),
+        )?;
+        let radial = vert.x.hypot(vert.y);
+        if radial <= 1e-12 {
+            axis_count = axis_count.saturating_add(1);
+        } else {
+            assert_near(radial, radius, 1e-12, "радиус боковой вершины цилиндра")?;
+            rim_count = rim_count.saturating_add(1);
+        }
+    }
+    let expected_rim = part
+        .mesh
+        .vertices()
+        .len()
+        .checked_sub(2)
+        .ok_or("в цилиндре меньше 2 вершин")?;
+    assert_eq_val(&axis_count, &2_usize, "число осевых центров крышек")?;
+    assert_eq_val(
+        &rim_count,
+        &expected_rim,
+        "число боковых вершин на окружности",
+    )?;
+
+    // Проверяем сохранение `world_aabb` под `SO(3)` и госкоординатами `STATE_ORIGIN`.
+    let world_aabb = part.mesh.world_aabb(&part.world_pose)?;
+    let transformed: Vec<DVec3> = part
+        .mesh
+        .vertices()
+        .iter()
+        .map(|&pt| world_pose.transform_point(pt))
+        .collect();
+    let expected_aabb = Aabb3::from_points(&transformed)?;
+    assert_vec_near(
+        world_aabb.min(),
+        expected_aabb.min(),
+        1e-12,
+        "world_aabb.min",
+    )?;
+    assert_vec_near(
+        world_aabb.max(),
+        expected_aabb.max(),
+        1e-12,
+        "world_aabb.max",
+    )?;
+    let expected_center = world_pose.transform_point(DVec3::new(0.0, 0.0, height * 0.5));
+    assert_vec_near(
+        world_aabb.center(),
+        expected_center,
+        1e-3,
+        "центр world_aabb цилиндра в госкоординатах",
+    )
+}
+
+/// Проверяет полный цилиндр с отрицательным обходом (`sweep = -TAU`) и ненулевым начальным углом.
+#[test]
+fn circular_extrusion_full_cylinder_negative_sweep_and_nonzero_start() -> TestResult {
+    let source = AnalyticRefineSource::CircularExtrusion {
+        radius_m: 0.4,
+        height_m: 2.0,
+        start_angle: 1.23,
+        sweep_angle: -TAU,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, 0.0005, None)?;
+    ensure(
+        part.mesh.chord_error_m() <= 0.0005,
+        "ошибка хорды полного цилиндра с -TAU превышает target",
+    )?;
+    // Полный цилиндр не имеет торцевых стенок сектора: `tris == 4 * n_seg`, `verts == 2 * n_seg + 2`.
+    let rim_verts = part
+        .mesh
+        .vertices()
+        .len()
+        .checked_sub(2)
+        .ok_or("в цилиндре меньше 2 вершин")?;
+    let n_seg = rim_verts / 2;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &(n_seg * 4),
+        "число треугольников замкнутого цилиндра без торцевых стенок",
+    )?;
+    assert_watertight_gwn(
+        &part.mesh,
+        &[DVec3::new(0.0, 0.0, 1.0), DVec3::new(-0.2, 0.15, 0.4)],
+        &[DVec3::new(0.5, 0.0, 1.0), DVec3::new(0.0, 0.0, 2.2)],
+        "полный цилиндр с sweep = -TAU",
+    )
+}
+
+/// Проверяет круговой сектор (`sweep = +PI / 2`): замкнутость (`GWN = +1` внутри, `0` в пустых квадрантах),
+/// строго внешние нормали всех треугольников и корректный знаковый объём.
+#[test]
+fn circular_extrusion_quarter_sector_positive_sweep_watertight_and_outward_normals() -> TestResult {
+    let radius = 0.6;
+    let height = 2.5;
+    let target = 0.0002;
+    let source = AnalyticRefineSource::CircularExtrusion {
+        radius_m: radius,
+        height_m: height,
+        start_angle: 0.0,
+        sweep_angle: FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() <= target,
+        "ошибка хорды положительного сектора превышает target",
+    )?;
+
+    let inner_pt = DVec3::new(0.25, 0.25, 1.25);
+    assert_watertight_gwn(
+        &part.mesh,
+        &[inner_pt, DVec3::new(0.45, 0.15, 0.3)],
+        &[
+            DVec3::new(-0.25, 0.25, 1.25),
+            DVec3::new(-0.25, -0.25, 1.25),
+            DVec3::new(0.25, -0.25, 1.25),
+            DVec3::new(0.25, 0.25, -0.2),
+            DVec3::new(0.25, 0.25, 2.7),
+        ],
+        "круговой сектор +PI/2",
+    )?;
+    assert_convex_outward_normals(
+        part.mesh.vertices(),
+        part.mesh.indices(),
+        inner_pt,
+        "внешние нормали сектора +PI/2",
+    )?;
+
+    let expected_vol = 0.25 * PI * radius * radius * height;
+    let actual_vol = mesh_signed_volume(part.mesh.vertices(), part.mesh.indices())?;
+    assert_near(
+        actual_vol,
+        expected_vol,
+        0.005,
+        "знаковый объём сектора +PI/2",
+    )
+}
+
+/// Проверяет круговой сектор с отрицательным размахом (`sweep = -PI / 2`, 4-й квадрант):
+/// водонепроницаемость (`GWN`), внешнюю ориентацию всех нормалей и положительный объём.
+#[test]
+fn circular_extrusion_quarter_sector_negative_sweep_watertight_and_outward_normals() -> TestResult {
+    let radius = 0.6;
+    let height = 2.5;
+    let target = 0.0002;
+    let source = AnalyticRefineSource::CircularExtrusion {
+        radius_m: radius,
+        height_m: height,
+        start_angle: 0.0,
+        sweep_angle: -FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() <= target,
+        "ошибка хорды отрицательного сектора превышает target",
+    )?;
+
+    let inner_pt = DVec3::new(0.25, -0.25, 1.25);
+    assert_watertight_gwn(
+        &part.mesh,
+        &[inner_pt, DVec3::new(0.45, -0.15, 2.1)],
+        &[
+            DVec3::new(0.25, 0.25, 1.25),
+            DVec3::new(-0.25, 0.25, 1.25),
+            DVec3::new(-0.25, -0.25, 1.25),
+            DVec3::new(0.25, -0.25, -0.2),
+            DVec3::new(0.25, -0.25, 2.7),
+        ],
+        "круговой сектор -PI/2",
+    )?;
+    assert_convex_outward_normals(
+        part.mesh.vertices(),
+        part.mesh.indices(),
+        inner_pt,
+        "внешние нормали сектора -PI/2",
+    )?;
+
+    let expected_vol = 0.25 * PI * radius * radius * height;
+    let actual_vol = mesh_signed_volume(part.mesh.vertices(), part.mesh.indices())?;
+    assert_near(
+        actual_vol,
+        expected_vol,
+        0.005,
+        "знаковый объём сектора -PI/2",
+    )
+}
+
+/// Проверяет честный `Fail-Closed` кламп `MAX_REFINE_SEGMENTS = 1_024` на гигантском радиусе:
+/// `R = 100.0 м, target = 1e-9 м` ограничивает сегменты до `1_024` и записывает фактическую ошибку хорды.
+#[test]
+fn circular_extrusion_fail_closed_clamp_at_max_refine_segments() -> TestResult {
+    let radius = 100.0;
+    let target = 1e-9;
+    let source = AnalyticRefineSource::CircularExtrusion {
+        radius_m: radius,
+        height_m: 10.0,
+        start_angle: 0.0,
+        sweep_angle: TAU,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    let rim_verts = part
+        .mesh
+        .vertices()
+        .len()
+        .checked_sub(2)
+        .ok_or("в цилиндре меньше 2 вершин")?;
+    let n_seg = rim_verts / 2;
+    ensure(
+        n_seg <= MAX_REFINE_SEGMENTS,
+        format!("число сегментов {n_seg} превысило MAX_REFINE_SEGMENTS ({MAX_REFINE_SEGMENTS})"),
+    )?;
+    assert_eq_val(&n_seg, &MAX_REFINE_SEGMENTS, "число сегментов на клампе")?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &(MAX_REFINE_SEGMENTS * 4),
+        "число треугольников при MAX_REFINE_SEGMENTS",
+    )?;
+
+    let max_seg_u32 = u32::try_from(MAX_REFINE_SEGMENTS)?;
+    let expected_err = analytic_chord_error(radius, TAU, max_seg_u32);
+    ensure(
+        part.mesh.chord_error_m() > target,
+        "фактическая ошибка хорды на клампе обязана честно превышать недостижимый target",
+    )?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        expected_err,
+        1e-9,
+        "фактическая ошибка хорды при клампе MAX_REFINE_SEGMENTS",
+    )
+}
+
+/// Проверяет отказ `CircularExtrusion` при некорректных `target`, `radius_m` и `height_m`.
+#[test]
+fn circular_extrusion_rejects_invalid_target_and_dimensions() -> TestResult {
+    let valid = AnalyticRefineSource::CircularExtrusion {
+        radius_m: 0.5,
+        height_m: 2.0,
+        start_angle: 0.0,
+        sweep_angle: TAU,
+        world_pose: DPose3::IDENTITY,
+    };
+    for bad_target in [0.0, -1e-4, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_invalid_geometry(
+            refine_analytic_source(&valid, bad_target, None),
+            &format!("target={bad_target}"),
+        )?;
+    }
+
+    for bad_radius in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let src = AnalyticRefineSource::CircularExtrusion {
+            radius_m: bad_radius,
+            height_m: 2.0,
+            start_angle: 0.0,
+            sweep_angle: TAU,
+            world_pose: DPose3::IDENTITY,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("radius={bad_radius}"),
+        )?;
+    }
+
+    for bad_height in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let src = AnalyticRefineSource::CircularExtrusion {
+            radius_m: 0.5,
+            height_m: bad_height,
+            start_angle: 0.0,
+            sweep_angle: TAU,
+            world_pose: DPose3::IDENTITY,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("height={bad_height}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Проверяет отказ `CircularExtrusion` при невалидных углах дуги и некорректной позе `world_pose`.
+#[test]
+fn circular_extrusion_rejects_invalid_arc_angles_and_pose() -> TestResult {
+    let bad_arcs = [
+        (0.0, 0.0),
+        (0.0, 1e-10),
+        (0.0, -1e-10),
+        (0.0, TAU + 0.1),
+        (0.0, -(TAU + 0.1)),
+        (f64::NAN, FRAC_PI_2),
+        (f64::INFINITY, FRAC_PI_2),
+        (0.0, f64::NAN),
+        (0.0, f64::NEG_INFINITY),
+    ];
+    for (start_angle, sweep_angle) in bad_arcs {
+        let src = AnalyticRefineSource::CircularExtrusion {
+            radius_m: 0.5,
+            height_m: 2.0,
+            start_angle,
+            sweep_angle,
+            world_pose: DPose3::IDENTITY,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("arc=({start_angle}, {sweep_angle})"),
+        )?;
+    }
+
+    let bad_poses = [
+        DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(1.0, 2.0, 3.0, 4.0)),
+        DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0)),
+        DPose3::from_parts(DVec3::new(f64::NAN, 0.0, 0.0), DQuat::IDENTITY),
+        DPose3::from_parts(DVec3::new(0.0, f64::INFINITY, 0.0), DQuat::IDENTITY),
+    ];
+    for (idx, bad_pose) in bad_poses.into_iter().enumerate() {
+        let src = AnalyticRefineSource::CircularExtrusion {
+            radius_m: 0.5,
+            height_m: 2.0,
+            start_angle: 0.0,
+            sweep_angle: TAU,
+            world_pose: bad_pose,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("bad_pose #{idx}"),
+        )?;
+    }
+    Ok(())
+}
+
+// =================================================================================================
+// 2. refine_analytic_source — SweptArc
+// =================================================================================================
+
+/// Проверяет 90°-отвод (`R = 0.5, r = 0.05, sweep = +PI / 2, target = 0.0002`):
+/// замкнутость (`GWN = +1` на оси дуги под `+45°`, `0` в центре и снаружи) и положительный объём.
+#[test]
+fn swept_arc_90_deg_elbow_positive_sweep_watertight() -> TestResult {
+    let directrix = 0.5;
+    let tube = 0.05;
+    let target = 0.0002;
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() > 0.0 && part.mesh.chord_error_m() <= target,
+        format!(
+            "ошибка хорды SweptArc +PI/2 ({}) вне (0, {target}]",
+            part.mesh.chord_error_m()
+        ),
+    )?;
+
+    let axis_point = |angle: f64| DVec3::new(directrix * angle.cos(), directrix * angle.sin(), 0.0);
+    assert_watertight_gwn(
+        &part.mesh,
+        &[axis_point(FRAC_PI_4), axis_point(0.35), axis_point(1.2)],
+        &[
+            DVec3::ZERO,
+            axis_point(-FRAC_PI_4),
+            DVec3::new(directrix, -0.1, 0.0),
+            DVec3::new(-0.1, directrix, 0.0),
+            DVec3::new(
+                directrix * FRAC_PI_4.cos(),
+                directrix * FRAC_PI_4.sin(),
+                0.15,
+            ),
+        ],
+        "90°-отвод SweptArc +PI/2",
+    )?;
+
+    let expected_vol = FRAC_PI_2 * directrix * PI * tube * tube;
+    let actual_vol = mesh_signed_volume(part.mesh.vertices(), part.mesh.indices())?;
+    assert_near(
+        actual_vol,
+        expected_vol,
+        expected_vol * 0.02,
+        "знаковый объём 90°-отвода +PI/2",
+    )
+}
+
+/// Проверяет 90°-отвод с отрицательным обходом (`R = 0.5, r = 0.05, sweep = -PI / 2, target = 0.0002`):
+/// замкнутость (`GWN = +1` под `-45°`, `0` в центре и в остальных квадрантах) и внешнюю ориентацию.
+#[test]
+fn swept_arc_90_deg_elbow_negative_sweep_watertight() -> TestResult {
+    let directrix = 0.5;
+    let tube = 0.05;
+    let target = 0.0002;
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: -FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() <= target,
+        "ошибка хорды SweptArc -PI/2 превышает target",
+    )?;
+
+    let axis_point = |angle: f64| DVec3::new(directrix * angle.cos(), directrix * angle.sin(), 0.0);
+    assert_watertight_gwn(
+        &part.mesh,
+        &[axis_point(-FRAC_PI_4), axis_point(-0.35), axis_point(-1.2)],
+        &[
+            DVec3::ZERO,
+            axis_point(FRAC_PI_4),
+            DVec3::new(directrix, 0.1, 0.0),
+            DVec3::new(-0.1, -directrix, 0.0),
+            DVec3::new(
+                directrix * (-FRAC_PI_4).cos(),
+                directrix * (-FRAC_PI_4).sin(),
+                -0.15,
+            ),
+        ],
+        "90°-отвод SweptArc -PI/2",
+    )?;
+
+    let expected_vol = FRAC_PI_2 * directrix * PI * tube * tube;
+    let actual_vol = mesh_signed_volume(part.mesh.vertices(), part.mesh.indices())?;
+    assert_near(
+        actual_vol,
+        expected_vol,
+        expected_vol * 0.02,
+        "знаковый объём 90°-отвода -PI/2",
+    )
+}
+
+/// Проверяет полный замкнутый тор (`sweep = TAU`, без торцевых крышек):
+/// `GWN = +1` во всех 4 квадрантах на оси тора, `GWN = 0` в центральном отверстии `(0, 0, 0)` и снаружи,
+/// а также сохранение `world_pose` в госкоординатах с поворотом `SO(3)`.
+#[test]
+fn swept_arc_full_torus_closed_without_end_caps() -> TestResult {
+    let directrix = 0.5;
+    let tube = 0.05;
+    let target = 0.0005;
+    let rotation = DQuat::from_euler(EulerRot::YXZ, 0.5, -0.8, 0.3).normalize();
+    let world_pose = DPose3::from_parts(STATE_ORIGIN, rotation);
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: TAU,
+        world_pose,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    ensure(
+        part.mesh.chord_error_m() <= target,
+        "ошибка хорды полного тора превышает target",
+    )?;
+    assert_pose_near(
+        part.world_pose,
+        world_pose,
+        1e-12,
+        "world_pose полного тора",
+    )?;
+    // У замкнутого тора без торцевых крышек `tris == 2 * verts`.
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &(part.mesh.vertices().len() * 2),
+        "соотношение треугольников и вершин замкнутого тора без крышек",
+    )?;
+
+    let axis_point = |angle: f64| DVec3::new(directrix * angle.cos(), directrix * angle.sin(), 0.0);
+    assert_watertight_gwn(
+        &part.mesh,
+        &[
+            axis_point(FRAC_PI_4),
+            axis_point(3.0 * FRAC_PI_4),
+            axis_point(5.0 * FRAC_PI_4),
+            axis_point(7.0 * FRAC_PI_4),
+        ],
+        &[
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(-1.0, 0.0, 0.0),
+            DVec3::new(directrix, 0.0, 0.2),
+            DVec3::new(-directrix, 0.0, -0.2),
+        ],
+        "полный замкнутый тор",
+    )?;
+
+    let expected_vol = 2.0 * PI * PI * directrix * tube * tube;
+    let actual_vol = mesh_signed_volume(part.mesh.vertices(), part.mesh.indices())?;
+    assert_near(
+        actual_vol,
+        expected_vol,
+        expected_vol * 0.03,
+        "знаковый объём полного тора",
+    )
+}
+
+/// Проверяет защиту от `OOM` на сжатии сетки полного тора (`n_arc * n_tube <= 131_072`)
+/// и честный пересчёт фактической `chord_error_m()` после сжатия (`R = 50.0, r = 5.0, target = 1e-8`).
+#[test]
+fn swept_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> TestResult {
+    let directrix = 50.0;
+    let tube = 5.0;
+    let outer_radius = directrix + tube;
+    let target = 1e-8;
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: TAU,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    // Для полного тора число вершин в точности равно `n_arc * n_tube`.
+    let cell_count = part.mesh.vertices().len();
+    ensure(
+        cell_count <= MAX_SWEPT_GRID_CELLS,
+        format!("число ячеек сетки {cell_count} превысило {MAX_SWEPT_GRID_CELLS}"),
+    )?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &(cell_count * 2),
+        "число треугольников сжатого тора",
+    )?;
+
+    let max_seg_u32 = u32::try_from(MAX_REFINE_SEGMENTS)?;
+    let unclamped_err = analytic_chord_error(outer_radius, TAU, max_seg_u32);
+    // При симметричном сжатии `1024 × 1024 -> 362 × 362` (`362^2 = 131_044 <= 131_072`).
+    let expected_clamped_err = analytic_chord_error(outer_radius, TAU, 362);
+    ensure(
+        part.mesh.chord_error_m() > target && part.mesh.chord_error_m() > unclamped_err,
+        format!(
+            "ошибка хорды {} обязана честно превышать и target={target}, и несжатую {unclamped_err}",
+            part.mesh.chord_error_m()
+        ),
+    )?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        expected_clamped_err,
+        1e-9,
+        "фактическая ошибка хорды после сжатия сетки SweptArc",
+    )
+}
+
+/// Проверяет сжатие сетки `OOM`-лимитом для открытой дуги с торцевыми крышками (`sweep = PI / 2`)
+/// и честный пересчёт фактической `chord_error_m()` по внешнему радиусу и сечению трубы.
+#[test]
+fn swept_arc_open_arc_grid_clamp_prevents_oom_and_recomputes_chord_error() -> TestResult {
+    let directrix = 50.0;
+    let tube = 1.0;
+    let outer_radius = directrix + tube;
+    let target = 1e-8;
+    let source = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: directrix,
+        tube_radius_m: tube,
+        start_angle: 0.0,
+        sweep_angle: FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+
+    let part = refine_analytic_source(&source, target, None)?;
+    // Для открытой дуги: `verts = (n_arc + 1) * n_tube + 2`, `tris = 2 * n_arc * n_tube + 2 * n_tube`.
+    let max_open_verts = MAX_SWEPT_GRID_CELLS + MAX_REFINE_SEGMENTS + 2;
+    ensure(
+        part.mesh.vertices().len() <= max_open_verts,
+        format!(
+            "число вершин открытого SweptArc ({}) превысило верхний предел {max_open_verts}",
+            part.mesh.vertices().len()
+        ),
+    )?;
+    let expected_err = analytic_chord_error(outer_radius, FRAC_PI_2, 362)
+        .max(analytic_chord_error(tube, TAU, 362));
+    ensure(
+        part.mesh.chord_error_m() > target,
+        "ошибка хорды сжатой открытой дуги обязана превышать target",
+    )?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        expected_err,
+        1e-9,
+        "фактическая ошибка хорды сжатой открытой дуги SweptArc",
+    )
+}
+
+/// Проверяет отказ `SweptArc` на самопересекающемся торе (`directrix <= tube`), неположительных
+/// и неконечных радиусах, а также при переполнении `directrix + tube`.
+#[test]
+fn swept_arc_rejects_self_intersecting_and_nonpositive_radii() -> TestResult {
+    let invalid_pairs = [
+        (0.1, 0.1),
+        (0.05, 0.1),
+        (0.5, 0.0),
+        (0.5, -0.05),
+        (0.0, 0.05),
+        (-0.5, 0.05),
+        (f64::NAN, 0.05),
+        (0.5, f64::NAN),
+        (f64::INFINITY, 0.05),
+        (0.5, f64::INFINITY),
+        (f64::MAX, f64::MAX * 0.5),
+    ];
+    for (directrix_radius_m, tube_radius_m) in invalid_pairs {
+        let src = AnalyticRefineSource::SweptArc {
+            directrix_radius_m,
+            tube_radius_m,
+            start_angle: 0.0,
+            sweep_angle: FRAC_PI_2,
+            world_pose: DPose3::IDENTITY,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("SweptArc radii=({directrix_radius_m}, {tube_radius_m})"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Проверяет отказ `SweptArc` при невалидных углах, `target` и ненормированной позе `world_pose`.
+#[test]
+fn swept_arc_rejects_invalid_angles_target_and_pose() -> TestResult {
+    let bad_arcs = [
+        (0.0, 0.0),
+        (0.0, 1e-10),
+        (0.0, TAU + 0.1),
+        (0.0, -(TAU + 0.1)),
+        (f64::NAN, FRAC_PI_2),
+        (0.0, f64::INFINITY),
+    ];
+    for (start_angle, sweep_angle) in bad_arcs {
+        let src = AnalyticRefineSource::SweptArc {
+            directrix_radius_m: 0.5,
+            tube_radius_m: 0.05,
+            start_angle,
+            sweep_angle,
+            world_pose: DPose3::IDENTITY,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("SweptArc arc=({start_angle}, {sweep_angle})"),
+        )?;
+    }
+
+    let valid_arc = AnalyticRefineSource::SweptArc {
+        directrix_radius_m: 0.5,
+        tube_radius_m: 0.05,
+        start_angle: 0.0,
+        sweep_angle: FRAC_PI_2,
+        world_pose: DPose3::IDENTITY,
+    };
+    for bad_target in [0.0, -0.01, f64::NAN, f64::INFINITY] {
+        assert_invalid_geometry(
+            refine_analytic_source(&valid_arc, bad_target, None),
+            &format!("SweptArc target={bad_target}"),
+        )?;
+    }
+
+    let bad_poses = [
+        DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(0.0, 0.0, 0.0, 0.0)),
+        DPose3::from_parts(DVec3::ZERO, DQuat::from_xyzw(2.0, 0.0, 0.0, 0.0)),
+        DPose3::from_parts(DVec3::new(0.0, 0.0, f64::NAN), DQuat::IDENTITY),
+    ];
+    for (idx, bad_pose) in bad_poses.into_iter().enumerate() {
+        let src = AnalyticRefineSource::SweptArc {
+            directrix_radius_m: 0.5,
+            tube_radius_m: 0.05,
+            start_angle: 0.0,
+            sweep_angle: FRAC_PI_2,
+            world_pose: bad_pose,
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, None),
+            &format!("SweptArc bad_pose #{idx}"),
+        )?;
+    }
+    Ok(())
+}
+
+// =================================================================================================
+// 3. refine_analytic_source — RawBrepStep
+// =================================================================================================
+
+/// Проверяет, что `RawBrepStep` при `brep_fallback = None` возвращает `Err(GeoError::ExternalFallback)`.
+#[test]
+fn raw_brep_step_without_fallback_returns_external_fallback_error() -> TestResult {
+    let source = AnalyticRefineSource::RawBrepStep {
+        step_id: 101,
+        model_offset_rtc: STATE_ORIGIN,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+    assert_external_fallback(
+        refine_analytic_source(&source, 5e-5, None),
+        "RawBrepStep без ExternalBrepFallback",
+    )
+}
+
+/// Проверяет точную передачу `step_id`, `target_chord_error_m`, `model_offset_rtc`,
+/// `minimal_ifc_bytes` и возврат `RefinedPart` при работе с кастомным `MockBrepFallback`.
+#[test]
+fn raw_brep_step_with_mock_fallback_forwards_request_and_returns_part() -> TestResult {
+    let expected_mesh = parse_obj_to_blas_mesh(SAMPLE_CUBE_OBJ.as_bytes(), 5e-5)?;
+    let expected_pose = DPose3::from_translation(DVec3::new(1.5, -2.5, 3.0));
+    let mock = MockBrepFallback::new(RefinedPart {
+        mesh: expected_mesh,
+        world_pose: expected_pose,
+    });
+
+    let payload = b"ISO-10303-21;\n#10=IFCPROJECT('id');\nEND-ISO-10303-21;\n";
+    let step_id = 42_017;
+    let target = 5e-5;
+    let source = AnalyticRefineSource::RawBrepStep {
+        step_id,
+        model_offset_rtc: STATE_ORIGIN,
+        minimal_ifc_bytes: Arc::from(payload.as_slice()),
+    };
+
+    let part = refine_analytic_source(&source, target, Some(&mock))?;
+    assert_pose_near(part.world_pose, expected_pose, 1e-12, "world_pose от mock")?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        target,
+        1e-15,
+        "chord_error_m от mock",
+    )?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &12_usize,
+        "число треугольников от mock",
+    )?;
+
+    let captured = mock
+        .take_captured()?
+        .ok_or("MockBrepFallback не был вызван")?;
+    assert_eq_val(&captured.step_id, &step_id, "переданный step_id")?;
+    assert_near(
+        captured.linear_deflection_m,
+        target,
+        1e-15,
+        "переданный target_chord_error_m",
+    )?;
+    assert_vec_near(
+        captured.model_offset_rtc,
+        STATE_ORIGIN,
+        1e-12,
+        "переданный shard_rtc",
+    )?;
+    assert_eq_val(
+        &captured.minimal_ifc_bytes,
+        &payload.to_vec(),
+        "переданный minimal_ifc_bytes",
+    )
+}
+
+/// Проверяет, что `RawBrepStep` с `minimal_ifc_bytes.len() > MAX_STEP_SUBGRAPH_BYTES`
+/// отклоняется с `GeoError::BudgetExceeded` ещё до вызова `ExternalBrepFallback`.
+#[test]
+fn raw_brep_step_exceeding_max_subgraph_bytes_returns_budget_exceeded() -> TestResult {
+    let dummy_mesh = parse_obj_to_blas_mesh(SAMPLE_CUBE_OBJ.as_bytes(), 0.001)?;
+    let mock = MockBrepFallback::new(RefinedPart {
+        mesh: dummy_mesh,
+        world_pose: DPose3::IDENTITY,
+    });
+    let oversized: Arc<[u8]> = Arc::from(vec![b'A'; MAX_STEP_SUBGRAPH_BYTES + 1]);
+    let source = AnalyticRefineSource::RawBrepStep {
+        step_id: 77,
+        model_offset_rtc: DVec3::ZERO,
+        minimal_ifc_bytes: oversized,
+    };
+
+    assert_budget_exceeded(
+        refine_analytic_source(&source, 0.001, Some(&mock)),
+        "RawBrepStep > MAX_STEP_SUBGRAPH_BYTES",
+    )?;
+    ensure(
+        mock.take_captured()?.is_none(),
+        "MockBrepFallback не должен вызываться при превышении бюджета подграфа",
+    )
+}
+
+/// Проверяет отказ `RawBrepStep` на неконечном `model_offset_rtc` и невалидном `target_chord_error_m`
+/// до вызова `ExternalBrepFallback`.
+#[test]
+fn raw_brep_step_rejects_nonfinite_rtc_and_invalid_target() -> TestResult {
+    let dummy_mesh = parse_obj_to_blas_mesh(SAMPLE_CUBE_OBJ.as_bytes(), 0.001)?;
+    let mock = MockBrepFallback::new(RefinedPart {
+        mesh: dummy_mesh,
+        world_pose: DPose3::IDENTITY,
+    });
+    let small_bytes: Arc<[u8]> = Arc::from(b"ISO-10303-21;".as_slice());
+
+    let bad_rtcs = [
+        DVec3::new(f64::NAN, 0.0, 0.0),
+        DVec3::new(0.0, f64::INFINITY, 0.0),
+        DVec3::new(0.0, 0.0, f64::NEG_INFINITY),
+    ];
+    for (idx, bad_rtc) in bad_rtcs.into_iter().enumerate() {
+        let src = AnalyticRefineSource::RawBrepStep {
+            step_id: 5,
+            model_offset_rtc: bad_rtc,
+            minimal_ifc_bytes: Arc::clone(&small_bytes),
+        };
+        assert_invalid_geometry(
+            refine_analytic_source(&src, 0.001, Some(&mock)),
+            &format!("неконечный model_offset_rtc #{idx}"),
+        )?;
+    }
+
+    let valid_src = AnalyticRefineSource::RawBrepStep {
+        step_id: 5,
+        model_offset_rtc: DVec3::ZERO,
+        minimal_ifc_bytes: small_bytes,
+    };
+    assert_invalid_geometry(
+        refine_analytic_source(&valid_src, 0.0, Some(&mock)),
+        "target = 0.0 для RawBrepStep",
+    )?;
+    ensure(
+        mock.take_captured()?.is_none(),
+        "MockBrepFallback не должен вызываться при некорректных параметрах",
+    )
+}
+
+// =================================================================================================
+// 4. parse_obj_to_blas_mesh
+// =================================================================================================
+
+/// Проверяет разбор куба из 6 квадов: веерная триангуляция даёт 12 треугольников,
+/// 1 связную компоненту и `GWN = +1.0` внутри / `0.0` снаружи.
+#[test]
+fn parse_obj_quad_cube_triangulates_to_12_tris_with_unit_gwn() -> TestResult {
+    let chord_err = 0.000_25;
+    let mesh = parse_obj_to_blas_mesh(SAMPLE_CUBE_OBJ.as_bytes(), chord_err)?;
+
+    assert_near(mesh.chord_error_m(), chord_err, 1e-15, "chord_error_m куба")?;
+    assert_eq_val(&mesh.vertices().len(), &8_usize, "число вершин куба")?;
+    assert_eq_val(
+        &mesh.indices().len(),
+        &12_usize,
+        "число треугольников куба после веерной триангуляции",
+    )?;
+    assert_eq_val(
+        &mesh.component_samples().len(),
+        &1_usize,
+        "число связных компонент куба",
+    )?;
+    assert_watertight_gwn(
+        &mesh,
+        &[DVec3::new(0.5, 0.5, 0.5), DVec3::new(0.1, 0.9, 0.2)],
+        &[DVec3::new(1.5, 0.5, 0.5), DVec3::new(-0.2, 0.5, 0.5)],
+        "куб из квадов .obj",
+    )
+}
+
+/// Проверяет веерную триангуляцию 5-угольника (`3` треугольника) и пропуск вырожденного
+/// треугольника при повторении вершины в грани.
+#[test]
+fn parse_obj_pentagon_and_degenerate_fan_skip() -> TestResult {
+    let pentagon_obj = "\
+v 0.0 0.0 0.0
+v 2.0 0.0 0.0
+v 3.0 1.5 0.0
+v 1.0 3.0 0.0
+v -1.0 1.5 0.0
+f 1 2 3 4 5
+";
+    let pentagon = parse_obj_to_blas_mesh(pentagon_obj.as_bytes(), 0.0)?;
+    assert_eq_val(&pentagon.vertices().len(), &5_usize, "вершины 5-угольника")?;
+    assert_eq_val(
+        pentagon.indices(),
+        [[0, 1, 2], [0, 2, 3], [0, 3, 4]].as_slice(),
+        "треугольники веерной триангуляции 5-угольника",
+    )?;
+
+    // Грань с дублирующимся индексом вершины пропускает вырожденный треугольник `[0, 1, 1]`.
+    let deg_obj = "\
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+f 1 2 2 3 4
+";
+    let mesh = parse_obj_to_blas_mesh(deg_obj.as_bytes(), 0.0)?;
+    assert_eq_val(
+        mesh.indices(),
+        [[0, 1, 2], [0, 2, 3]].as_slice(),
+        "пропуск вырожденного треугольника веера",
+    )
+}
+
+/// Проверяет все форматы граней (`f i`, `f i/t`, `f i//n`, `f i/t/n`), отрицательные индексы
+/// (`f -4 -3 -2 -1`), однородные вершины `v x y z w` (`w = 2.0`), комментарии `#` и прочие директивы.
+#[test]
+fn parse_obj_all_face_formats_negative_indices_homogeneous_w_and_directives() -> TestResult {
+    let obj = "\
+# Комментарий в начале файла
+mtllib materials.mtl
+o WallPart
+g MainGroup
+usemtl Concrete
+s 1
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vn 0.0 0.0 1.0
+vn 0.0 -1.0 0.0
+vn 1.0 0.0 0.0
+v 0.0 0.0 0.0 2.0 # однородная координата w = 2.0
+v 2.0 0.0 0.0 2.0
+v 2.0 2.0 0.0 2.0
+v 0.0 2.0 0.0 2.0
+v 0.0 0.0 1.0
+v 1.0 0.0 1.0
+v 1.0 1.0 1.0
+v 0.0 1.0 1.0
+f 1 4 3 # формат v
+f 1/1 3/2 2/3 # формат v/vt
+f 1//1 2//2 6//3 # формат v//vn
+f 1/1/1 6/2/2 5/3/3 # формат v/vt/vn
+f -4 -3 -2 -1 # отрицательные индексы для квада из последних 4 вершин
+";
+    let mesh = parse_obj_to_blas_mesh(obj.as_bytes(), 0.001)?;
+
+    // Проверяем деление первых 4 однородных вершин на `w = 2.0`.
+    let expected_verts = [
+        DVec3::new(0.0, 0.0, 0.0),
+        DVec3::new(1.0, 0.0, 0.0),
+        DVec3::new(1.0, 1.0, 0.0),
+        DVec3::new(0.0, 1.0, 0.0),
+        DVec3::new(0.0, 0.0, 1.0),
+        DVec3::new(1.0, 0.0, 1.0),
+        DVec3::new(1.0, 1.0, 1.0),
+        DVec3::new(0.0, 1.0, 1.0),
+    ];
+    assert_eq_val(
+        &mesh.vertices().len(),
+        &expected_verts.len(),
+        "число вершин",
+    )?;
+    for (idx, (&actual, &expected)) in mesh.vertices().iter().zip(&expected_verts).enumerate() {
+        assert_vec_near(actual, expected, 1e-12, &format!("вершина #{idx}"))?;
+    }
+
+    let expected_tris = [
+        [0, 3, 2],
+        [0, 2, 1],
+        [0, 1, 5],
+        [0, 5, 4],
+        [4, 5, 6],
+        [4, 6, 7],
+    ];
+    assert_eq_val(
+        mesh.indices(),
+        expected_tris.as_slice(),
+        "треугольники всех форматов f и отрицательных индексов",
+    )
+}
+
+/// Проверяет сохранение полной `f64`-точности при разборе госкоординат
+/// `(500_000.123_456_789, 6_000_000.987_654_321, 150.555_555_555)` без потери дробной части (`f32`).
+#[test]
+fn parse_obj_preserves_f64_precision_at_state_coordinates() -> TestResult {
+    let expected = [
+        DVec3::new(500_000.123_456_789, 6_000_000.987_654_321, 150.555_555_555),
+        DVec3::new(500_001.123_456_789, 6_000_000.987_654_321, 150.555_555_555),
+        DVec3::new(500_000.123_456_789, 6_000_001.987_654_321, 150.555_555_555),
+    ];
+    let obj = format!(
+        "v {:.9} {:.9} {:.9}\nv {:.9} {:.9} {:.9}\nv {:.9} {:.9} {:.9}\nf 1 2 3\n",
+        expected[0].x,
+        expected[0].y,
+        expected[0].z,
+        expected[1].x,
+        expected[1].y,
+        expected[1].z,
+        expected[2].x,
+        expected[2].y,
+        expected[2].z,
+    );
+
+    let mesh = parse_obj_to_blas_mesh(obj.as_bytes(), 0.0)?;
+    assert_eq_val(
+        &mesh.vertices().len(),
+        &3_usize,
+        "число вершин треугольника",
+    )?;
+    for (idx, (&actual, &exp)) in mesh.vertices().iter().zip(&expected).enumerate() {
+        assert_near(actual.x, exp.x, 1e-9, &format!("f64 X вершины #{idx}"))?;
+        assert_near(actual.y, exp.y, 1e-9, &format!("f64 Y вершины #{idx}"))?;
+        assert_near(actual.z, exp.z, 1e-9, &format!("f64 Z вершины #{idx}"))?;
+    }
+    Ok(())
+}
+
+/// Проверяет отказ `parse_obj_to_blas_mesh` при превышении лимита `MAX_OBJ_BYTES` (`BudgetExceeded`).
+#[test]
+fn parse_obj_rejects_oversized_input_budget_exceeded() -> TestResult {
+    let oversized = vec![b' '; MAX_OBJ_BYTES + 1];
+    assert_budget_exceeded(
+        parse_obj_to_blas_mesh(&oversized, 0.0),
+        "входной .obj > MAX_OBJ_BYTES",
+    )
+}
+
+/// Проверяет отказ `parse_obj_to_blas_mesh` на невалидном `UTF-8`, неконечных координатах,
+/// `w == 0.0`, лишних полях вершины и некорректном `chord_error_m`.
+#[test]
+fn parse_obj_rejects_invalid_vertices_and_utf8_and_chord_error() -> TestResult {
+    // Невалидный `UTF-8`.
+    assert_invalid_geometry(
+        parse_obj_to_blas_mesh(&[0xFF, 0xFE, 0x80], 0.0),
+        "невалидный UTF-8",
+    )?;
+
+    // Некорректный `chord_error_m`.
+    for bad_err in [-1e-6, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_invalid_geometry(
+            parse_obj_to_blas_mesh(SAMPLE_CUBE_OBJ.as_bytes(), bad_err),
+            &format!("chord_error_m={bad_err}"),
+        )?;
+    }
+
+    // Некорректные строки вершин `v`.
+    let bad_vertex_docs = [
+        ("NaN координата", "v NaN 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        ("Inf координата", "v 0 inf 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        ("-Inf координата", "v 0 0 -inf\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        ("w == 0.0", "v 1 2 3 0.0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        ("w == -0.0", "v 1 2 3 -0.0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        ("w == NaN", "v 1 2 3 NaN\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+        (
+            "лишняя 5-я координата",
+            "v 1 2 3 4 5\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        ),
+        ("неполная вершина", "v 1 2\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+    ];
+    for (label, doc) in bad_vertex_docs {
+        assert_invalid_geometry(parse_obj_to_blas_mesh(doc.as_bytes(), 0.0), label)?;
+    }
+    Ok(())
+}
+
+/// Проверяет отказ `parse_obj_to_blas_mesh` на нулевом индексе, выходе за границы (в обе стороны),
+/// гранях из `< 3` вершин и файлах без граней.
+#[test]
+fn parse_obj_rejects_invalid_face_indices_and_empty_or_faceless_obj() -> TestResult {
+    let bad_docs = [
+        ("индекс 0", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n"),
+        (
+            "положительный индекс за границей",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n",
+        ),
+        (
+            "отрицательный индекс за границей",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -1 -2 -4\n",
+        ),
+        (
+            "нечисловой индекс",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 abc 3\n",
+        ),
+        ("грань из 2 вершин", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n"),
+        ("пустой файл", ""),
+        ("только комментарии", "# нет геометрии\n"),
+        ("вершины без граней", "v 0 0 0\nv 1 0 0\nv 0 1 0\n"),
+    ];
+    for (label, doc) in bad_docs {
+        assert_invalid_geometry(parse_obj_to_blas_mesh(doc.as_bytes(), 0.0), label)?;
+    }
+    Ok(())
+}
+
+// =================================================================================================
+// 5. Кроссплатформенные тесты IfcConvertFallback (Windows .cmd и Unix sh)
+// =================================================================================================
+
+/// Проверяет валидацию параметров конструктора `IfcConvertFallback::try_new`:
+/// пустой `executable`, пустой `cache_dir`, нулевой `timeout` отклоняются с `InvalidGeometry`.
+#[test]
+fn ifcconvert_fallback_try_new_validates_params() -> TestResult {
+    assert_invalid_geometry(
+        IfcConvertFallback::try_new("", "/tmp/nc_cache", Duration::from_secs(5)),
+        "пустой executable",
+    )?;
+    assert_invalid_geometry(
+        IfcConvertFallback::try_new("IfcConvert", "", Duration::from_secs(5)),
+        "пустой cache_dir",
+    )?;
+    assert_invalid_geometry(
+        IfcConvertFallback::try_new("IfcConvert", "/tmp/nc_cache", Duration::ZERO),
+        "нулевой timeout",
+    )?;
+
+    let valid = IfcConvertFallback::try_new("IfcConvert", "/tmp/nc_cache", Duration::from_secs(5));
+    ensure(
+        valid.is_ok(),
+        "валидные параметры IfcConvertFallback::try_new обязаны приниматься",
+    )
+}
+
+/// Проверяет успешный запуск `IfcConvertFallback` через кроссплатформенный stub:
+/// точный состав CLI-аргументов (`--kernel opencascade`, `--mesher-linear-deflection`,
+/// `--model-offset=-500000.000000;-6000000.000000;-150.000000`), валидный `BlasMesh` (`GWN = +1.0`)
+/// и полную очистку временного подкаталога в `cache_dir` (`RAII TempWorkDir`).
+#[test]
+fn ifcconvert_fallback_success_checks_cli_args_and_cleans_temp_dir() -> TestResult {
+    let temp = TempTestDir::new("success")?;
+    let cache_dir = temp.path().join("cache");
+    let log_path = temp.path().join("cli_args.log");
+    let fixture_obj_path = temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_ok",
+        &StubMode::Success {
+            log_path: log_path.clone(),
+            fixture_obj_path,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let source = AnalyticRefineSource::RawBrepStep {
+        step_id: 9_001,
+        model_offset_rtc: STATE_ORIGIN,
+        minimal_ifc_bytes: Arc::from(
+            b"ISO-10303-21;\n#1=IFCPROJECT('ok');\nEND-ISO-10303-21;\n".as_slice(),
+        ),
+    };
+
+    let part = refine_analytic_source(&source, 5e-5, Some(&fallback))?;
+    assert_pose_near(
+        part.world_pose,
+        DPose3::IDENTITY,
+        1e-15,
+        "world_pose результата IfcConvertFallback",
+    )?;
+    assert_near(
+        part.mesh.chord_error_m(),
+        5e-5,
+        1e-12,
+        "chord_error_m результата IfcConvertFallback",
+    )?;
+    assert_eq_val(
+        &part.mesh.indices().len(),
+        &12_usize,
+        "число треугольников куба",
+    )?;
+    assert_watertight_gwn(
+        &part.mesh,
+        &[DVec3::new(0.5, 0.5, 0.5)],
+        &[DVec3::new(2.0, 0.5, 0.5)],
+        "BlasMesh из IfcConvertFallback",
+    )?;
+
+    // Проверяем точные аргументы CLI, полученные stub-процессом.
+    let raw_log = fs::read_to_string(&log_path)?;
+    let cli_args: Vec<&str> = raw_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [
+        in_arg,
+        out_arg,
+        flag_kernel,
+        val_kernel,
+        flag_deflection,
+        val_deflection,
+        arg_offset,
+    ] = cli_args.as_slice()
+    else {
+        return Err(format!("ожидалось ровно 7 аргументов CLI, получено {cli_args:?}").into());
+    };
+    ensure(
+        in_arg.ends_with("input.ifc"),
+        format!("первый аргумент должен оканчиваться на input.ifc: {in_arg}"),
+    )?;
+    ensure(
+        out_arg.ends_with("output.obj"),
+        format!("второй аргумент должен оканчиваться на output.obj: {out_arg}"),
+    )?;
+    assert_eq_val(*flag_kernel, "--kernel", "аргумент #3 CLI")?;
+    assert_eq_val(*val_kernel, "opencascade", "аргумент #4 CLI")?;
+    assert_eq_val(
+        *flag_deflection,
+        "--mesher-linear-deflection",
+        "аргумент #5 CLI",
+    )?;
+    assert_eq_val(*val_deflection, "0.000050", "аргумент #6 CLI")?;
+    assert_eq_val(
+        *arg_offset,
+        "--model-offset=-500000.000000;-6000000.000000;-150.000000",
+        "единый аргумент --model-offset с инверсией знака",
+    )?;
+
+    assert_dir_empty(&cache_dir, "очистка cache_dir после успешного вызова")
+}
+
+/// Проверяет кламп `--mesher-linear-deflection` в `[1e-5, 0.01]` и нормализацию `-0.0`
+/// в `--model-offset=0.000000;0.000000;0.000000` при нулевом `model_offset_rtc`.
+#[test]
+fn ifcconvert_fallback_clamps_deflection_and_normalizes_negative_zero_offset() -> TestResult {
+    let temp = TempTestDir::new("clamp_zero")?;
+    let cache_dir = temp.path().join("cache");
+    let log_path = temp.path().join("cli_args.log");
+    let fixture_obj_path = temp.path().join("cube_fixture.obj");
+    fs::write(&fixture_obj_path, SAMPLE_CUBE_OBJ)?;
+
+    let stub = create_stub_script(
+        temp.path(),
+        "ifcconvert_clamp",
+        &StubMode::Success {
+            log_path: log_path.clone(),
+            fixture_obj_path,
+        },
+    )?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(10))?;
+    let payload: Arc<[u8]> = Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice());
+
+    // Нижний кламп `1e-8 -> 0.000010` и нормализация `-0.0 -> 0.000000`.
+    let low_part = fallback.refine_to_mesh(&BrepRefineRequest {
+        step_id: 1,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 1e-8,
+        minimal_ifc_bytes: Arc::clone(&payload),
+    })?;
+    assert_near(
+        low_part.mesh.chord_error_m(),
+        1e-5,
+        1e-12,
+        "нижний кламп deflection",
+    )?;
+    let low_log = fs::read_to_string(&log_path)?;
+    let low_args: Vec<&str> = low_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [_, _, _, _, _, clamped_deflection, normalized_offset] = low_args.as_slice() else {
+        return Err(format!("ожидалось 7 аргументов (нижний кламп), получено {low_args:?}").into());
+    };
+    assert_eq_val(*clamped_deflection, "0.000010", "кламп deflection снизу")?;
+    assert_eq_val(
+        *normalized_offset,
+        "--model-offset=0.000000;0.000000;0.000000",
+        "нормализация -0.0 в --model-offset",
+    )?;
+    assert_dir_empty(&cache_dir, "очистка cache_dir после нижнего клампа")?;
+
+    // Верхний кламп `0.25 -> 0.010000`.
+    let high_part = fallback.refine_to_mesh(&BrepRefineRequest {
+        step_id: 2,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.25,
+        minimal_ifc_bytes: payload,
+    })?;
+    assert_near(
+        high_part.mesh.chord_error_m(),
+        0.01,
+        1e-12,
+        "верхний кламп deflection",
+    )?;
+    let high_log = fs::read_to_string(&log_path)?;
+    let high_args: Vec<&str> = high_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [_, _, _, _, _, upper_deflection, _] = high_args.as_slice() else {
+        return Err(
+            format!("ожидалось 7 аргументов (верхний кламп), получено {high_args:?}").into(),
+        );
+    };
+    assert_eq_val(*upper_deflection, "0.010000", "кламп deflection сверху")?;
+    assert_dir_empty(&cache_dir, "очистка cache_dir после верхнего клампа")
+}
+
+/// Проверяет срабатывание таймаута (`200 ms`): процесс принудительно завершается быстрее `3 s`,
+/// возвращается `Err(GeoError::ExternalFallback)` и `cache_dir` очищается.
+#[test]
+fn ifcconvert_fallback_timeout_kills_process_and_cleans_temp_dir() -> TestResult {
+    let temp = TempTestDir::new("timeout")?;
+    let cache_dir = temp.path().join("cache");
+    let stub = create_stub_script(temp.path(), "ifcconvert_hang", &StubMode::Timeout)?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_millis(200))?;
+
+    let req = BrepRefineRequest {
+        step_id: 303,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+
+    let started = Instant::now();
+    let outcome = fallback.refine_to_mesh(&req);
+    let elapsed = started.elapsed();
+
+    assert_external_fallback(outcome, "таймаут внешнего процесса IfcConvert")?;
+    ensure(
+        elapsed < Duration::from_secs(3),
+        format!("таймаут должен сработать быстрее 3s, фактически прошло {elapsed:?}"),
+    )?;
+    assert_dir_empty(&cache_dir, "очистка cache_dir после таймаута")
+}
+
+/// Проверяет обработку ненулевого кода возврата stub-процесса (`exit 7`):
+/// возвращается `Err(GeoError::ExternalFallback)` и `cache_dir` очищается.
+#[test]
+fn ifcconvert_fallback_nonzero_exit_returns_error_and_cleans_temp_dir() -> TestResult {
+    let temp = TempTestDir::new("fail_exit")?;
+    let cache_dir = temp.path().join("cache");
+    let stub = create_stub_script(temp.path(), "ifcconvert_fail", &StubMode::FailExit(7))?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+
+    let req = BrepRefineRequest {
+        step_id: 404,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+
+    assert_external_fallback(
+        fallback.refine_to_mesh(&req),
+        "ненулевой код выхода IfcConvert",
+    )?;
+    assert_dir_empty(&cache_dir, "очистка cache_dir после ненулевого выхода")
+}
+
+/// Проверяет отказ `IfcConvertFallback` при каталоге вместо обычного файла `output.obj`,
+/// при превышении `MAX_STEP_SUBGRAPH_BYTES` (`BudgetExceeded`) и при невалидных параметрах запроса.
+#[test]
+fn ifcconvert_fallback_rejects_non_regular_output_and_oversized_step_subgraph() -> TestResult {
+    let temp = TempTestDir::new("non_regular_and_budget")?;
+    let cache_dir = temp.path().join("cache");
+    let stub = create_stub_script(temp.path(), "ifcconvert_dir", &StubMode::DirectoryAsOut)?;
+    let fallback = IfcConvertFallback::try_new(&stub, &cache_dir, Duration::from_secs(5))?;
+
+    // Выходной путь `output.obj` создан как каталог вместо обычного файла.
+    let dir_req = BrepRefineRequest {
+        step_id: 505,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;\nEND-ISO-10303-21;\n".as_slice()),
+    };
+    assert_external_fallback(
+        fallback.refine_to_mesh(&dir_req),
+        "каталог вместо обычного файла output.obj",
+    )?;
+    assert_dir_empty(
+        &cache_dir,
+        "очистка cache_dir после каталога вместо output.obj",
+    )?;
+
+    // Прямой вызов с `STEP`-подграфом `> MAX_STEP_SUBGRAPH_BYTES` отклоняется с `BudgetExceeded`.
+    let oversized_req = BrepRefineRequest {
+        step_id: 506,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(vec![b'B'; MAX_STEP_SUBGRAPH_BYTES + 1]),
+    };
+    assert_budget_exceeded(
+        fallback.refine_to_mesh(&oversized_req),
+        "прямой BrepRefineRequest > MAX_STEP_SUBGRAPH_BYTES",
+    )?;
+    assert_dir_empty(&cache_dir, "cache_dir после BudgetExceeded")?;
+
+    // Некорректные `linear_deflection_m` и `model_offset_rtc` в прямом вызове.
+    let zero_deflection_req = BrepRefineRequest {
+        step_id: 507,
+        model_offset_rtc: DVec3::ZERO,
+        linear_deflection_m: 0.0,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;".as_slice()),
+    };
+    assert_invalid_geometry(
+        fallback.refine_to_mesh(&zero_deflection_req),
+        "linear_deflection_m = 0.0 в IfcConvertFallback",
+    )?;
+
+    let nan_offset_req = BrepRefineRequest {
+        step_id: 508,
+        model_offset_rtc: DVec3::new(f64::NAN, 0.0, 0.0),
+        linear_deflection_m: 0.001,
+        minimal_ifc_bytes: Arc::from(b"ISO-10303-21;".as_slice()),
+    };
+    assert_invalid_geometry(
+        fallback.refine_to_mesh(&nan_offset_req),
+        "NaN model_offset_rtc в IfcConvertFallback",
+    )?;
+    assert_dir_empty(&cache_dir, "cache_dir после InvalidGeometry")
+}

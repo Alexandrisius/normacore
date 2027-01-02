@@ -8,10 +8,16 @@ pub mod blas_store;
 pub mod clash_matrix;
 pub mod footprint;
 pub mod gwn;
+pub mod ifc_analytic;
+pub mod ifc_ingest;
+mod ifc_ingest_helpers;
+pub mod ifc_relations;
 pub mod ingest_types;
 pub mod macro_topology;
 pub mod model;
 pub mod primitives;
+pub mod synthetic;
+pub mod tier_c;
 pub mod tlas;
 pub mod topology;
 pub mod types;
@@ -31,6 +37,15 @@ pub use gwn::{
     check_hollow_containment, classify_gwn, extract_component_samples,
     volumetric_penetration_lower_bound, winding_number_eval, winding_number_point,
 };
+pub use ifc_analytic::{
+    AnalyticExtractContext, AnalyticExtractResult, COMPLEX_CURVE_CHORD_ERROR_M,
+    MAX_MAPPED_ITEM_DEPTH, circle_chord_error, try_extract_tier_a_and_meta,
+};
+pub use ifc_ingest::ingest_ifc_shard;
+pub use ifc_relations::{
+    IfcRelationsIndex, MAX_AGGREGATE_DEPTH, classify_geo_kind, extract_minimal_step_subgraph,
+    is_ingestible_product, scan_ifc_relations,
+};
 pub use ingest_types::{
     DoorFillingLink, IngestConfig, IngestDiagnostics, MacroEdge, MacroNode, PortEndpoint,
     ShardIngestOutput, ShardMeta, SpaceBoundaryLink, StoreyInfo, StoreyTable,
@@ -41,6 +56,11 @@ pub use model::{
     TlasEntry, TlasPart, TlasPartKind,
 };
 pub use primitives::{Aabb3, AnalyticPrimitive};
+pub use synthetic::{
+    generate_clean_office_floor_ifc, generate_dirty_revit_aggregates_ifc,
+    generate_mega_bim_federation,
+};
+pub use tier_c::{IfcConvertFallback, parse_obj_to_blas_mesh, refine_analytic_source};
 pub use tlas::{SpatialIndex, TlasTable};
 pub use topology::PortTopology;
 pub use types::{
