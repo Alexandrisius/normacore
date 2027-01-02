@@ -23,7 +23,7 @@ use crate::ingest_types::{
 use crate::model::{AnalyticRefineSource, TlasEntry};
 use crate::primitives::Aabb3;
 use crate::types::{GeoError, SystemId, compute_shard_rtc};
-use ifc_lite_core::{EntityDecoder, EntityIndex};
+use ifc_lite_core::{AttributeValue, EntityDecoder, EntityIndex};
 use ifc_lite_geometry::resource::{ExecutionAccount, ExecutionPolicy, ResourceLimits};
 use ifc_lite_geometry::{GeometryRouter, Mesh, RouterConfig, TessellationQuality, kernel};
 use normacore_core::{
@@ -39,12 +39,10 @@ use twox_hash::XxHash3_64;
 const DECODER_CACHE_CLEAR_INTERVAL: usize = 4_096;
 /// Интервал полной очистки всех кэшей `EntityDecoder` (включая `placement_transform_cache`).
 const DECODER_FULL_CACHE_CLEAR_INTERVAL: usize = 16_384;
-/// Верхний порог Tier B продуктов между профилактическими сбросами `GeometryRouter`.
-const TIER_B_ROUTER_RESET_INTERVAL: usize = 4_096;
-/// Предел `live_bytes`/`copy_bytes` (`256 МиБ`) и `output_bytes` (`128 МиБ`) на продукт (анти-DAG-бомба).
+/// Лимиты `ExecutionAccount` на один Tier B продукт (анти-DAG-бомба по RAM и `O(N^2)` CPU).
 const PRODUCT_RESOURCE_LIMITS: ResourceLimits = ResourceLimits {
-    work: None,
-    occurrences: None,
+    work: Some(2_000_000),
+    occurrences: Some(100_000),
     live_bytes: Some(256 * 1024 * 1024),
     copy_bytes: Some(256 * 1024 * 1024),
     output_bytes: Some(128 * 1024 * 1024),
@@ -125,10 +123,6 @@ pub fn ingest_ifc_shard(
         ..RouterConfig::default()
     };
     let _budget_guard = CsgBudgetGuard::enter(c);
-    // Переиспользуемый Tier B роутер шарда (без `ItemDedupCache`, несовместимого с `Bounded`
-    // `ExecutionAccount` в `ifc-lite-geometry 41.1`, но с прогретыми `ProcessorRegistry`,
-    // `mapped_item_cache` и `geometry_hash_cache`; сбрасывается при сбое или раз в 4 096 продуктов).
-    let (mut pr, mut tn) = (GeometryRouter::from_config(rcfg.clone()), 0);
     let (storeys, st_map) =
         build_shard_storeys(&rel, &idx_arc, &mut decoder, &base_router, unit_scale, rtc)?;
     let mut sorted_storeys: Vec<_> = storeys.iter().map(|s| (s.elevation_m, s.id)).collect();
@@ -170,12 +164,17 @@ pub fn ingest_ifc_shard(
             .decode_at_uncached(start, end)
             .map_err(|_| E::InvalidGeometry("ошибка декодирования продукта IFC"))?;
         let voids = rel.voids_by_host.get(&step_id).map(Vec::as_slice);
-        let (has_voids, has_rep) = (voids.is_some(), entity.get(6).is_some_and(|a| !a.is_null()));
+        // Токен `*` (`Derived`) в слоте `6` невалиден по ISO 16739 и трактуется как `has_rep`.
+        let has_rep = entity
+            .get(6)
+            .is_some_and(|a| !matches!(a, AttributeValue::Null));
+        let has_voids = voids.is_some();
         let sys_id = sys_of
             .get(&step_id)
             .and_then(|s| sys_map.get(&s.0).copied());
         let st_id = st_of.get(&step_id).and_then(|s| st_map.get(s).copied());
-        let base_pose = resolve_entity_pose(&base_router, &entity, &mut decoder, rtc);
+        let (base_pose, placement_ok) =
+            resolve_entity_pose(&base_router, &entity, &mut decoder, rtc);
         let point_aabb = Aabb3::try_new(base_pose.translation, base_pose.translation)?;
         let part_offset = u32::try_from(parts.len()).map_err(ovf_u32)?;
 
@@ -194,8 +193,11 @@ pub fn ingest_ifc_shard(
             part_count,
         };
 
-        // Элемент без собственного `Representation`: всегда `Failed` до пост-прохода `IfcRelAggregates`.
+        // Элемент без собственного `Representation`: при битом слоте `5` блокируем перезапись детьми.
         if !has_rep {
+            if !placement_ok {
+                own_rep_failed[entry_idx] = true;
+            }
             entries.push(make_entry(Q::Failed, point_aabb, 0));
             continue;
         }
@@ -245,7 +247,7 @@ pub fn ingest_ifc_shard(
             res.has_unbounded_curvature |= vu;
         }
         let refine_arc = res.refine_source.map(Arc::new);
-        let out = run_mesh_scope(&mut pr, &rcfg, &mut tn, &entity, &mut decoder, voids);
+        let out = run_mesh_scope(&rcfg, &entity, &mut decoder, voids);
         let (csg_f, open_f, unsup_f) = out.flags;
         let csg_ev = usize::from(csg_f || (unsup_f && !has_voids));
         let open_ev = out.opening_events.max(u64::from(unsup_f && has_voids));
@@ -382,17 +384,17 @@ struct ProductMeshOutcome {
     opening_events: u64,                          // провалы вырезания проёмов
     flags: (bool, bool, bool),                    // `(csg, opening, unsup)`
 }
-/// Выполняет тесселяцию одного продукта под лимитом RAM `ExecutionAccount` и дренирует диагностики.
-/// При любом сбое или каждые `TIER_B_ROUTER_RESET_INTERVAL` продуктов пересоздаёт `router`.
+/// Выполняет тесселяцию одного продукта в изолированном `GeometryRouter` под лимитами `ExecutionAccount`.
+/// Изоляция роутера на продукт (как в native pool `ifc-lite-geometry 41.1`) исключает утечку RAM в
+/// `mapped_cache_accounts`/`geometry_hash_cache`, `Θ(M²)` `retain_account` и кросс-продуктовый сброс `sources_recorded`.
 fn run_mesh_scope(
-    router: &mut GeometryRouter,
     cfg: &RouterConfig,
-    seen: &mut usize,
     ent: &ifc_lite_core::DecodedEntity,
     dec: &mut EntityDecoder,
     void_ids: Option<&[u32]>,
 ) -> ProductMeshOutcome {
-    let outcome = router.with_product_csg_scope(|| {
+    let router = GeometryRouter::from_config(cfg.clone());
+    router.with_product_csg_scope(|| {
         let _elem_budget = kernel::budget::enter_element();
         let sv: FxHashMap<_, _> = void_ids
             .into_iter()
@@ -420,15 +422,7 @@ fn run_mesh_scope(
             opening_events,
             flags: (csg_failed, opening_events > 0, unsup),
         }
-    });
-    *seen = seen.saturating_add(1);
-    let fl = outcome.flags;
-    let tainted = outcome.meshes.is_err() || outcome.budget_total > 0 || fl.0 || fl.1 || fl.2;
-    if tainted || *seen >= TIER_B_ROUTER_RESET_INTERVAL {
-        *router = GeometryRouter::from_config(cfg.clone());
-        *seen = 0;
-    }
-    outcome
+    })
 }
 /// Вычисляет максимальную ошибку хорды и флаг неограниченной кривизны среди проёмов элемента.
 /// Кэширует разбор `opening_id` на время шарда (`Err(true)` = `BudgetExceeded`).

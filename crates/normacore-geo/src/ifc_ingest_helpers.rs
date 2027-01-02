@@ -13,34 +13,38 @@ use crate::types::{
 };
 use glam::{DMat3, DMat4, DQuat, DVec3, DVec4};
 use glamx::DPose3;
-use ifc_lite_core::{DecodedEntity, EntityDecoder, EntityIndex, IfcType};
+use ifc_lite_core::{AttributeValue, DecodedEntity, EntityDecoder, EntityIndex, IfcType};
 use ifc_lite_geometry::{AnalyticCurveSegment as Seg, GeometryRouter, Mesh};
 use normacore_core::{EntityId, GeometryQuality};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Разрешает опорную позу `DPose3` элемента в системе федерации (`f64`, без масштаба).
+/// Возвращает `(pose, ok)`: `ok == false` при невалидном слоте `5` (`*`, битой ссылке, `Inf`).
 pub(crate) fn resolve_entity_pose(
     router: &GeometryRouter,
     entity: &DecodedEntity,
     decoder: &mut EntityDecoder,
     rtc: DVec3,
-) -> DPose3 {
+) -> (DPose3, bool) {
+    let bad = (DPose3::IDENTITY, false);
+    if matches!(entity.get(5), Some(AttributeValue::Derived)) {
+        return bad;
+    }
+    let _ = decoder.take_refused_record_ids();
     let Ok(c) = router.resolve_scaled_placement_strict(entity, decoder) else {
-        return DPose3::IDENTITY;
+        return bad;
     };
     let trans = DVec3::new(c[12] - rtc.x, c[13] - rtc.y, c[14] - rtc.z);
-    if !trans.is_finite() {
-        return DPose3::IDENTITY;
+    if !trans.is_finite() || !decoder.take_refused_record_ids().is_empty() {
+        return bad;
     }
     let rot_m = DMat3::from_mat4(DMat4::from_cols_array(&c));
-    if is_proper_orthonormal(&rot_m) {
-        let pose = DPose3::from_parts(trans, DQuat::from_mat3(&rot_m).normalize());
-        if is_valid_pose(&pose) {
-            return pose;
-        }
-    }
-    DPose3::from_translation(trans)
+    let pose = is_proper_orthonormal(&rot_m)
+        .then(|| DPose3::from_parts(trans, DQuat::from_mat3(&rot_m).normalize()))
+        .filter(is_valid_pose)
+        .unwrap_or_else(|| DPose3::from_translation(trans));
+    (pose, true)
 }
 /// Конвертирует `ifc_lite_geometry::Mesh` в `f64`, кладёт в `BlasStore` и возвращает `TlasPart`.
 pub(crate) fn ingest_mesh_to_part(
@@ -53,19 +57,15 @@ pub(crate) fn ingest_mesh_to_part(
     if !mesh.positions.len().is_multiple_of(3) || !mesh.indices.len().is_multiple_of(3) {
         return Err(E::InvalidGeometry("невыровненные буферы Mesh"));
     }
-    // Ранняя проверка бюджета памяти ДО аллокаций вершин и треугольников (анти-OOM).
     let (n_v, n_i) = (mesh.positions.len() / 3, mesh.indices.len() / 3);
-    let est_bytes = n_v
+    let est = n_v
         .saturating_mul(24)
         .saturating_add(n_i.saturating_mul(12));
-    if est_bytes > MAX_BLAS_UNCOMPRESSED_BYTES {
-        return Err(E::BudgetExceeded(
-            "размер меша > MAX_BLAS_UNCOMPRESSED_BYTES",
-        ));
+    if est > MAX_BLAS_UNCOMPRESSED_BYTES {
+        return Err(E::BudgetExceeded("меш > MAX_BLAS_UNCOMPRESSED_BYTES"));
     }
     // По пост-контракту `process_element_with_voids_parts` при `RouterConfig::rtc_offset` все меши
-    // (вкл. `ParamRect`/`Bool2d`/`RectFast`/`ExactTail`, сбрасывающие `rtc_applied = false`) уже в
-    // системе федерации (`origin` сдвинут на `-rtc`).
+    // (вкл. стратегии вырезов, сбрасывающие `rtc_applied = false`) уже в системе федерации.
     let origin_fed = DVec3::from_array(mesh.origin);
     if !origin_fed.is_finite() {
         return Err(E::InvalidGeometry("неконечный origin Mesh"));
@@ -106,10 +106,11 @@ pub(crate) fn ingest_mesh_to_part(
         blas_id,
         chord_error_m,
     };
+    let world_aabb = Aabb3::try_new(min_w, max_w)?;
     Ok(TlasPart {
         kind,
         world_pose,
-        world_aabb: Aabb3::try_new(min_w, max_w)?,
+        world_aabb,
     })
 }
 /// Вычисляет наибольшую диагональ локального AABB среди непустых мешей продукта (`f64`).
@@ -164,7 +165,9 @@ fn unindexed_child_has_geometry(step: u32, spans: &EntityIndex, dec: &mut Entity
     spans.get(&step).is_none_or(|&(s, e)| {
         dec.decode_at_uncached(s, e).map_or(true, |ent| {
             ent.ifc_type.is_subtype_of(IfcType::IfcProduct)
-                && ent.get(6).is_some_and(|a| !a.is_null())
+                && ent
+                    .get(6)
+                    .is_some_and(|a| !matches!(a, AttributeValue::Null))
         })
     })
 }
@@ -383,21 +386,27 @@ pub(crate) fn build_shard_storeys(
         let _ = decoder.take_refused_record_ids();
         let &(s, e) = spans.get(step_id).ok_or_else(bad)?;
         let ent = decoder.decode_at_uncached(s, e).map_err(|_| bad())?;
-        // При явном `ObjectPlacement` (`#5`, включая не-ссылочный токен) откат к `Elevation` запрещён.
-        let has_pl = ent.get(5).is_some_and(|a| !a.is_null());
+        // При явном `ObjectPlacement` (`#5`, включая `*`/не-ссылку) откат к `Elevation` запрещён.
+        if matches!(ent.get(5), Some(AttributeValue::Derived)) {
+            return Err(bad());
+        }
+        let has_pl = ent
+            .get(5)
+            .is_some_and(|a| !matches!(a, AttributeValue::Null));
         let elevation_m = if has_pl {
-            let cols = router
+            router
                 .resolve_scaled_placement_strict(&ent, decoder)
-                .map_err(|_| bad())?;
-            cols[14] - rtc.z
+                .map_err(|_| bad())?[14]
+                - rtc.z
         } else {
             raw_elev * unit_scale - rtc.z
         };
         if !elevation_m.is_finite() || !decoder.take_refused_record_ids().is_empty() {
-            if has_pl {
-                return Err(bad());
-            }
-            return Err(E::InvalidGeometry("неконечная отметка этажа IFC"));
+            return Err(if has_pl {
+                bad()
+            } else {
+                E::InvalidGeometry("неконечная отметка этажа IFC")
+            });
         }
         let id = StoreyId(i32::try_from(idx).map_err(|_| E::BudgetExceeded("StoreyId"))?);
         out.push(StoreyInfo {

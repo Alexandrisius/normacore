@@ -378,13 +378,12 @@ fn push_mega_elem(
         let pos = DVec3::new(sec_x + 2.0 + 6.0 * f64::from(local), 2.0, z0 + 1.5);
         let prim = Ap::try_cylinder(1.5, 0.05 + 0.01 * f64::from(local))?;
         let pose = DPose3::from_parts(pos, tier_a[0].3);
-        let axis = Some(DVec3::Z);
-        for zv in [z0, z0 + STOREY_H_M] {
+        for (zv, s) in [(z0, -1.0), (z0 + STOREY_H_M, 1.0)] {
             let position = DVec3::new(pos.x, pos.y, zv);
             endpoints.push(PortEndpoint {
                 entity_id,
                 position,
-                axis,
+                axis: Some(DVec3::Z * s),
                 system_id,
             });
         }
