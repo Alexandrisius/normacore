@@ -1,0 +1,143 @@
+// Пилотный кейс 2: пределы огнестойкости конструкций и площади пожарных отсеков (СН 2.02.05-2020)
+// Открытые нормы: СН 2.02.05-2020 Табл. 1, Табл. Е.1 и п. 7.2.4 (РБ).
+// Демонстрирует `Ontology`-ось `SmartTables v3`, композитный `FireRating` (`REI 120`/`R 90`/`EI 45`),
+// алгебраические ячейки `NN` («Н.Н.»), `PROHIBITED` («–`), `cross_ref("7.2.4")`,
+// стратифицированные `DerivedProperty` и сноски-модификаторы `1)`.
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `FireCompartment`, `Wall`, `Column`, `Slab`, `Door`
+// - Роли: `FireBarrier`
+// - Свойства: `area` (Area, m2), `fire_height` (Length, m)
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Свойство `fire_degree`: `ScalarEnum { ["I", "II", "III", "VIII"] }`
+// - Свойство `fire_rating`: `FireRating`
+// - Свойство `is_attic_element`: `ScalarBool`
+// - Свойство `storey_count`: `ScalarInt`
+// - Свойство `is_combined_compartment`: `ScalarBool`
+// - Свойство `attached_annex_area`: `ScalarQuantity { Area, SquareMeter }`
+// - Свойство `reduced_area_required`: `ScalarBool`
+// - Производное свойство `effective_compartment_area`: `ScalarQuantity { Area, SquareMeter }`, `is_derived = true`
+// - Производное свойство `required_fire_degree`: `ScalarEnum { ["I", "II", "III", "VIII"] }`, `is_derived = true`
+
+document "sn-2-02-05-2020-table-1-e1" {
+  code: "СН 2.02.05-2020",
+  title: "Пожарная безопасность зданий и сооружений (Табл. 1 и Табл. Е.1)",
+  references: ["СТБ 1961-2009"],
+}
+
+scope {
+  jurisdiction: BY,
+  mandatory: mandatory,
+  lifecycle: [new_build, reconstruction],
+  effective_from: 2021-01-01,
+  facility: Building,
+}
+
+derived effective_compartment_area on FireCompartment {
+  span: "СН 2.02.05-2020 прим. к Табл. Е.1 (объединение площадей отсеков)",
+  expr: if self.is_combined_compartment then self.area + self.attached_annex_area else self.area,
+}
+
+derived required_fire_degree on Building {
+  span: "СН 2.02.05-2020 разд. 5 (минимальная степень огнестойкости по пожарной высоте)",
+  expr: if self.fire_height > 28 m then @I else if self.fire_height > 15 m then @II else @III,
+}
+
+table "sn_2_02_05_table_1" {
+  span: "СН 2.02.05-2020 Табл. 1",
+  axes: [
+    fire_degree: exact enum { @I, @II, @III, @VIII },
+    element_class: exact ontology([Wall, Column, Slab, Door]),
+  ],
+  interpolation: exact,
+  output: fire_rating,
+  policy: first_match,
+  entries: [
+    (@I, ontology(Wall)) => fire_rating(REI120),
+    (@I, ontology(Column)) => fire_rating(R120),
+    (@I, ontology(Slab)) => fire_rating(REI60),
+    (@I, ontology(Door)) => fire_rating(EI45),
+    (@II, ontology(Wall)) => fire_rating(REI90),
+    (@II, ontology(Column)) => fire_rating(R90),
+    (@II, ontology(Slab)) => fire_rating(REI45),
+    (@II, ontology(Door)) => fire_rating(EI45),
+    (@III, ontology(Wall)) => fire_rating(REI45),
+    (@III, ontology(Column)) => fire_rating(R45),
+    (@III, ontology(Slab)) => fire_rating(REI45),
+    (@III, ontology(Door)) => cross_ref("7.2.4"),
+    (@VIII, ontology(Wall)) => NN,
+    (@VIII, ontology(Column)) => NN,
+    (@VIII, ontology(Slab)) => NN,
+    (@VIII, ontology(Door)) => cross_ref("7.2.4"),
+  ],
+  modifiers: [
+    "note_1" {
+      note: "Сноска 1) к Табл. 1 СН 2.02.05-2020: допускается предел огнестойкости EI 45 для конструкций чердачного покрытия",
+      when: self.is_attic_element,
+      op: override(fire_rating(EI45)),
+    },
+  ],
+}
+
+table "sn_2_02_05_table_e1" {
+  span: "СН 2.02.05-2020 Табл. Е.1",
+  axes: [
+    fire_degree: exact enum { @I, @II, @III, @VIII },
+    storeys: range int [1..16],
+  ],
+  interpolation: exact,
+  output: quantity(area, m2),
+  policy: cumulative,
+  entries: [
+    (@I, int_range [1..16]) => 2500 m2,
+    (@II, int_range [1..16]) => 2200 m2,
+    (@III, int_range [1..2]) => 1800 m2,
+    (@III, int_range [3..16]) => 1200 m2,
+    (@VIII, int_range [1..2]) => 800 m2,
+    (@VIII, int_range [3..16]) => PROHIBITED,
+  ],
+  modifiers: [
+    "note_1_e1" {
+      note: "Сноска 1) к Табл. Е.1 СН 2.02.05-2020: уменьшение площади отсека на 30% при отсутствии АУПТ",
+      when: self.reduced_area_required,
+      op: scale(7/10),
+    },
+  ],
+}
+
+rule "sn_2_02_05_table_1_fire_rating" {
+  clause: "5.1.1",
+  span: "СН 2.02.05-2020 п. 5.1.1, Табл. 1",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: [Wall, Column, Slab, Door] with FireBarrier,
+  },
+  check_table: "sn_2_02_05_table_1"(self.fire_degree, self.class) meets_fire_rating self.fire_rating,
+}
+
+rule "sn_2_02_05_clause_7_2_4_fire_door" {
+  clause: "7.2.4",
+  span: "СН 2.02.05-2020 п. 7.2.4 (противопожарные двери — цель перекрёстной ссылки)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: Door with FireBarrier,
+  },
+  assert: self.fire_rating meets_fire_rating fire_rating(EI30),
+}
+
+rule "sn_2_02_05_table_e1_compartment_area" {
+  clause: "Е.1",
+  span: "СН 2.02.05-2020 Табл. Е.1",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: FireCompartment,
+  },
+  check_table: "sn_2_02_05_table_e1"(self.fire_degree, self.storey_count) <= self.effective_compartment_area,
+}

@@ -312,10 +312,17 @@ fn serialized_full_rule_package_conforms_to_schema_structure_and_roundtrips() {
                     }],
                 },
                 context: Some(Expr::SpatialCall {
-                    predicate: SpatialPredicateKind::Intersects,
+                    predicate: SpatialPredicateKind::FreeTurningCircle,
                     locality: SpatialLocality::LocalTile { halo_mm: 500 },
                     target_scope: None,
-                    params: vec![],
+                    params: vec![(
+                        "diameter".into(),
+                        Expr::Literal(LiteralValue::Quantity {
+                            value: ExactRational::new(3, 2).expect("3/2"),
+                            quantity: PhysicalQuantity::Length,
+                            unit: UnitOfMeasure::Meter,
+                        }),
+                    )],
                 }),
                 exclude_when: None,
                 body: RuleBody::TableCheck {
@@ -378,26 +385,328 @@ fn serialized_full_rule_package_conforms_to_schema_structure_and_roundtrips() {
     let schema_val: Value =
         serde_json::from_str(&core_ir_json_schema_pretty().expect("схема")).expect("JSON схемы");
 
-    // Все обязательные поля корневой схемы присутствуют в сериализованном `RulePackageIr`,
-    // и лишних полей за пределами `schema.properties` нет.
-    let schema_props = schema_val["properties"].as_object().expect("properties");
-    let pkg_obj = pkg_val.as_object().expect("объект пакета");
-    for req in schema_val["required"]
-        .as_array()
-        .expect("required")
-        .iter()
-        .filter_map(Value::as_str)
-    {
-        assert!(pkg_obj.contains_key(req), "отсутствует поле `{req}`");
-    }
-    for key in pkg_obj.keys() {
-        assert!(
-            schema_props.contains_key(key),
-            "неописанное в схеме поле `{key}`"
-        );
-    }
+    // Полная рекурсивная валидация сериализованного `RulePackageIr` по Draft 2020-12 схеме.
+    let res = validate_json_against_schema(&schema_val, &schema_val, &pkg_val, "$", 0);
+    assert!(
+        res.is_ok(),
+        "сериализованный RulePackageIr не соответствует contracts/core-ir.schema.json: {res:?}"
+    );
 
     let restored =
         RulePackageIr::from_json_slice_bounded(&bytes).expect("round-trip десериализация");
     assert_eq!(restored, pkg);
+}
+
+/// Извлекает точное целое `i128` из JSON-числа без перехода в `f64` (I8).
+fn json_int_i128(val: &Value) -> Option<i128> {
+    val.as_i64()
+        .map(i128::from)
+        .or_else(|| val.as_u64().map(i128::from))
+}
+
+/// Проверяет соответствие JSON-значения имени типа JSON Schema Draft 2020-12.
+fn matches_schema_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "null" => val.is_null(),
+        "integer" => json_int_i128(val).is_some(),
+        "number" => val.is_number(),
+        _ => false,
+    }
+}
+
+/// Компактный рекурсивный валидатор подмножества JSON Schema Draft 2020-12 (`$ref`, `type`,
+/// `const`, `oneOf`, `anyOf`, `properties`, `required`, `additionalProperties`, `items`,
+/// `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `maxLength`).
+fn validate_json_against_schema(
+    root: &Value,
+    schema: &Value,
+    val: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Err(format!(
+            "{path}: превышена глубина рекурсии валидатора схемы"
+        ));
+    }
+    if let Some(allow) = schema.as_bool() {
+        return if allow {
+            Ok(())
+        } else {
+            Err(format!("{path}: значение запрещено булевой схемой false"))
+        };
+    }
+    let Some(obj) = schema.as_object() else {
+        return Err(format!(
+            "{path}: некорректный узел схемы (не объект и не bool)"
+        ));
+    };
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        let def_name = ref_str
+            .strip_prefix("#/$defs/")
+            .ok_or_else(|| format!("{path}: неподдерживаемая ссылка $ref `{ref_str}`"))?;
+        let target = root
+            .get("$defs")
+            .and_then(|d| d.get(def_name))
+            .ok_or_else(|| format!("{path}: ссылка $ref `{ref_str}` не найдена в $defs"))?;
+        validate_json_against_schema(root, target, val, path, depth + 1)?;
+    }
+    if let Some(expected) = obj.get("const")
+        && val != expected
+    {
+        return Err(format!(
+            "{path}: ожидалась константа {expected}, получено {val}"
+        ));
+    }
+    if let Some(ty_node) = obj.get("type") {
+        let ok = match ty_node {
+            Value::String(t) => matches_schema_type(val, t),
+            Value::Array(ts) => ts
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| matches_schema_type(val, t)),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{path}: неверный тип JSON (ожидалось {ty_node})"));
+        }
+    }
+    if let Some(n) = json_int_i128(val) {
+        if let Some(lo) = obj.get("minimum").and_then(json_int_i128)
+            && n < lo
+        {
+            return Err(format!("{path}: значение {n} < minimum {lo}"));
+        }
+        if let Some(hi) = obj.get("maximum").and_then(json_int_i128)
+            && n > hi
+        {
+            return Err(format!("{path}: значение {n} > maximum {hi}"));
+        }
+    }
+    if let Some(s) = val.as_str()
+        && let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
+        && u64::try_from(s.chars().count()).is_ok_and(|n| n > max_len)
+    {
+        return Err(format!(
+            "{path}: длина строки {} > maxLength {max_len}",
+            s.chars().count()
+        ));
+    }
+    if let Some(val_obj) = val.as_object() {
+        if let Some(reqs) = obj.get("required").and_then(Value::as_array) {
+            for req in reqs.iter().filter_map(Value::as_str) {
+                if !val_obj.contains_key(req) {
+                    return Err(format!("{path}: отсутствует обязательное поле `{req}`"));
+                }
+            }
+        }
+        let props = obj.get("properties").and_then(Value::as_object);
+        if let Some(ps) = props {
+            for (k, sub) in ps {
+                if let Some(v) = val_obj.get(k) {
+                    let child_path = format!("{path}.{k}");
+                    validate_json_against_schema(root, sub, v, &child_path, depth + 1)?;
+                }
+            }
+        }
+        if let Some(add_prop) = obj.get("additionalProperties") {
+            for (k, v) in val_obj {
+                let known = props.is_some_and(|ps| ps.contains_key(k));
+                if !known {
+                    let child_path = format!("{path}.{k}");
+                    validate_json_against_schema(root, add_prop, v, &child_path, depth + 1)?;
+                }
+            }
+        }
+    }
+    if let Some(arr) = val.as_array() {
+        let len_u64 = u64::try_from(arr.len()).unwrap_or(u64::MAX);
+        if let Some(min_i) = obj.get("minItems").and_then(Value::as_u64)
+            && len_u64 < min_i
+        {
+            return Err(format!(
+                "{path}: элементов {} < minItems {min_i}",
+                arr.len()
+            ));
+        }
+        if let Some(max_i) = obj.get("maxItems").and_then(Value::as_u64)
+            && len_u64 > max_i
+        {
+            return Err(format!(
+                "{path}: элементов {} > maxItems {max_i}",
+                arr.len()
+            ));
+        }
+        let mut prefix_len = 0usize;
+        if let Some(prefix) = obj.get("prefixItems").and_then(Value::as_array) {
+            prefix_len = prefix.len();
+            for (idx, sub) in prefix.iter().enumerate() {
+                if let Some(item) = arr.get(idx) {
+                    let child_path = format!("{path}[{idx}]");
+                    validate_json_against_schema(root, sub, item, &child_path, depth + 1)?;
+                }
+            }
+        }
+        if let Some(items_schema) = obj.get("items") {
+            for (idx, item) in arr.iter().enumerate().skip(prefix_len) {
+                let child_path = format!("{path}[{idx}]");
+                validate_json_against_schema(root, items_schema, item, &child_path, depth + 1)?;
+            }
+        }
+    }
+    if let Some(variants) = obj.get("oneOf").and_then(Value::as_array) {
+        let mut matched = 0usize;
+        for sub in variants {
+            if validate_json_against_schema(root, sub, val, path, depth + 1).is_ok() {
+                matched += 1;
+            }
+        }
+        if matched != 1 {
+            return Err(format!(
+                "{path}: oneOf ожидает ровно 1 совпадение, получено {matched}"
+            ));
+        }
+    }
+    if let Some(variants) = obj.get("anyOf").and_then(Value::as_array) {
+        let ok = variants
+            .iter()
+            .any(|sub| validate_json_against_schema(root, sub, val, path, depth + 1).is_ok());
+        if !ok {
+            return Err(format!("{path}: ни одна ветка anyOf не подошла"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn schema_validator_rejects_broken_rule_package_payloads() {
+    let schema_val: Value =
+        serde_json::from_str(&core_ir_json_schema_pretty().expect("схема")).expect("JSON схемы");
+    let reg = RegulatoryScope {
+        jurisdiction: Jurisdiction::Ru,
+        mandatory_level: MandatoryLevel::Mandatory,
+        lifecycle_scope: vec![LifecycleScope::NewBuild],
+        effective_from: None,
+        effective_until: None,
+    };
+    let scope = OntologyScope::for_class(ClassId(10));
+    let base_pkg = RulePackageIr {
+        schema_version: CORE_IR_SCHEMA_VERSION,
+        document: DocumentMeta {
+            doc_id: "neg-test".into(),
+            code: "СП 1.13130.2020".into(),
+            title_ru: "Негативный тест схемы".into(),
+            references: vec![],
+        },
+        document_scope: DocumentScope {
+            regulatory: reg.clone(),
+            facility_scope: None,
+            subject_scope: Some(scope.clone()),
+        },
+        derived_properties: vec![DerivedPropertyDef {
+            prop_id: PropId(10),
+            owner_scope: scope.clone(),
+            layer: 1,
+            depends_on: vec![PropId(1)],
+            expr: Expr::Round {
+                expr: Box::new(Expr::SelfProp(PropId(1))),
+                step: ExactRational::from_i64(1),
+                unit: None,
+                mode: RoundMode::HalfUp,
+            },
+            source_span: "п. 1".into(),
+        }],
+        tables: vec![],
+        rules: vec![RuleIr {
+            id: "r1".into(),
+            clause_id: "1.1".into(),
+            source_span: "п. 1.1".into(),
+            verifiability: ClauseVerifiability::ExecutableNative,
+            modality: DeonticModality::Must,
+            authority_rank: 100,
+            selector: RuleSelector {
+                regulatory_scope: reg,
+                facility_scope: None,
+                subject_scope: scope,
+                context_predicates: vec![],
+            },
+            context: None,
+            exclude_when: None,
+            body: RuleBody::Assertion {
+                target: Expr::Literal(LiteralValue::Bool(true)),
+                alternatives: AlternativeCompliance::default(),
+            },
+            overrides: vec![],
+            profile: DecidabilityProfile::DecidableLinear,
+        }],
+    };
+    let valid_val = serde_json::to_value(&base_pkg).expect("сериализация базового пакета");
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &valid_val, "$", 0).is_ok(),
+        "базовый пакет обязан проходить валидацию"
+    );
+
+    // 1. Неверный тип поля (`schema_version` как строка вместо `integer`).
+    let mut bad_type = valid_val.clone();
+    bad_type["schema_version"] = Value::String("1".into());
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &bad_type, "$", 0).is_err(),
+        "неверный тип schema_version обязан отклоняться"
+    );
+
+    // 2. Отсутствующее обязательное поле (`rules` удалено из корня; `clause_id` удалён из правила).
+    let mut missing_root = valid_val.clone();
+    missing_root
+        .as_object_mut()
+        .expect("root object")
+        .remove("rules");
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &missing_root, "$", 0).is_err(),
+        "отсутствие обязательного поля `rules` обязано отклоняться"
+    );
+    let mut missing_clause = valid_val.clone();
+    missing_clause["rules"][0]
+        .as_object_mut()
+        .expect("rule object")
+        .remove("clause_id");
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &missing_clause, "$", 0).is_err(),
+        "отсутствие обязательного поля `clause_id` обязано отклоняться"
+    );
+
+    // 3. Лишнее поле в enum-обёртке `RuleBody` (`additionalProperties: false`).
+    let mut extra_field = valid_val.clone();
+    extra_field["rules"][0]["body"]
+        .as_object_mut()
+        .expect("body object")
+        .insert("rogue_key".into(), Value::Bool(true));
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &extra_field, "$", 0).is_err(),
+        "лишнее поле в RuleBody (additionalProperties: false) обязано отклоняться"
+    );
+
+    // 4. Нарушение `minimum` (`authority_rank: -1`), `oneOf`/`const` (`modality`) и `maxLength`.
+    let mut bad_min = valid_val.clone();
+    bad_min["rules"][0]["authority_rank"] = Value::from(-1);
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &bad_min, "$", 0).is_err(),
+        "отрицательный authority_rank (minimum: 0) обязан отклоняться"
+    );
+    let mut bad_enum = valid_val.clone();
+    bad_enum["rules"][0]["modality"] = Value::String("MAYBE".into());
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &bad_enum, "$", 0).is_err(),
+        "неизвестная модальность обязана отклоняться по oneOf/const"
+    );
+    let mut bad_len = valid_val.clone();
+    bad_len["derived_properties"][0]["expr"]["round"]["step"] = Value::String("1".repeat(2_049));
+    assert!(
+        validate_json_against_schema(&schema_val, &schema_val, &bad_len, "$", 0).is_err(),
+        "строка ExactRational длиннее maxLength (2048) обязана отклоняться"
+    );
 }

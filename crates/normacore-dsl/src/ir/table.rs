@@ -2,7 +2,7 @@
 
 use normacore_core::{ExactRational, OntologyScope, PhysicalQuantity, PropertyType, UnitOfMeasure};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::eval::value::RuntimeValue;
 use crate::ir::expr::Expr;
@@ -358,8 +358,7 @@ pub struct TableModifier {
 }
 
 /// Нормативная таблица `SmartTables v3` с явным `TableDomain`, интерполяцией и сносками.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "RawSmartTable")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SmartTable {
     /// Уникальный идентификатор таблицы в пакете.
     pub id: String,
@@ -379,6 +378,14 @@ pub struct SmartTable {
     pub modifier_policy: ModifierPolicy,
     /// Список сносок-модификаторов (`<= MAX_MODIFIERS_PER_TABLE`).
     pub modifiers: Vec<TableModifier>,
+}
+
+impl<'de> Deserialize<'de> for SmartTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RawSmartTable::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Итог вычисления таблицы `SmartTable` (до сравнения в `RuleBody::TableCheck`).

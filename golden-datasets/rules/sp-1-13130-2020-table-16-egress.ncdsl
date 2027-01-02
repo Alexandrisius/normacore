@@ -1,0 +1,91 @@
+// Пилотный кейс 4: эвакуационные пути, рассредоточенность выходов и вычет дверных полотен
+// Открытые нормы: СП 1.13130.2020 Табл. 16, п. 4.2.16 и п. 4.3.3 (РФ).
+// Демонстрирует:
+// - реальную немонотонность Табл. 16 (`120 -> 95 -> 80 -> 85` м при росте плотности потока);
+// - размерностно корректную формулу `d * d >= 2.25 m * self.perimeter` (`Area >= Area`, без `sqrt`/`f64`)
+//   через `spatial.egress_exit_dispersal(same_storey)`;
+// - расчёт эффективной ширины коридора с вычетом открытого дверного полотна (`if ... then ... else ...`).
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `Space`
+// - Роли: `EscapeRoute`
+// - Свойства: `clear_width` (Length, m)
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Свойство `fire_degree`: `ScalarEnum { ["I", "II", "III"] }`
+// - Свойство `occupant_density`: `ScalarQuantity { OccupantDensity, PersonPerSquareMeter }`
+// - Свойство `exit_count`: `ScalarInt`
+// - Свойство `perimeter`: `ScalarQuantity { Length, Meter }`
+// - Свойство `has_outward_opening_doors`: `ScalarBool`
+// - Свойство `two_sided_doors`: `ScalarBool`
+// - Свойство `max_door_leaf_width`: `ScalarQuantity { Length, Meter }`
+
+document "sp-1-13130-2020-table-16-egress" {
+  code: "СП 1.13130.2020",
+  title: "Системы противопожарной защиты. Эвакуационные пути и выходы (Табл. 16, п. 4.2.16, п. 4.3.3)",
+  references: ["ФЗ-123"],
+}
+
+scope {
+  jurisdiction: RU,
+  mandatory: voluntary,
+  lifecycle: [new_build, reconstruction],
+  effective_from: 2020-09-19,
+  facility: Building,
+  subject: Space with EscapeRoute,
+}
+
+table "sp_1_13130_table_16" {
+  span: "СП 1.13130.2020 Табл. 16 (содержит реальную немонотонность 120 -> 95 -> 80 -> 85)",
+  axes: [
+    fire_degree: exact enum { @I, @II, @III },
+    occupant_density: range rational (0..5] unit ppl_m2,
+  ],
+  interpolation: exact,
+  output: quantity(length, m),
+  policy: cumulative,
+  entries: [
+    (@I, range (0..1]) => 120 m,
+    (@I, range (1..2]) => 95 m,
+    (@I, range (2..3]) => 80 m,
+    (@I, range (3..5]) => 85 m,
+    (@II, range (0..1]) => 120 m,
+    (@II, range (1..2]) => 95 m,
+    (@II, range (2..3]) => 80 m,
+    (@II, range (3..5]) => 85 m,
+    (@III, range (0..1]) => 80 m,
+    (@III, range (1..2]) => 65 m,
+    (@III, range (2..3]) => 55 m,
+    (@III, range (3..5]) => 45 m,
+  ],
+}
+
+rule "sp_1_13130_table_16_path_length" {
+  clause: "7.2.4",
+  span: "СП 1.13130.2020 Табл. 16 (предельное расстояние до эвакуационного выхода)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  check_table: "sp_1_13130_table_16"(self.fire_degree, self.occupant_density) <= spatial.egress_path_length(global_graph),
+  substantiations: [fire_risk_calculation],
+}
+
+rule "sp_1_13130_4_2_16_exit_dispersal" {
+  clause: "4.2.16",
+  span: "СП 1.13130.2020 п. 4.2.16 (рассредоточенность выходов L >= 1,5 * sqrt(P) в квадрате)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  when: self.exit_count >= 2,
+  assert: spatial.egress_exit_dispersal(same_storey) * spatial.egress_exit_dispersal(same_storey) >= 2.25 m * self.perimeter,
+}
+
+rule "sp_1_13130_4_3_3_corridor_width" {
+  clause: "4.3.3",
+  span: "СП 1.13130.2020 п. 4.3.3 (вычет открытого дверного полотна из ширины коридора)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  when: self.has_outward_opening_doors,
+  assert: if self.two_sided_doors then self.clear_width - self.max_door_leaf_width >= 1.0 m else self.clear_width - 50% * self.max_door_leaf_width >= 1.0 m,
+}

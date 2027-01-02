@@ -4,6 +4,7 @@ pub mod eval;
 pub mod ir;
 pub mod schema;
 pub mod scope;
+pub mod syntax;
 pub mod tables;
 pub mod typecheck;
 
@@ -30,6 +31,13 @@ pub use ir::{
 };
 pub use schema::{core_ir_json_schema, core_ir_json_schema_pretty};
 pub use scope::{ScopeError, extract_selector_predicates, merge_scopes, stratify_derived};
+pub use syntax::{
+    DslAlternatives, DslAxis, DslAxisKey, DslCell, DslChapter, DslClause, DslDerived, DslDocument,
+    DslDocumentScope, DslDomain, DslEntry, DslExpr, DslLit, DslModifier, DslModifierOp,
+    DslOntologyScope, DslOutputType, DslPackage, DslPartialScope, DslRule, DslRuleBody, DslTable,
+    SyntaxError, compile_dsl, expr_to_cnl_ru, format_dsl, lower_package, parse_dsl, rule_to_cnl_ru,
+    to_cnl_ru,
+};
 pub use tables::{evaluate_table, evaluate_table_with_budget};
 pub use typecheck::{
     ExprType, PackageTypeReport, TypeError, infer_rule_profile, typecheck_package,

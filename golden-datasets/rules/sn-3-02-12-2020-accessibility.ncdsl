@@ -1,0 +1,77 @@
+// Пилотный кейс 5: безбарьерная среда для маломобильных групп населения (МГН)
+// Открытые нормы: СН 3.02.12-2020 (РБ) и СП 59.13330.2020 (РФ).
+// Демонстрирует 3D-предикат `spatial.free_turning_circle(same_storey, diameter = 1.5 m)`,
+// ширину дверного проёма в свету (`clear_width >= 0.9 m`), уклон пандусов в промилле
+// (`50 permille` / `80 permille`) и исключение `exclude_when`.
+//
+// Используемые элементы `OntologyGraph::with_upper_ontology()`:
+// - Классы: `Building`, `Space`, `Door`, `Ramp`
+// - Роли: `AccessibleRoute`
+// - Свойства: `clear_width` (Length, m), `slope` (Slope, ratio)
+//
+// Ожидаемые доменные расширения T-Box поверх `with_upper_ontology()`:
+// - Свойство `rise_height`: `ScalarQuantity { Length, Meter }` (высота подъёма пандуса на `Ramp`)
+
+document "sn-3-02-12-2020-accessibility" {
+  code: "СН 3.02.12-2020 / СП 59.13330.2020",
+  title: "Среда обитания для физически ослабленных лиц и доступность зданий для МГН",
+  references: ["СН 3.02.12-2020", "СП 59.13330.2020"],
+}
+
+scope {
+  jurisdiction: EAEU,
+  mandatory: mandatory,
+  lifecycle: [new_build, reconstruction],
+  effective_from: 2021-01-01,
+  facility: Building,
+}
+
+rule "sn_3_02_12_turning_circle" {
+  clause: "6.2.3",
+  span: "СН 3.02.12-2020 п. 6.2.3 / СП 59.13330.2020 п. 6.2.8 (зона разворота диаметром 1,5 м)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: Space with AccessibleRoute,
+  },
+  assert: spatial.free_turning_circle(same_storey, diameter = 1.5 m),
+}
+
+rule "sn_3_02_12_door_clear_width" {
+  clause: "6.1.5",
+  span: "СН 3.02.12-2020 п. 6.1.5 / СП 59.13330.2020 п. 6.1.5 (ширина двери в свету >= 0,9 м)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: Door with AccessibleRoute,
+  },
+  assert: self.clear_width >= 0.9 m,
+}
+
+rule "sn_3_02_12_ramp_slope_standard" {
+  clause: "6.1.8",
+  span: "СН 3.02.12-2020 п. 6.1.8 / СП 59.13330.2020 п. 6.1.8 (уклон основных пандусов <= 50 промилле)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: Ramp with AccessibleRoute,
+  },
+  exclude_when: self.rise_height <= 0.2 m,
+  assert: self.slope <= 50 permille,
+}
+
+rule "sn_3_02_12_ramp_slope_short" {
+  clause: "6.1.8",
+  span: "СН 3.02.12-2020 п. 6.1.8 / СП 59.13330.2020 п. 6.1.8 (уклон коротких пандусов <= 80 промилле)",
+  verifiability: executable_native,
+  modality: must,
+  authority_rank: 100,
+  scope {
+    subject: Ramp with AccessibleRoute,
+  },
+  when: self.rise_height <= 0.2 m,
+  assert: self.slope <= 80 permille,
+}

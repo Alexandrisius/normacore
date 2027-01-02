@@ -22,7 +22,7 @@
    - Один физический элемент (`Wall`) несёт роли `External`, `LoadBearing`, `FireBarrier(Type1)` без комбинаторных подклассов.
    - **Топологический вывод ролей:** `RegulatoryRole` выводятся **детерминированными правилами/Datalog из 3D-графа смежности** (`Wall` между `Stairwell` и `Corridor` → `FireBarrier`, внешняя оболочка → `External`), а не ML по имени семейства!
 4. **Типизированные свойства (`PropertyDefinition`) + `MeasurementMethod`:**
-   - Типы: `Scalar` (СИ-размерность `PhysicalQuantity`, `Bool`, `Enum`, `String`, `Date`), `Range`, `Array`, `Struct` (многослойные конструкции, композитная огнестойкость `R/E/I/W/S`).
+   - Типы: `Scalar` (СИ-размерность `PhysicalQuantity`, `Int`, `Bool`, `Enum`, `String`, `Date`), `FireRating` (композитный предел огнестойкости `R/E/I/W/S` с покомпонентным `meets`), `Range`, `Array`, `Struct` (многослойные конструкции).
    - Обязательные дискриминаторы **`MeasurementMethod`** и **`JurisdictionProfile`**: жёстко разделяют омонимы (`clear_width` ≠ `opening_width`, `fire_height_ru_sp1` ≠ `fire_height_by_sn20205` ≠ `ridge_height`, `total_area` ≠ `reduced_area`, `К0–К3` ≠ `С0–С3`).
    - **Запрет модальности в свойствах:** свойство называется `clear_width`, а не `min_required_clear_width`.
 5. **Типизированные связи (`RelationDefinition`):**
